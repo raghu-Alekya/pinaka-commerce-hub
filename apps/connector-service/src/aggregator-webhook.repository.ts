@@ -1,10 +1,9 @@
 import {
   Injectable,
-  OnModuleDestroy,
   OnModuleInit,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { DataSource, Repository } from 'typeorm';
+import { randomUUID } from 'node:crypto';
 import { connectPostgres } from '@pinaka-delivery-hub/database';
 import {
   AggregatorWebhookEntity,
@@ -14,32 +13,26 @@ import {
 type WebhookPayload = Record<string, unknown>;
 
 @Injectable()
-export class AggregatorWebhookRepository
-  implements OnModuleInit, OnModuleDestroy
-{
-  private dataSource?: DataSource;
-  private repository?: Repository<AggregatorWebhookEntity>;
+export class AggregatorWebhookRepository implements OnModuleInit {
+  private readonly inMemoryWebhooks: AggregatorWebhookEntity[] = [];
 
   async onModuleInit(): Promise<void> {
-    this.dataSource = await connectPostgres('Aggregator webhooks', [
-      AggregatorWebhookEntity,
-    ]);
-    await this.ensureTableExists();
-    this.repository = this.dataSource.getRepository(AggregatorWebhookEntity);
-    console.log('[PostgreSQL] aggregator_webhooks persistence is ready');
-  }
+    const dataSource = await connectPostgres('Aggregator webhooks', [], { synchronize: false })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        console.warn(`[Aggregator Webhooks DB] Could not connect to drop the retired table: ${message}`);
+        return undefined;
+      });
+    if (!dataSource) return;
 
-  async onModuleDestroy(): Promise<void> {
-    if (this.dataSource?.isInitialized) await this.dataSource.destroy();
+    try {
+      await AggregatorWebhookEntity.dropLegacyTable(dataSource);
+    } finally {
+      await dataSource.destroy();
+    }
   }
 
   async save(payload: unknown): Promise<AggregatorWebhookEntity> {
-    if (!this.repository) {
-      throw new ServiceUnavailableException(
-        'Webhook persistence database is unavailable',
-      );
-    }
-
     if (!this.isObject(payload)) {
       throw new ServiceUnavailableException(
         'Webhook payload cannot be persisted as a JSON object',
@@ -54,7 +47,7 @@ export class AggregatorWebhookRepository
       : this.isObject(nestedPayload?.destination)
         ? nestedPayload.destination
         : undefined;
-    const entity = this.repository.create({
+    const values = {
       payload,
       storeId: this.optionalIdentifier(
         destination?.storeId ?? destination?.store_id,
@@ -64,9 +57,16 @@ export class AggregatorWebhookRepository
       ),
       status: 'RECEIVED',
       errorMessage: null,
-    });
+    } as const;
 
-    return this.repository.save(entity);
+    const now = new Date();
+    const entity = Object.assign(new AggregatorWebhookEntity(), values, {
+      id: randomUUID(),
+      createdAt: now,
+      updatedAt: now,
+    });
+    this.inMemoryWebhooks.push(entity);
+    return entity;
   }
 
   async updateStatus(
@@ -74,36 +74,12 @@ export class AggregatorWebhookRepository
     status: AggregatorWebhookStatus,
     errorMessage: string | null = null,
   ): Promise<void> {
-    if (!this.repository) return;
-
-    await this.repository.update(id, {
-      status,
-      errorMessage,
-      updatedAt: new Date(),
-    });
-  }
-
-  private async ensureTableExists(): Promise<void> {
-    if (!this.dataSource) return;
-
-    await this.dataSource.query(`
-      CREATE TABLE IF NOT EXISTS aggregator_webhooks (
-        id uuid PRIMARY KEY,
-        payload jsonb NOT NULL,
-        "storeId" varchar(255),
-        "restaurantId" varchar(255),
-        status varchar(20) NOT NULL DEFAULT 'RECEIVED',
-        "errorMessage" text,
-        "createdAt" timestamptz NOT NULL DEFAULT now(),
-        "updatedAt" timestamptz NOT NULL DEFAULT now()
-      )
-    `);
-    await this.dataSource.query(`
-      ALTER TABLE aggregator_webhooks
-        ADD COLUMN IF NOT EXISTS status varchar(20) NOT NULL DEFAULT 'RECEIVED',
-        ADD COLUMN IF NOT EXISTS "errorMessage" text,
-        ADD COLUMN IF NOT EXISTS "updatedAt" timestamptz NOT NULL DEFAULT now()
-    `);
+    const webhook = this.inMemoryWebhooks.find((item) => item.id === id);
+    if (webhook) {
+      webhook.status = status;
+      webhook.errorMessage = errorMessage;
+      webhook.updatedAt = new Date();
+    }
   }
 
   private isObject(value: unknown): value is WebhookPayload {

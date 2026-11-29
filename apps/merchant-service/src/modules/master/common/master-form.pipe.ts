@@ -1,9 +1,9 @@
 import { ArgumentMetadata, BadRequestException, ValidationPipe } from '@nestjs/common';
  
 const aliases: Record<string, Record<string, string>> = {
-  StoreTypeDto: { code: 'storeTypeCode' },
-  CreateStoreTypeDto: { code: 'storeTypeCode' },
-  UpdateStoreTypeDto: { code: 'storeTypeCode' },
+  StoreTypeDto: { code: 'storeTypeCode', store_type_code: 'storeTypeCode' },
+  CreateStoreTypeDto: { code: 'storeTypeCode', store_type_code: 'storeTypeCode' },
+  UpdateStoreTypeDto: { code: 'storeTypeCode', store_type_code: 'storeTypeCode' },
   FeatureDto: { type: 'feature_type', featureType: 'feature_type', featureCategory: 'feature_category' },
   RoleTemplateDto: { key: 'roleCode', scope: 'scopeType' },
   PlanDto: {
@@ -12,6 +12,12 @@ const aliases: Record<string, Record<string, string>> = {
     additional_terminal_price: 'additionalTerminalPrice', included_employees: 'includedEmployees',
     additional_employee_price: 'additionalEmployeePrice', trial_period: 'trialPeriod',
     effective_from: 'effectiveFrom', included_features: 'includedFeatures',
+  },
+  CreateFeaturePermissionDto: {
+    feature_id: 'featureId', permission_code: 'permissionCode', permission_type: 'permissionType',
+  },
+  UpdateFeaturePermissionDto: {
+    feature_id: 'featureId', permission_code: 'permissionCode', permission_type: 'permissionType',
   },
 };
  

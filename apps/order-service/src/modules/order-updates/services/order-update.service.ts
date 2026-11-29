@@ -1,10 +1,29 @@
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { moneyAmount, withCouponBase } from '../../../calculations/order-update.calculations';
+import {
+  isMerchantDiscountCode,
+  merchantDiscountCoverage,
+  moneyAmount,
+  readCouponLine,
+  selectMinimumEligibleCoupon,
+  withCouponBase,
+  type CouponSpec,
+} from '../../../calculations/order-update.calculations';
 import { OrderRepository } from '../../../order.repository';
 import type { AddOrderItemsDto, ApplyCouponDto, ApplyDiscountDto, CancelOrderDto, UpdateOrderDto } from '../dto/order-update.dto';
 import { cancelFromDto, couponFromDto, discountFromDto, itemsFromDto } from '../order-update.normalize';
 import { OrderUpdatePresenter } from '../order-update.presenter';
 import { OrderStatus } from '../../../entities/order.entity';
+import {
+  calculateDiscountTotal,
+  listOrderTotal,
+  orderTotalWithTax,
+  sumCouponDiscounts,
+  type PosCouponLine,
+  type PosFeeLine,
+  type PosLineItem,
+  type PosTaxLine,
+} from '../../../calculations/store-order.calculations';
+import { isLoyaltyRedemptionLine } from '../../../loyalty/loyalty-line';
 import type { OrderGraph, OrderMutationDraft } from '../order-update.types';
 import { OrderCancellationService } from './order-cancellation.service';
 import { OrderCouponCatalog } from './order-coupon.catalog';
@@ -26,6 +45,15 @@ export class OrderUpdateService {
     @Inject(OrderUpdatePresenter) private readonly presenter: OrderUpdatePresenter,
   ) {}
 
+  async replace(
+    orderId: string,
+    payload: Record<string, unknown>,
+    scope: { storeId?: string; merchantId?: string } = {},
+  ) {
+    const graph = await this.orders.replaceOrderSnapshot(orderId, payload, scope);
+    return this.presenter.present(graph);
+  }
+
   async update(orderId: string, dto: UpdateOrderDto) {
     const hasCoupons = dto.coupon_lines !== undefined;
     const hasStatus = dto.status !== undefined && dto.status.trim() !== '';
@@ -34,16 +62,19 @@ export class OrderUpdateService {
     }
     let graph = await this.load(orderId);
     if (hasCoupons) {
-      const lines = this.lines.fromGraph(graph).map((line) => withCouponBase(line));
       const requested = dto.coupon_lines || [];
-      const coupons = await Promise.all(requested.map((line) => this.couponCatalog.resolve({
-        storeId: graph.order.storeId,
-        code: line.code,
-        lines,
-        email: this.billingEmail(graph),
-        couponCount: requested.length,
-      })));
-      graph = await this.persist(graph, this.coupons.sync(graph, coupons));
+      const existing = Array.isArray(graph.storeOrder?.couponLines)
+        ? graph.storeOrder.couponLines
+        : [];
+      // Some POS clients send their default empty coupon array again with the
+      // final status transition. That is not an explicit coupon-removal action
+      // and must not erase a coupon already persisted for the order. A
+      // coupon-only update with [] still performs the intentional removal.
+      const staleEmptyCouponsOnStatus = hasStatus && requested.length === 0 && existing.length > 0;
+      if (!staleEmptyCouponsOnStatus) {
+        const coupons = await this.couponsForOrder(graph, requested);
+        graph = await this.persist(graph, this.coupons.sync(graph, coupons));
+      }
     }
     if (hasStatus) {
       graph = await this.persist(graph, this.statusChange(graph, String(dto.status)));
@@ -56,12 +87,19 @@ export class OrderUpdateService {
     if (status === 'cancelled' || status === 'canceled') {
       return this.cancellation.cancel(graph, cancelFromDto({}));
     }
+    // Cancellation is terminal. A delayed coupon/navigation request may still
+    // carry the order's former `processing` status and must not reopen it.
+    this.cancellation.assertStatusChangeAllowed(graph);
     const allowed = new Set(['pending', 'processing', 'on-hold', 'completed', 'refunded', 'failed']);
     if (!allowed.has(status)) {
       throw new BadRequestException('status must be pending, processing, on-hold, completed, cancelled, refunded, or failed');
     }
     return {
-      orderStatus: status === 'completed' ? OrderStatus.COMPLETED : OrderStatus.CREATED,
+      orderStatus: status === 'completed'
+        ? OrderStatus.COMPLETED
+        : status === 'refunded'
+          ? OrderStatus.REFUNDED
+          : OrderStatus.CREATED,
       storeStatus: status,
       replaceItems: false,
       history: {
@@ -73,6 +111,12 @@ export class OrderUpdateService {
 
   async applyCoupon(orderId: string, dto: ApplyCouponDto) {
     const graph = await this.load(orderId);
+    const coverage = this.coverage(graph);
+    if (coverage.coversOrder) {
+      throw new BadRequestException(
+        'A coupon cannot be applied because the merchant discount already covers the order total',
+      );
+    }
     const command = couponFromDto(dto);
     const draft = this.coupons.apply(graph, command);
     const saved = await this.persist(graph, draft);
@@ -82,7 +126,16 @@ export class OrderUpdateService {
   async applyDiscount(orderId: string, dto: ApplyDiscountDto) {
     const graph = await this.load(orderId);
     const draft = this.discounts.apply(graph, discountFromDto(dto));
-    const saved = await this.persist(graph, draft);
+    this.overlay(graph, draft);
+    const coverage = merchantDiscountCoverage(draft.lineItems || [], draft.couponLines || []);
+    let next = draft;
+    if (coverage.coversOrder) {
+      if (this.hasStoreCoupon(draft.couponLines)) next = this.coupons.sync(graph, []);
+    } else if (coverage.merchantDiscount > 0 && coverage.remaining > 0) {
+      const chosen = await this.minimumEligibleCoupon(graph, coverage.remaining);
+      if (chosen) next = this.coupons.sync(graph, [chosen]);
+    }
+    const saved = await this.persist(graph, next);
     return this.presenter.present(saved);
   }
 
@@ -101,6 +154,66 @@ export class OrderUpdateService {
     return this.presenter.present(saved);
   }
 
+  private async couponsForOrder(
+    graph: OrderGraph,
+    requested: Array<{ code: string }>,
+  ): Promise<CouponSpec[]> {
+    const coverage = this.coverage(graph);
+    if (requested.length && coverage.coversOrder) {
+      throw new BadRequestException(
+        'A coupon cannot be applied because the merchant discount already covers the order total',
+      );
+    }
+    if (!requested.length) return [];
+    const lines = this.lines.fromGraph(graph).map((line) => withCouponBase(line));
+    const email = this.billingEmail(graph);
+    return Promise.all(requested.map((line) => this.couponCatalog.resolve({
+      storeId: graph.order.storeId,
+      code: line.code,
+      lines,
+      email,
+      couponCount: requested.length,
+    })));
+  }
+
+  private async minimumEligibleCoupon(graph: OrderGraph, remaining: number): Promise<CouponSpec | undefined> {
+    const lines = this.lines.fromGraph(graph).map((line) => withCouponBase(line));
+    const eligible = await this.couponCatalog.eligible({
+      storeId: graph.order.storeId,
+      lines,
+      email: this.billingEmail(graph),
+    });
+    return selectMinimumEligibleCoupon(eligible, remaining);
+  }
+
+  private coverage(graph: OrderGraph) {
+    const couponLines = Array.isArray(graph.storeOrder?.couponLines) ? graph.storeOrder.couponLines : [];
+    return merchantDiscountCoverage(this.lines.fromGraph(graph), couponLines);
+  }
+
+  private hasStoreCoupon(couponLines: unknown[] | undefined): boolean {
+    return (couponLines || []).some((line) => {
+      const parsed = readCouponLine(line);
+      return parsed ? !isMerchantDiscountCode(parsed.code) : false;
+    });
+  }
+
+  private retainLoyaltyLine(current: unknown, next: unknown[]): unknown[] {
+    const previous = Array.isArray(current) ? current : [];
+    const loyalty = previous.find((line) => isLoyaltyRedemptionLine(line as PosLineItem));
+    if (!loyalty || next.some((line) => isLoyaltyRedemptionLine(line as PosLineItem))) return next;
+    return [...next, loyalty];
+  }
+
+  private overlay(graph: OrderGraph, draft: OrderMutationDraft): void {
+    const storeOrder = graph.storeOrder;
+    if (!storeOrder) return;
+    if (draft.lineItems) storeOrder.lineItems = this.retainLoyaltyLine(storeOrder.lineItems, draft.lineItems);
+    if (draft.couponLines) storeOrder.couponLines = draft.couponLines;
+    if (draft.feeLines) storeOrder.feeLines = draft.feeLines;
+    if (draft.taxLines) storeOrder.taxLines = draft.taxLines;
+  }
+
   private billingEmail(graph: OrderGraph): string | undefined {
     const payload = graph.order.requestPayload as { billing?: { email?: string } } | null;
     const email = payload?.billing?.email;
@@ -108,7 +221,7 @@ export class OrderUpdateService {
   }
 
   private async load(orderId: string): Promise<OrderGraph> {
-    const graph = await this.orders.getOrderById(orderId);
+    const graph = await this.orders.getOrderByReference(orderId);
     if (!graph) throw new NotFoundException(`Order '${orderId}' not found`);
     return graph;
   }
@@ -119,28 +232,68 @@ export class OrderUpdateService {
     const tip = Number(order.tipAmount || 0);
     const tipAmount = Number.isFinite(tip) ? tip : 0;
     if (draft.orderStatus) order.orderStatus = draft.orderStatus;
-    if (draft.totals) {
+    const pricesIncludeTax = Boolean(
+      (order.requestPayload as { prices_include_tax?: boolean } | null)?.prices_include_tax,
+    );
+    const inclusiveTotal = draft.totals
+      ? orderTotalWithTax({
+        netBeforeTax: draft.totals.total + tipAmount,
+        tax: draft.totals.taxTotal,
+        pricesIncludeTax,
+      })
+      : undefined;
+    if (draft.totals && inclusiveTotal !== undefined) {
       order.subtotal = moneyAmount(draft.totals.subtotal);
       order.discountAmount = moneyAmount(draft.totals.discountTotal);
       order.taxAmount = moneyAmount(draft.totals.taxTotal);
-      order.totalAmount = moneyAmount(draft.totals.total + tipAmount);
+      order.totalAmount = moneyAmount(inclusiveTotal);
     }
     order.updatedAt = new Date();
 
     const storeOrder = graph.storeOrder;
     if (storeOrder) {
-      if (draft.lineItems) storeOrder.lineItems = draft.lineItems;
+      if (draft.lineItems) storeOrder.lineItems = this.retainLoyaltyLine(storeOrder.lineItems, draft.lineItems);
       if (draft.couponLines) storeOrder.couponLines = draft.couponLines;
       if (draft.feeLines) storeOrder.feeLines = draft.feeLines;
       if (draft.taxLines) storeOrder.taxLines = draft.taxLines;
       if (draft.totals) {
         storeOrder.subtotal = moneyAmount(draft.totals.subtotal);
-        storeOrder.discountTotal = moneyAmount(draft.totals.discountTotal);
         storeOrder.feeTotal = moneyAmount(draft.totals.feeTotal);
         storeOrder.taxTotal = moneyAmount(draft.totals.taxTotal);
-        storeOrder.total = moneyAmount(draft.totals.total + tipAmount);
+        storeOrder.total = moneyAmount(inclusiveTotal ?? draft.totals.total + tipAmount);
+        const lineItems = (Array.isArray(storeOrder.lineItems) ? storeOrder.lineItems : []) as PosLineItem[];
+        const couponLines = (Array.isArray(storeOrder.couponLines) ? storeOrder.couponLines : []) as PosCouponLine[];
+        const feeLines = (Array.isArray(storeOrder.feeLines) ? storeOrder.feeLines : []) as PosFeeLine[];
+        const taxLines = (Array.isArray(storeOrder.taxLines) ? storeOrder.taxLines : []) as PosTaxLine[];
+        storeOrder.discountTotal = calculateDiscountTotal(lineItems, couponLines, feeLines);
+        const payloadForTotals = (storeOrder.requestPayload || order.requestPayload || {}) as Record<string, unknown>;
+        storeOrder.grandTotal = listOrderTotal({
+          total: storeOrder.total,
+          tax: storeOrder.taxTotal,
+          taxLines,
+          couponDiscount: sumCouponDiscounts(couponLines),
+          lineItems,
+          feeLines,
+          shippingTotal: payloadForTotals.shipping_total ?? payloadForTotals.shippingTotal,
+          tip: storeOrder.tipAmount,
+        });
       }
       if (draft.storeStatus) storeOrder.status = draft.storeStatus;
+      const requestPayload = { ...((storeOrder.requestPayload || order.requestPayload || {}) as Record<string, unknown>) };
+      if (draft.lineItems) requestPayload.line_items = storeOrder.lineItems;
+      if (draft.couponLines) requestPayload.coupon_lines = storeOrder.couponLines;
+      if (draft.feeLines) requestPayload.fee_lines = storeOrder.feeLines;
+      if (draft.taxLines) requestPayload.tax_lines = storeOrder.taxLines;
+      if (draft.totals) {
+        requestPayload.subtotal = moneyAmount(storeOrder.subtotal).toFixed(2);
+        requestPayload.discount_total = moneyAmount(storeOrder.discountTotal).toFixed(2);
+        requestPayload.total_tax = moneyAmount(storeOrder.taxTotal).toFixed(2);
+        requestPayload.total = moneyAmount(storeOrder.total).toFixed(2);
+        requestPayload.grand_total = moneyAmount(storeOrder.grandTotal).toFixed(2);
+      }
+      if (draft.storeStatus) requestPayload.status = storeOrder.status;
+      storeOrder.requestPayload = requestPayload;
+      order.requestPayload = requestPayload;
       storeOrder.updatedAt = new Date();
     }
 

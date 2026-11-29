@@ -8,8 +8,11 @@ import { MerchantResponseRelationsInterceptor } from './merchant-response-relati
 import { OnboardingController } from './onboarding.controller';
 import { ReferenceDataController } from './reference-data.controller';
 import { SessionAuthGuard } from '../shared/session-auth.guard';
+import { ConsoleAccessService } from '../shared/console-access.service';
 import { PlatformHealthSourceController } from './platform-health-source.controller';
 import { PlatformHealthSourceService } from './platform-health-source.service';
+import { MerchantDashboardController } from './merchant-dashboard.controller';
+import { MerchantDashboardService } from './merchant-dashboard.service';
 
 @Module({
   controllers: [
@@ -18,11 +21,14 @@ import { PlatformHealthSourceService } from './platform-health-source.service';
     OnboardingController,
     ReferenceDataController,
     PlatformHealthSourceController,
+    MerchantDashboardController,
   ],
   providers: [
     MerchantRepository,
     MerchantCrudService,
     PlatformHealthSourceService,
+    MerchantDashboardService,
+    ConsoleAccessService,
     SessionAuthGuard,
     {
       provide: APP_GUARD,
@@ -33,6 +39,6 @@ import { PlatformHealthSourceService } from './platform-health-source.service';
       useClass: MerchantResponseRelationsInterceptor,
     },
   ],
-  exports: [MerchantRepository],
+  exports: [MerchantRepository, ConsoleAccessService],
 })
 export class MerchantModule {}

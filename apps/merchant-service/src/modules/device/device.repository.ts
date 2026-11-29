@@ -1,4 +1,4 @@
-import { ConflictException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable } from '@nestjs/common';
 import { randomInt } from 'node:crypto';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { MerchantDeviceEntity } from '../../entities/merchant-device.entity';
@@ -18,6 +18,7 @@ export class DeviceRepository {
     merchantId: string;
     merchantName?: string;
     serialNumber?: string | null;
+    activationCode?: string | null;
     notes?: string | null;
     status?: RecordStatus;
     createdBy: string;
@@ -25,6 +26,39 @@ export class DeviceRepository {
   }): Promise<DeviceEntity> {
     try {
       return await this.merchants.requireDataSource().transaction(async manager => {
+        await manager.query('SELECT id FROM public.merchants WHERE id = $1 FOR UPDATE', [data.merchantId]);
+        const [plan] = await manager.query(`
+          SELECT p.terminal_limit AS "terminalLimit"
+          FROM public.subscriptions s
+          JOIN public.plans p ON p.id::text = COALESCE(to_jsonb(s)->>'plan_id', to_jsonb(s)->>'planId')
+          WHERE COALESCE(to_jsonb(s)->>'merchant_id', to_jsonb(s)->>'merchantId') = $1
+            AND s.status = 'ACTIVE'
+          ORDER BY s.created_at DESC NULLS LAST, s.id DESC
+          LIMIT 1
+        `, [data.merchantId]);
+        if (plan?.terminalLimit == null) {
+          throw new BadRequestException('Merchant has no active plan with a terminal limit');
+        }
+        const [{ count }] = await manager.query(`
+          SELECT count(*)::integer AS count
+          FROM public.devices
+          WHERE merchant_id::text = $1 AND status = 'ACTIVE' AND COALESCE(is_deleted, false) = false
+        `, [data.merchantId]);
+        if (Number(count) >= Number(plan.terminalLimit)) {
+          throw new ConflictException(`Plan allows ${plan.terminalLimit} devices; ${count} are already active`);
+        }
+
+        const serialNumber = data.serialNumber?.trim() || null;
+        if (serialNumber) {
+          const [duplicate] = await manager.query(`
+            SELECT 1 FROM public.devices
+            WHERE merchant_id::text = $1 AND COALESCE(is_deleted, false) = false
+              AND lower(btrim(serial_number)) = lower($2)
+            LIMIT 1
+          `, [data.merchantId, serialNumber]);
+          if (duplicate) throw new ConflictException('Device serial number already exists for this merchant');
+        }
+
         // Serialize code allocation so concurrent creates cannot choose the same code.
         await manager.query('SELECT pg_advisory_xact_lock(724621, 56)');
         const rows: Array<{ maxCode: string | null }> = await manager.query(`
@@ -34,16 +68,24 @@ export class DeviceRepository {
         `);
         const nextCode = Number(rows[0]?.maxCode ?? 0) + 1;
         const deviceCode = `DVC_${String(nextCode).padStart(5, '0')}`;
-        let deviceActiveCode = '';
-        for (let attempt = 0; attempt < 10; attempt += 1) {
-          const candidate = `PK-${randomInt(100000, 1000000)}`;
+        let deviceActiveCode = data.activationCode?.trim() || '';
+        if (deviceActiveCode) {
           const existing = await manager.query(
             'SELECT 1 FROM public.devices WHERE device_active_code = $1 OR authorization_code = $1 LIMIT 1',
-            [candidate],
+            [deviceActiveCode],
           );
-          if (existing.length === 0) {
-            deviceActiveCode = candidate;
-            break;
+          if (existing.length > 0) throw new ConflictException('Activation key already exists');
+        } else {
+          for (let attempt = 0; attempt < 10; attempt += 1) {
+            const candidate = `PK-${randomInt(100000, 1000000)}`;
+            const existing = await manager.query(
+              'SELECT 1 FROM public.devices WHERE device_active_code = $1 OR authorization_code = $1 LIMIT 1',
+              [candidate],
+            );
+            if (existing.length === 0) {
+              deviceActiveCode = candidate;
+              break;
+            }
           }
         }
         if (!deviceActiveCode) {
@@ -60,7 +102,7 @@ export class DeviceRepository {
           deviceType: data.deviceType,
           merchantId: data.merchantId,
           merchantName: data.merchantName || data.merchantId,
-          serialNumber: data.serialNumber ?? null,
+          serialNumber,
           notes: data.notes ?? null,
           status: data.status || RecordStatus.ACTIVE,
           createdBy: data.createdBy,
@@ -79,11 +121,12 @@ export class DeviceRepository {
       });
     } catch (error: any) {
       if ((error?.driverError?.code || error?.code) === '23505') {
-        throw new ConflictException('Device code, serial number, or activation code already exists');
+        throw new ConflictException('Device code or activation code already exists');
       }
       throw error;
     }
   }
+  //
 
   private repository() {
     return this.merchants.requireDataSource().getRepository(MerchantDeviceEntity);
@@ -93,7 +136,10 @@ export class DeviceRepository {
     const rows = await this.repository()
       .createQueryBuilder('mapping')
       .innerJoinAndSelect('mapping.device', 'device', 'device.isDeleted = false')
-      .where('mapping.merchantId = :merchantId', { merchantId })
+      // merchant_devices.merchant_id is varchar in databases created by the
+      // current schema bootstrap, so compare as text instead of uuid.
+      .where('mapping.merchant_id::text = CAST(:merchantId AS text)', { merchantId })
+      .andWhere('device.merchant_id::text = CAST(:merchantId AS text)', { merchantId })
       .andWhere('mapping.isDeleted = false')
       .orderBy('mapping.createdAt', 'DESC')
       .getMany();
@@ -109,6 +155,7 @@ export class DeviceRepository {
         WHERE merchant_device.merchant_id = :merchantId
           AND merchant_device.is_deleted = false
       )`, { merchantId })
+      .andWhere('device.merchant_id::text = CAST(:merchantId AS text)', { merchantId })
       .andWhere('device.is_deleted = false')
       .andWhere(`NOT EXISTS (
         SELECT 1 FROM public.store_devices store_device
@@ -133,12 +180,7 @@ export class DeviceRepository {
     const repository = this.merchants.requireDataSource().getRepository(DeviceEntity);
     const buildQuery = (withFilters: boolean) => {
       const query = repository.createQueryBuilder('device')
-        .innerJoin(
-          'public.merchant_devices',
-          'mapping',
-          'mapping.device_id = device.id AND mapping.is_deleted = false',
-        )
-        .where('mapping.merchant_id = :merchantId', { merchantId: filters.merchantId })
+        .where('device.merchant_id::text = CAST(:merchantId AS text)', { merchantId: filters.merchantId })
         .andWhere('device.is_deleted = false');
 
       if (!withFilters) return query;
@@ -160,7 +202,7 @@ export class DeviceRepository {
     };
 
     const [devices, total] = await buildQuery(true)
-      .orderBy('device.created_at', 'DESC')
+      .orderBy('device.createdAt', 'DESC')
       .skip((filters.page - 1) * filters.limit)
       .take(filters.limit)
       .getManyAndCount();

@@ -1,5 +1,6 @@
-import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { EntityManager, ILike, Repository } from 'typeorm';
+import { StoreVendorPaymentEntity } from '../../entities/store-vendor-payment.entity';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Brackets, EntityManager, IsNull, Not, Repository } from 'typeorm';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { VendorEntity, VendorStatus, VendorType } from '../../entities/vendor.entity';
 import { CreateVendorDto, UpdateVendorDto } from './vendor.dto';
@@ -14,6 +15,18 @@ export class VendorRepository {
   private repo?: Repository<VendorEntity>;
 
   constructor(@Inject(MerchantRepository) private readonly merchants: MerchantRepository) {}
+
+  async createStoreVendorPayment(body: Record<string, unknown>, actor?: { id?: string; merchantId?: string; storeId?: string; role?: string }) {
+    return StoreVendorPaymentEntity.createPayment(this.merchants.requireDataSource(), body, actor);
+  }
+
+  async listStoreVendorPayments(merchantId?: string, storeId?: string, shiftId?: string) {
+    return StoreVendorPaymentEntity.listPayments(this.merchants.requireDataSource(), merchantId, storeId, shiftId);
+  }
+
+  async changeStoreVendorPayment(id: string, patch: Record<string, unknown>, softDelete = false) {
+    return StoreVendorPaymentEntity.changePayment(this.merchants.requireDataSource(), id, patch, softDelete);
+  }
 
   private store() {
     this.repo ??= this.merchants.requireDataSource().getRepository(VendorEntity);
@@ -39,7 +52,7 @@ export class VendorRepository {
     const normalizedEmail = optionalText(email)?.toLowerCase();
     if (!normalizedEmail) return;
 
-    const query = repository.createQueryBuilder('vendor').where('vendor.isDeleted = false').andWhere('LOWER(BTRIM(vendor.email)) = :email', {
+    const query = repository.createQueryBuilder('vendor').where('vendor.deletedAt IS NULL').andWhere('LOWER(BTRIM(vendor.email)) = :email', {
       email: normalizedEmail,
     });
     if (excludeId) query.andWhere('vendor.id != :excludeId', { excludeId });
@@ -66,40 +79,47 @@ export class VendorRepository {
       vendorType?: string;
       status?: string;
       search?: string;
-      isDeleted?: boolean;
+      includeDeleted?: boolean;
     } = {},
   ): Promise<VendorEntity[]> {
-    const where: Record<string, unknown> = {
-      isDeleted: query.isDeleted ?? false,
-    };
-    if (query.vendorType) where.vendorType = query.vendorType;
-    if (query.status) where.status = query.status;
-    if (query.search?.trim()) {
-      const search = ILike(`%${query.search.trim()}%`);
-      return this.store().find({
-        where: [
-          { ...where, vendorName: search },
-          { ...where, vendorCode: search },
-          { ...where, contactPerson: search },
-          { ...where, productCategory: search },
-        ],
-        order: { vendorName: 'ASC', id: 'ASC' },
-      });
+    const builder = this.store().createQueryBuilder('vendor');
+    if (query.includeDeleted) {
+      builder.andWhere(
+        new Brackets((where) => {
+          where.where('vendor.deletedAt IS NOT NULL').orWhere('vendor.status = :inactiveStatus', {
+            inactiveStatus: VendorStatus.INACTIVE,
+          });
+        }),
+      );
+    } else {
+      builder.andWhere('vendor.deletedAt IS NULL');
     }
-    return this.store().find({
-      where,
-      order: { vendorName: 'ASC', id: 'ASC' },
-    });
+    if (query.vendorType) builder.andWhere('vendor.vendorType = :vendorType', { vendorType: query.vendorType });
+    if (query.status) builder.andWhere('vendor.status = :status', { status: query.status });
+    if (query.search?.trim()) {
+      const search = `%${query.search.trim()}%`;
+      builder.andWhere(
+        new Brackets((where) => {
+          where
+            .where('vendor.vendorName ILIKE :search', { search })
+            .orWhere('vendor.vendorCode ILIKE :search', { search })
+            .orWhere('vendor.contactPerson ILIKE :search', { search })
+            .orWhere('vendor.productCategory ILIKE :search', { search });
+        }),
+      );
+    }
+    return builder.orderBy('vendor.vendorName', 'ASC').addOrderBy('vendor.id', 'ASC').getMany();
   }
 
-  async getById(id: string, isDeleted = false): Promise<VendorEntity> {
-    const vendor = await this.store().findOne({ where: { id, isDeleted } });
+  async getById(id: string, includeDeleted = false): Promise<VendorEntity> {
+    const vendor = await this.store().findOne({ where: { id, deletedAt: includeDeleted ? Not(IsNull()) : IsNull() } });
     if (!vendor) throw new NotFoundException(`Vendor '${id}' not found`);
     return vendor;
   }
 
-  async create(dto: CreateVendorDto, actorId: string): Promise<VendorEntity> {
+  async create(dto: CreateVendorDto, actorId: string, merchantId?: string): Promise<VendorEntity> {
     this.assertOrganizerContact(dto.vendorType, dto.contactPerson);
+    const merchantUuid = merchantId ? await this.requireMerchantUuid(merchantId) : null;
     const email = optionalText(dto.email)?.toLowerCase();
     let vendorCode = optionalText(dto.vendorCode);
     try {
@@ -128,6 +148,13 @@ export class VendorRepository {
           status: dto.status || VendorStatus.ACTIVE,
         });
         await repository.insert(entity);
+        if (merchantUuid) {
+          await manager.query(
+            `INSERT INTO public.merchant_vendors (merchant_id, vendor_id, status)
+             VALUES ($1::uuid, $2::uuid, 'ACTIVE')`,
+            [merchantUuid, entity.id],
+          );
+        }
         return repository.findOneByOrFail({ id: entity.id });
       });
     } catch (error: any) {
@@ -143,10 +170,16 @@ export class VendorRepository {
       return await this.merchants.requireDataSource().transaction(async (manager) => {
         await manager.query('SELECT pg_advisory_xact_lock(724621, 43)');
         const repository = manager.getRepository(VendorEntity);
+        const restoring = dto.status === VendorStatus.ACTIVE;
         const existing = await repository.findOne({
-          where: { id, isDeleted: false },
+          where: restoring ? { id } : { id, deletedAt: IsNull() },
         });
         if (!existing) throw new NotFoundException(`Vendor '${id}' not found`);
+        if (dto.status === VendorStatus.INACTIVE) {
+          existing.deletedAt ??= new Date();
+        } else if (restoring) {
+          existing.deletedAt = null;
+        }
 
         if (dto.email !== undefined) {
           const email = optionalText(dto.email)?.toLowerCase();
@@ -183,8 +216,11 @@ export class VendorRepository {
 
   async remove(id: string, actorId: string): Promise<void> {
     await this.getById(id);
-    const deletedAt = new Date();
-    await this.store().update({ id, isDeleted: false }, { isDeleted: true, deletedAt, updatedAt: deletedAt, updatedBy: actorId });
+    const now = new Date();
+    await this.store().update(
+      { id, deletedAt: IsNull() },
+      { status: VendorStatus.INACTIVE, deletedAt: now, updatedAt: now, updatedBy: actorId },
+    );
   }
 
   private async requireMerchantUuid(merchantId: string): Promise<string> {
@@ -193,7 +229,17 @@ export class VendorRepository {
     return uuid;
   }
 
-  async listMerchantVendors(merchantId: string, query: { search?: string; vendorType?: string; status?: string } = {}): Promise<any[]> {
+  async assertMerchantVendor(merchantId: string, vendorId: string): Promise<void> {
+    const merchantUuid = await this.requireMerchantUuid(merchantId);
+    const rows = await this.merchants.requireDataSource().query(
+      `SELECT 1 FROM public.merchant_vendors
+       WHERE merchant_id = $1::uuid AND vendor_id = $2::uuid AND status = 'ACTIVE' LIMIT 1`,
+      [merchantUuid, vendorId],
+    );
+    if (!rows.length) throw new ForbiddenException('You can only access your own merchant vendors');
+  }
+
+  async listMerchantVendors(merchantId: string, query: { search?: string; vendorType?: string; status?: string; includeDeleted?: boolean } = {}): Promise<any[]> {
     const merchantUuid = await this.requireMerchantUuid(merchantId);
     const db = this.merchants.requireDataSource();
     const params: unknown[] = [merchantUuid];
@@ -209,8 +255,10 @@ export class VendorRepository {
       JOIN public.vendors v ON v.id = mv.vendor_id
       WHERE mv.merchant_id = $1
         AND mv.status = 'ACTIVE'
-        AND v.is_deleted = false
     `;
+    sql += query.includeDeleted
+      ? ` AND (v.deleted_at IS NOT NULL OR v.status = 'INACTIVE')`
+      : ` AND v.deleted_at IS NULL`;
     if (query.status) {
       params.push(query.status);
       sql += ` AND v.status = $${params.length}`;
@@ -245,7 +293,7 @@ export class VendorRepository {
       FROM public.vendors v
       LEFT JOIN public.merchant_vendors mv
         ON mv.vendor_id = v.id AND mv.merchant_id = $1
-      WHERE v.is_deleted = false
+      WHERE v.deleted_at IS NULL
     `;
     if (query.status) {
       params.push(query.status);
@@ -277,7 +325,7 @@ export class VendorRepository {
     const uniqueIds = [...new Set(vendorIds.map(String))];
     if (!uniqueIds.length) throw new BadRequestException('vendorIds is required');
 
-    const found = await db.query(`SELECT id FROM public.vendors WHERE id = ANY($1::uuid[]) AND is_deleted = false`, [uniqueIds]);
+    const found = await db.query(`SELECT id FROM public.vendors WHERE id = ANY($1::uuid[]) AND deleted_at IS NULL`, [uniqueIds]);
     if (found.length !== uniqueIds.length) {
       throw new NotFoundException('One or more vendors were not found');
     }

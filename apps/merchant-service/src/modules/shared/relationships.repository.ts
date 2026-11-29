@@ -26,6 +26,17 @@ function quoteIdent(name: string): string {
   return `"${name.replace(/"/g, '""')}"`;
 }
 
+function camelizeRelationshipPayload(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(camelizeRelationshipPayload);
+  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  const result: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    const camelKey = key.replace(/_([a-zA-Z0-9])/g, (_, letter: string) => letter.toUpperCase());
+    result[camelKey] = camelizeRelationshipPayload(child);
+  }
+  return result;
+}
+
 @Injectable()
 export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
   private db!: DataSource;
@@ -990,8 +1001,8 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
                f.name,
                f.description,
                f.status,
-               COALESCE(to_jsonb(f)->>'feature_key', to_jsonb(f)->>'feature_code') AS "featureKey",
-               to_jsonb(f)->>'feature_type' AS "featureType",
+               MAX(COALESCE(to_jsonb(f)->>'feature_key', to_jsonb(f)->>'feature_code')) AS "featureKey",
+               MAX(to_jsonb(f)->>'feature_type') AS "featureType",
                ARRAY_AGG(DISTINCT stf.store_type_id) AS "storeTypeIds"
              FROM public.store_type_features stf
              JOIN public.features f ON f.id = stf.feature_id
@@ -1223,7 +1234,9 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
   ): { items: Record<string, unknown>[]; skipExisting: boolean } {
     if (!body || typeof body !== 'object' || Array.isArray(body))
       throw new BadRequestException('Provide { items: [...] }');
-    const payload = body as Record<string, unknown>;
+    const payload = (config.name === 'StoreTypeFeatures'
+      ? camelizeRelationshipPayload(body)
+      : body) as Record<string, unknown>;
     const idAlias = `${config.childKey}s`;
     const hasItems = 'items' in payload;
     const hasIds = idAlias in payload || 'ids' in payload;
@@ -1773,7 +1786,7 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
   private async resolveMerchantCode(identifier: string): Promise<string> {
     this.id(identifier, 'merchantId');
     const rows = await this.db.query(
-      'SELECT merchant_id AS id FROM public.merchants WHERE merchant_id=$1 OR merchant_code=$1 OR id::text=$1 LIMIT 1',
+      'SELECT merchant_code AS id FROM public.merchants WHERE merchant_code=$1 OR id::text=$1 LIMIT 1',
       [identifier],
     );
     if (!rows.length) throw new NotFoundException('Merchant not found');
@@ -1789,13 +1802,13 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
     let rows: Array<{ id: string }> = [];
     if (config.name === 'EmployeeStores') {
       rows = await this.db.query(
-        `SELECT m.merchant_id AS id FROM public.employees e
+        `SELECT m.merchant_code AS id FROM public.employees e
          JOIN public.merchants m ON m.id=e.merchant_id WHERE e.id=$1::uuid LIMIT 1`,
         [parent],
       );
     } else if (config.name === 'EmployeeStoreRoles') {
       rows = await this.db.query(
-        `SELECT m.merchant_id AS id FROM public.employee_stores es
+        `SELECT m.merchant_code AS id FROM public.employee_stores es
          JOIN public.merchants m ON m.id=es.merchant_id WHERE es.id=$1::uuid LIMIT 1`,
         [parent],
       );
@@ -1806,7 +1819,7 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
 
   private async resolveMerchantUuid(identifier: string): Promise<string> {
     const rows = await this.db.query(
-      'SELECT m.id FROM public.merchants m WHERE m.merchant_id=$1 OR m.merchant_code=$1 OR m.id::text=$1 ORDER BY m.created_at ASC NULLS LAST, m.id LIMIT 1',
+      'SELECT m.id FROM public.merchants m WHERE m.merchant_code=$1 OR m.id::text=$1 ORDER BY m.created_at ASC NULLS LAST, m.id LIMIT 1',
       [identifier],
     );
     if (!rows.length) throw new NotFoundException('Merchant not found');
