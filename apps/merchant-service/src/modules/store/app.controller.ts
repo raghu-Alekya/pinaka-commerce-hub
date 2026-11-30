@@ -1278,6 +1278,76 @@ export class AppController {
     return this.merchantRepository.getStoreProductsByCategoryId(store.id, categoryId);
   }
 
+  private async dynamicPricingStore(storeId: string, request: { user?: { merchantId?: string; storeId?: string; accountType?: string; role?: string } }) {
+    const store = await this.merchantRepository.getStoreById(storeId);
+    if (!store) throw new NotFoundException('Store not found');
+    const actor = request.user;
+    if (!actor) throw new ForbiddenException('Store access denied');
+    if (actor.accountType === 'merchant' || actor.accountType === 'employee' || actor.merchantId) {
+      if (!actor.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+        throw new ForbiddenException('Store access denied');
+      }
+      if (actor.storeId && actor.storeId !== store.id && actor.storeId !== store.storeCode) {
+        throw new ForbiddenException('Store access denied');
+      }
+    } else if (!['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(String(actor.role || '').toUpperCase())) {
+      throw new ForbiddenException('Store access denied');
+    }
+    return store;
+  }
+
+  @Get('store/:storeId/dynamic-pricing')
+  @RequireAuth()
+  async listDynamicPricing(@Param('storeId') storeId: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.listDynamicPricing(storeId);
+  }
+
+  @Get('store/:storeId/dynamic-pricing/products')
+  @RequireAuth()
+  async searchDynamicPricingProducts(@Param('storeId') storeId: string, @Query('search') search: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.searchDynamicPricingProducts(storeId, search ?? '');
+  }
+
+  @Get('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async getDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    const record = await this.merchantRepository.getDynamicPricing(storeId, id);
+    if (!record) throw new NotFoundException('Dynamic pricing setup not found');
+    return record;
+  }
+
+  @Post('store/:storeId/dynamic-pricing')
+  @RequireAuth()
+  async createDynamicPricing(@Param('storeId') storeId: string, @Body() body: { category_id?: string; product_id?: string; json_data?: unknown }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.saveDynamicPricing(storeId, null, body, request.user?.id);
+  }
+
+  @Put('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async updateDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Body() body: { category_id?: string; product_id?: string; json_data?: unknown }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.saveDynamicPricing(storeId, id, body, request.user?.id);
+  }
+
+  @Delete('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async removeDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.deleteDynamicPricing(storeId, id, request.user?.id);
+  }
+
+  @Patch('store/:storeId/dynamic-pricing/:id/status')
+  @RequireAuth()
+  async setDynamicPricingStatus(@Param('storeId') storeId: string, @Param('id') id: string, @Body() body: { active?: boolean }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    if (typeof body?.active !== 'boolean') throw new BadRequestException('active must be a boolean');
+    return this.merchantRepository.setDynamicPricingStatus(storeId, id, body.active, request.user?.id);
+  }
+
   @Get('stores/:storeId/configuration')
   async getStoreConfiguration(@Param('storeId') storeId: string) {
     const store = await this.merchantRepository.getStoreById(storeId);
