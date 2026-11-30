@@ -3,6 +3,7 @@ import { fetchPosTaxConfiguration } from '../store-pos-configuration/pos-tax-syn
 import { StoreVendorPaymentEntity } from '../../entities/store-vendor-payment.entity';
 import { groupFeaturesByCategory } from '../master/common/master-list';
 import { MerchantOnboardingDto } from './onboarding.dto';
+import { ensureProductSchema } from '../store/product.schema';
 import { nationalPhone } from './countries';
 import { encryptMerchantPassword } from './merchant-password-crypto';
 import { storeSetup } from '../master/store-setup/store-setup';
@@ -127,6 +128,7 @@ import { StorePosConfigurationEntity } from '../../entities/store-pos-configurat
 import { PosEmployeeAttendanceEntity } from '../../entities/pos-employee-attendance.entity';
 import { ensureMerchantDevicesSchema } from '../device/device.schema';
 import { FileStorageService } from '../file-storage/file-storage.service';
+import { ProductEntity } from '../../entities/product.entity';
 
 interface WordPressProductNode {
   id?: number;
@@ -911,6 +913,13 @@ export class MerchantRepository implements OnModuleInit {
       throw error;
     }
   }
+  getDataSource(): DataSource {
+  if (!this.dataSource?.isInitialized) {
+    throw new Error('Merchant database connection is not initialized');
+  }
+
+  return this.dataSource;
+}
 
   private dataSource!: DataSource;
   private merchantRepo!: Repository<MerchantEntity>;
@@ -984,6 +993,7 @@ export class MerchantRepository implements OnModuleInit {
         MerchantVendorEntity,
         MerchantTendorEntity,
         StoreEmployeeFastkeyEntity,
+        ProductEntity,
       ],
       { synchronize: false, legacyQueryColumns: true },
       );
@@ -1023,6 +1033,7 @@ export class MerchantRepository implements OnModuleInit {
     await ensureEmployeeStoreSchema(this.dataSource);
     await this.migrateEncryptedPinsToPlaintext();
     await this.ensureStoreCategoriesTable();
+    await ensureProductSchema(this.dataSource);
     // Existing merchant_vendors tables may predate this pairwise key. The
     // mapping endpoint's ON CONFLICT target requires a matching unique index.
     await this.dataSource.query(`
