@@ -129,6 +129,8 @@ import { PosEmployeeAttendanceEntity } from '../../entities/pos-employee-attenda
 import { ensureMerchantDevicesSchema } from '../device/device.schema';
 import { FileStorageService } from '../file-storage/file-storage.service';
 import { ProductEntity } from '../../entities/product.entity';
+import { ProductCategoryEntity } from '../../entities/product-category.entity';
+import { ProductTagEntity } from '../../entities/product-tag.entity';
 
 interface WordPressProductNode {
   id?: number;
@@ -994,6 +996,8 @@ export class MerchantRepository implements OnModuleInit {
         MerchantTendorEntity,
         StoreEmployeeFastkeyEntity,
         ProductEntity,
+        ProductCategoryEntity,
+        ProductTagEntity,
       ],
       { synchronize: false, legacyQueryColumns: true },
       );
