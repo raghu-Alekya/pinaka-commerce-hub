@@ -55,6 +55,8 @@ function harness(options: {
   order?: boolean;
   payroc?: GatewayOutcome;
   kickback?: GatewayOutcome;
+  /** Direct order lookup misses. The payment id plus client order id still resolves it. */
+  resolveByPayment?: boolean;
 } = {}) {
   const payments = options.payments ?? [payment()];
   const calls: Array<Record<string, unknown>> = [];
@@ -77,8 +79,14 @@ function harness(options: {
           }
           return [];
         }
+        if (sql.includes('JOIN public.store_orders')) {
+          return options.resolveByPayment ? [{ order_id: orderId, store_id: storeId }] : [];
+        }
+        if (sql.includes('FROM public.store_orders')) {
+          if (options.order === false || options.resolveByPayment) return [];
+          return [{ order_id: orderId, store_id: storeId }];
+        }
         if (sql.includes('FROM public.store_pos_payments')) return payments;
-        if (sql.includes('FROM public.store_orders')) return options.order === false ? [] : [{ order_id: orderId, store_id: storeId }];
         throw new Error(`Unexpected SQL: ${sql}`);
       },
     }),
@@ -95,9 +103,22 @@ function harness(options: {
   return { service, calls, updates, statements, payments };
 }
 
+test('a client order id is resolved through the payment when the order row uses another store id', async () => {
+  const { service, calls } = harness({ resolveByPayment: true });
+  const result = await service.voidPayment({
+    order_id: '263354819',
+    transaction_id: 'PAY1',
+    amount: 4,
+    local_id: 'client-order-void',
+  }, context);
+  assert.equal(result.status, 'partially_voided');
+  assert.equal(result.order_id, orderId);
+  assert.equal(calls.length, 1);
+});
+
 test('Payroc partial voids stay on the payment and a later void cannot exceed the remainder', async () => {
   const { service, calls, payments, statements } = harness();
-  const first = await service.voidPayment({ order_id: orderId, payment_id: paymentId, amount: 4, local_id: 'void-1' }, context);
+  const first = await service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', amount: 4, local_id: 'void-1' }, context);
   assert.equal(first.status, 'partially_voided');
   assert.equal(first.voided_amount, 4);
   assert.equal(first.total_voided, 4);
@@ -106,14 +127,14 @@ test('Payroc partial voids stay on the payment and a later void cannot exceed th
   assert.equal(payments[0].is_void, false);
   assert.equal(payments[0].status, 'completed');
 
-  const second = await service.voidPayment({ order_id: orderId, payment_id: paymentId, amount: 3, local_id: 'void-2' }, context);
+  const second = await service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', amount: 3, local_id: 'void-2' }, context);
   assert.equal(second.status, 'partially_voided');
   assert.equal(second.total_voided, 7);
   assert.equal(second.remaining_voidable, 3);
   assert.equal(calls.length, 2);
 
   await assert.rejects(
-    () => service.voidPayment({ order_id: orderId, payment_id: paymentId, amount: 3.01, local_id: 'void-3' }, context),
+    () => service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', amount: 3.01, local_id: 'void-3' }, context),
     (error: unknown) => error instanceof BadRequestException && /exceeds/.test(error.message),
   );
   assert.equal(calls.length, 2);
@@ -123,14 +144,14 @@ test('Payroc partial voids stay on the payment and a later void cannot exceed th
 
 test('Payroc full void reverses the open balance and marks the payment voided', async () => {
   const { service, calls, payments } = harness();
-  const result = await service.voidPayment({ order_id: orderId, payment_id: paymentId, local_id: 'void-full' }, context);
+  const result = await service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', local_id: 'void-full' }, context);
   assert.equal(result.status, 'voided');
   assert.equal(result.voided_amount, 10);
   assert.equal(result.remaining_voidable, 0);
   assert.equal(calls[0].amount, undefined);
   assert.equal(payments[0].is_void, true);
   assert.equal(payments[0].status, 'voided');
-  const replay = await service.voidPayment({ order_id: orderId, payment_id: paymentId, local_id: 'void-full' }, context);
+  const replay = await service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', local_id: 'void-full' }, context);
   assert.equal(replay.status, 'voided');
   assert.equal(calls.length, 1);
 });
@@ -208,10 +229,10 @@ test('each payment uses its own gateway', async () => {
   });
   await assert.rejects(
     () => service.voidPayment({ order_id: orderId, local_id: 'missing-payment' }, context),
-    (error: unknown) => error instanceof BadRequestException && /payment_id is required/.test(error.message),
+    (error: unknown) => error instanceof BadRequestException && /transaction_id is required/.test(error.message),
   );
-  const partial = await service.voidPayment({ order_id: orderId, payment_id: payroc.id, amount: 2, local_id: 'payroc-part' }, context);
-  const full = await service.voidPayment({ order_id: orderId, payment_id: kickback.id, local_id: 'kickback-full' }, context);
+  const partial = await service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', amount: 2, local_id: 'payroc-part' }, context);
+  const full = await service.voidPayment({ order_id: orderId, transaction_id: 'KB9', local_id: 'kickback-full' }, context);
   assert.equal(partial.provider, 'payroc');
   assert.equal(full.provider, 'kickback');
   assert.equal(calls[0].gateway, 'payroc');
@@ -222,13 +243,13 @@ test('each payment uses its own gateway', async () => {
 test('cash and an already voided payment are rejected before a gateway call', async () => {
   const cash = harness({ payments: [payment({ provider: null, provider_transaction_id: null })] });
   await assert.rejects(
-    () => cash.service.voidPayment({ order_id: orderId, payment_id: paymentId, local_id: 'cash' }, context),
-    /card gateway/,
+    () => cash.service.voidPayment({ order_id: orderId, local_id: 'cash' }, context),
+    /voidable card payment/,
   );
   assert.equal(cash.calls.length, 0);
   const done = harness({ payments: [payment({ is_void: true, status: 'voided' })] });
   await assert.rejects(
-    () => done.service.voidPayment({ order_id: orderId, payment_id: paymentId, local_id: 'again' }, context),
+    () => done.service.voidPayment({ order_id: orderId, transaction_id: 'PAY1', local_id: 'again' }, context),
     /already voided/,
   );
   assert.equal(done.calls.length, 0);
