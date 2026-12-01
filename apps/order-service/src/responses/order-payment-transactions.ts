@@ -70,6 +70,14 @@ export function groupOrderPaymentTransactions(
   return grouped;
 }
 
+/** One gateway transaction id for the order. Empty when the order has no card sale id. */
+export function cardTransactionId(transactions: OrderPaymentTransaction[] | null | undefined): string {
+  const ids = (transactions ?? [])
+    .map((payment) => String(payment.transaction_id || '').trim())
+    .filter((id, index, all) => id.length > 0 && all.indexOf(id) === index);
+  return ids[0] ?? '';
+}
+
 export function attachPaymentTransactionsToOrder<T extends object>(
   order: T,
   transactions: OrderPaymentTransaction[] | null | undefined,

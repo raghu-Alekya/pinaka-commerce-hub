@@ -515,3 +515,33 @@ test('total-orders does not add a second loyalty fee or reduce the total again',
   assert.equal(loyalty.length, 1);
   assert.equal(order.total, '90.00');
 });
+
+test('total-orders attaches card payments by the internal order id', () => {
+  const sample = row('completed');
+  sample.order.clientOrderId = '263354819';
+  sample.refunds = [];
+  const cardPayment = {
+    payment_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    transaction_id: 'M2MJOG6O2Y',
+    provider: 'payroc',
+    payment_method: 'card',
+    payment_method_title: 'Card',
+    amount: 10,
+    currency: 'USD',
+    status: 'completed',
+    is_void: false,
+    refund_amount: 0,
+    refundable_remaining: 10,
+    voided_amount: 0,
+    payment_at: '2026-12-01T07:30:00.000Z',
+    gateway: null,
+  };
+  const presented = new OrderListPresenter().present(1, 10, 1, [sample], new Map(), new Map([
+    [sample.order.id, [cardPayment]],
+  ])).orders_data[0];
+  assert.equal(presented.id, 263354819);
+  assert.equal(presented.transaction_id, 'M2MJOG6O2Y');
+  assert.equal(presented.payment_transactions, undefined);
+  const cashOrder = new OrderListPresenter().present(1, 10, 1, [sample]).orders_data[0];
+  assert.equal(cashOrder.transaction_id, '');
+});

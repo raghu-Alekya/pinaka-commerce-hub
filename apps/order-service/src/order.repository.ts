@@ -3978,8 +3978,12 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         WHERE payment.order_id = ANY($1::uuid[])
           AND payment.deleted_at IS NULL
           AND payment.entry_type = 'payment'
-          AND lower(replace(replace(payment.payment_method, '_', '-'), ' ', '-'))
-              IN ('card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card')
+          AND (
+            lower(replace(replace(payment.payment_method, '_', '-'), ' ', '-'))
+              IN ('card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card', 'cardpayment', 'card-payment')
+            OR lower(replace(replace(COALESCE(payment.payment_method_title, ''), '_', '-'), ' ', '-'))
+              IN ('card', 'card-payment', 'cardpayment', 'credit-card', 'debit-card')
+          )
         ORDER BY payment.payment_at ASC, payment.created_at ASC`,
       [ids],
     ) as CardPaymentTransactionRow[];

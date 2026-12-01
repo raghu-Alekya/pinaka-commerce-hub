@@ -4,6 +4,7 @@ import type { OrderEntity } from '../entities/order.entity';
 import { PaymentStatus } from '../entities/order.entity';
 import type { OrderItemEntity } from '../entities/order-item.entity';
 import type { StoreOrderEntity } from '../entities/store-order.entity';
+import { cardTransactionId, type OrderPaymentTransaction } from './order-payment-transactions';
 
 export interface OrderListRequest {
   page?: string;
@@ -42,12 +43,17 @@ export class OrderListPresenter {
       effectiveStatus?: string;
     }>,
     redemptionSettings: Map<string, { points: number; amount: number }> = new Map(),
+    paymentTransactions: Map<string, OrderPaymentTransaction[]> = new Map(),
   ) {
     return {
       order_total_count: total,
       page,
       per_page: perPage,
-      orders_data: rows.map((row) => this.orderRow(row, redemptionSettings.get(row.order.storeId))),
+      orders_data: rows.map((row) => this.orderRow(
+        row,
+        redemptionSettings.get(row.order.storeId),
+        paymentTransactions.get(row.order.id) ?? null,
+      )),
     };
   }
 
@@ -58,7 +64,7 @@ export class OrderListPresenter {
     products: Map<string, unknown>;
     refunds: Array<{ amount: unknown; metadata: Record<string, unknown> | null }>;
     effectiveStatus?: string;
-  }, redemptionSetting?: { points: number; amount: number }) {
+  }, redemptionSetting?: { points: number; amount: number }, paymentTransactions: OrderPaymentTransaction[] | null = null) {
     const { order, storeOrder } = row;
     const request = (order.requestPayload || {}) as Record<string, unknown>;
     const timeZone = storeOrder?.timezone || 'UTC';
@@ -129,6 +135,7 @@ export class OrderListPresenter {
       refund_order_total: totalNumber,
       refund_total: refundTotal,
       net_payment: this.round(Math.max(0, totalNumber - refundTotal)),
+      transaction_id: cardTransactionId(paymentTransactions),
     };
   }
 
