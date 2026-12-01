@@ -69,10 +69,11 @@ export class VoidPaymentService {
       throw new BadRequestException('Void amount must be greater than zero');
     }
     const localId = attemptLocalId(body, context.idempotencyKey);
-    const order = await this.findOrder(context.storeId, orderKey);
+    const transactionKey = String(body.transaction_id ?? body.transactionId ?? '').trim();
+    const order = await this.findOrder(context.storeId, orderKey, transactionKey);
     if (!order) throw new NotFoundException('Invalid order ID');
     const payments = await this.listPayments(order.order_id);
-    const payment = this.selectPayment(payments, body.payment_id);
+    const payment = this.selectPayment(payments, transactionKey);
     const provider = String(payment.provider || '').trim().toLowerCase();
     if (provider !== 'payroc' && provider !== 'kickback') {
       throw new BadRequestException('This payment cannot be voided through a card gateway');
@@ -173,17 +174,16 @@ export class VoidPaymentService {
     });
   }
 
-  private selectPayment(payments: PaymentRow[], requestedId: unknown): PaymentRow {
-    const paymentId = String(requestedId ?? '').trim();
-    if (paymentId) {
-      const match = payments.find((row) => row.id === paymentId);
+  private selectPayment(payments: PaymentRow[], requestedTransactionId: string): PaymentRow {
+    if (requestedTransactionId) {
+      const match = payments.find((row) => String(row.provider_transaction_id || '').trim() === requestedTransactionId);
       if (!match) throw new NotFoundException('Payment was not found');
       return match;
     }
     const eligible = payments.filter((row) => !row.is_void && (row.provider === 'payroc' || row.provider === 'kickback'));
     if (eligible.length === 1) return eligible[0];
     if (eligible.length === 0) throw new BadRequestException('No voidable card payment was found');
-    throw new BadRequestException('payment_id is required when the order has more than one payment');
+    throw new BadRequestException('transaction_id is required when the order has more than one payment');
   }
 
   private record(
@@ -253,7 +253,7 @@ export class VoidPaymentService {
     };
   }
 
-  private async findOrder(storeId: string, orderKey: string): Promise<OrderRow | null> {
+  private async findOrder(storeId: string, orderKey: string, transactionId: string): Promise<OrderRow | null> {
     const params = [storeId, orderKey];
     const rows = await this.query<OrderRow>(
       `SELECT sale.order_id::text AS order_id, sale.store_id::text AS store_id
@@ -262,9 +262,16 @@ export class VoidPaymentService {
           AND (
             sale.order_id::text = $2
             OR sale.id::text = $2
-            OR sale.client_order_id = $2
-            OR sale.order_number = $2
-            OR sale.order_number = '#' || $2
+            OR btrim(COALESCE(sale.client_order_id, '')) = $2
+            OR btrim(COALESCE(sale.order_number, '')) = $2
+            OR btrim(COALESCE(sale.order_number, '')) = '#' || $2
+            OR EXISTS (
+              SELECT 1
+                FROM public.store_pos_payments AS payment
+               WHERE payment.order_id = sale.order_id
+                 AND payment.deleted_at IS NULL
+                 AND btrim(COALESCE(payment.client_order_id, '')) = $2
+            )
           )
         ORDER BY sale.created_at DESC
         LIMIT 1`,
@@ -299,7 +306,34 @@ export class VoidPaymentService {
         LIMIT 1`,
       params,
     );
-    return byClientOrder[0] ?? null;
+    if (byClientOrder[0]) return byClientOrder[0];
+    // The order list returns this gateway transaction id. It identifies the
+    // sale even when the client order id is stored apart from the header store.
+    if (!transactionId) return null;
+    const byTransaction = await this.query<OrderRow>(
+      `SELECT sale.order_id::text AS order_id, sale.store_id::text AS store_id
+         FROM public.store_pos_payments AS payment
+         JOIN public.store_orders AS sale ON sale.order_id = payment.order_id
+        WHERE btrim(COALESCE(payment.provider_transaction_id, '')) = $3
+          AND payment.deleted_at IS NULL
+          AND (
+            sale.order_id::text = $2
+            OR sale.id::text = $2
+            OR btrim(COALESCE(sale.client_order_id, '')) = $2
+            OR btrim(COALESCE(payment.client_order_id, '')) = $2
+            OR btrim(COALESCE(sale.order_number, '')) IN ($2, '#' || $2)
+            OR EXISTS (
+              SELECT 1
+                FROM public.store_orders_meta AS meta
+               WHERE meta.order_id = sale.order_id
+                 AND meta.meta_key IN ('_pos_client_order_id', 'woocommerce_order_id')
+                 AND btrim(COALESCE(meta.meta_value #>> '{}', ''), '"') = $2
+            )
+          )
+        LIMIT 1`,
+      [storeId, orderKey, transactionId],
+    );
+    return byTransaction[0] ?? null;
   }
 
   private async listPayments(orderId: string): Promise<PaymentRow[]> {
