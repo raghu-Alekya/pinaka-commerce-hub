@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { MerchantRepository } from '../../merchant/merchant.repository';
-import { TagEntity } from '../../../entities/tag.entity';
+import { ProductEntity } from '../../../entities/product.entity';
 import { CreateProductDto, UpdateProductDto } from './product.dto';
 
 @Injectable()

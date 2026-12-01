@@ -7,6 +7,7 @@ import { OrderListPresenter } from './responses/order-list.presenter';
 import { OrderResponsePresenter } from './responses/order-response.presenter';
 import { OrderWebsiteSyncService } from './website-sync/order-website-sync.service';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
+import { attachPaymentTransactionsToOrder, attachPaymentTransactionsToOrders } from './responses/order-payment-transactions';
 
 @Controller(['api/v1/orders', 'connector/api/v1/orders'])
 export class AppController {
@@ -129,11 +130,12 @@ export class AppController {
   async getOrders(@Query('storeId') storeId: string) {
     const targetStore = storeId || 'STR-5001';
     const orders = await this.orderRepository.getOrdersByStore(targetStore);
+    const transactions = await this.orderRepository.getOrderPaymentTransactions(orders.map((order) => order.id));
     return {
       success: true,
       storeId: targetStore,
       count: orders.length,
-      orders,
+      orders: attachPaymentTransactionsToOrders(orders, transactions),
     };
   }
 
@@ -335,9 +337,11 @@ export class AppController {
       throw new NotFoundException(`Order '${id}' not found`);
     }
     const response = this.orderDetails.present(data);
-    if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return response;
+    const transactions = await this.orderRepository.getOrderPaymentTransactions([data.order.id]);
+    const withPayments = attachPaymentTransactionsToOrder(response, transactions.get(data.order.id) ?? null);
+    if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return withPayments;
     const refunds = await this.orderRepository.getOrderRefunds(data.order.id);
-    return { ...response, refunds };
+    return { ...withPayments, refunds };
   }
 
   // --- 4. Update Order Status (State Machine Transition) ---

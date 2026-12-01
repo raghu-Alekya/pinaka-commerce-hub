@@ -474,6 +474,89 @@ export function chargeKickback(
   }, fetchImpl, (raw) => interpretKickback(raw), 'Card payment failed');
 }
 
+/** Kickback void cancels the whole unsettled transaction. It has no partial amount. */
+export function voidKickback(
+  input: { transactionId: string; secretKey: string },
+  fetchImpl: FetchLike,
+): Promise<GatewayOutcome> {
+  const body = new URLSearchParams({
+    security_key: input.secretKey,
+    type: 'void',
+    transactionid: input.transactionId,
+    response_method: 'synchronous',
+  });
+  return postGateway(KICKBACK_SALE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body,
+    signal: AbortSignal.timeout(120_000),
+  }, fetchImpl, (raw) => interpretKickback(raw), 'Kickback void failed');
+}
+
+/**
+ * Payroc void is a reversal of a payment still in an open batch.
+ * Omit amount to reverse the rest of the payment. Amount is dollars.
+ */
+export async function voidPayroc(
+  input: {
+    paymentId: string;
+    secretKey: string;
+    identityUrl: string;
+    apiOrigin: string;
+    idempotencyKey: string;
+    amount?: number;
+  },
+  fetchImpl: FetchLike,
+  cache: PayrocTokenCache = payrocTokens,
+): Promise<GatewayOutcome> {
+  const endpoints = payrocCallEndpoints(input.identityUrl, input.apiOrigin);
+  if (!endpoints) {
+    return { kind: 'failed', statusCode: 400, message: 'Payroc environment is required', uncertain: false };
+  }
+  const token = await payrocToken(input.secretKey, endpoints.identityUrl, fetchImpl, cache);
+  if (!token) {
+    return { kind: 'failed', statusCode: 500, message: 'Unable to obtain Payroc token', uncertain: false };
+  }
+  const payload = input.amount === undefined ? {} : { amount: Math.round(input.amount * 100) };
+  const url = `${endpoints.apiOrigin}/v1/payments/${encodeURIComponent(input.paymentId)}/reverse`;
+  logPayrocPayment('payroc_void', {
+    paymentId: input.paymentId,
+    amount: input.amount ?? null,
+    url,
+  });
+  const submitted = await requestPayroc(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      'Idempotency-Key': payrocIdempotencyKey(input.idempotencyKey),
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(35_000),
+  }, fetchImpl);
+  if (!submitted.ok) return payrocVoidOutcome(submitted.outcome);
+  const outcome = interpretPayrocPayment(submitted.raw);
+  const record = asRecord(safeJson(submitted.raw));
+  const status = textValue(asRecord(record?.transactionResult)?.status).toLowerCase();
+  if (status === 'reversal') {
+    return {
+      kind: 'approved',
+      transactionId: textValue(record?.paymentId) || input.paymentId,
+      details: asRecord(sanitizeGatewayPayload(record)) ?? {},
+    };
+  }
+  return outcome;
+}
+
+function payrocVoidOutcome(outcome: GatewayOutcome): GatewayOutcome {
+  if (outcome.kind !== 'declined') return outcome;
+  const record = asRecord(outcome.response);
+  const errors = Array.isArray(record?.errors) ? record.errors : [];
+  const first = asRecord(errors[0]);
+  const message = textValue(first?.message) || textValue(record?.detail) || outcome.message;
+  return { ...outcome, message };
+}
+
 export interface PayrocChargeInput {
   deviceId: string;
   terminalId: string;

@@ -36,6 +36,11 @@ import {
   sumLineTotals,
   taxUnitsForMinor,
 } from './calculations/store-order.calculations';
+import {
+  groupOrderPaymentTransactions,
+  type CardPaymentTransactionRow,
+  type OrderPaymentTransaction,
+} from './responses/order-payment-transactions';
 
 const CARD_PAYMENT_METHODS = new Set(['card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card']);
 const EBT_PAYMENT_METHODS = new Set(['ebt', 'pos-ebt', 'ebt-card']);
@@ -3948,5 +3953,36 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         await this.redisClient.set(`stock:${storeId}:${productId}`, String(quantityAvailable), 'EX', 86400);
       } catch {}
     }
+  }
+
+  async getOrderPaymentTransactions(orderIds: string[]): Promise<Map<string, OrderPaymentTransaction[]>> {
+    const ids = [...new Set(orderIds.map((id) => String(id || '').trim()).filter((id) => this.isUuid(id)))];
+    if (!ids.length || !this.isDbConnected || !this.dataSource) return new Map();
+    const rows = await this.dataSource.query(
+      `SELECT payment.id::text AS id,
+              payment.order_id::text AS order_id,
+              payment.provider,
+              payment.provider_transaction_id,
+              payment.payment_method,
+              payment.payment_method_title,
+              payment.amount::text AS amount,
+              payment.currency,
+              payment.status,
+              payment.is_void,
+              payment.refund_amount::text AS refund_amount,
+              payment.refundable_remaining::text AS refundable_remaining,
+              payment.payment_at,
+              payment.metadata->>'voided_amount' AS voided_amount,
+              payment.payment_gateway_response
+        FROM public.store_pos_payments AS payment
+        WHERE payment.order_id = ANY($1::uuid[])
+          AND payment.deleted_at IS NULL
+          AND payment.entry_type = 'payment'
+          AND lower(replace(replace(payment.payment_method, '_', '-'), ' ', '-'))
+              IN ('card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card')
+        ORDER BY payment.payment_at ASC, payment.created_at ASC`,
+      [ids],
+    ) as CardPaymentTransactionRow[];
+    return groupOrderPaymentTransactions(rows);
   }
 }
