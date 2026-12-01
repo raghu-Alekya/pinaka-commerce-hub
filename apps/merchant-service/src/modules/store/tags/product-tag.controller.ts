@@ -12,6 +12,7 @@ import {
   Query,
 } from '@nestjs/common';
 
+import { ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
 import { ProductTagService } from './product-tag.service';
 import {
   CreateProductTagDto,
@@ -33,9 +34,9 @@ export class ProductTagController {
   @Post()
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
-    @Body() dto: CreateProductTagDto,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductTagDto, transform: true, whitelist: true })) body: unknown,
   ) {
-    return this.tagService.create(storeId, dto);
+    return this.tagService.create(storeId, body as CreateProductTagDto);
   }
 
   // Get all tags with pagination
@@ -66,9 +67,9 @@ export class ProductTagController {
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('tagId', ParseUUIDPipe) tagId: string,
-    @Body() dto: UpdateProductTagDto,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: UpdateProductTagDto, transform: true, whitelist: true })) body: unknown,
   ) {
-    return this.tagService.update(storeId, tagId, dto);
+    return this.tagService.update(storeId, tagId, body as UpdateProductTagDto);
   }
 
   // Soft delete tag

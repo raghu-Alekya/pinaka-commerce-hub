@@ -12,6 +12,7 @@ import {
   Query,
 } from '@nestjs/common';
 
+import { ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
 import { ProductCategoryService } from './product-category.service';
 import {
   CreateProductCategoryDto,
@@ -33,9 +34,9 @@ export class ProductCategoryController {
   @Post()
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
-    @Body() dto: CreateProductCategoryDto,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductCategoryDto, transform: true, whitelist: true })) body: unknown,
   ) {
-    return this.categoryService.create(storeId, dto);
+    return this.categoryService.create(storeId, body as CreateProductCategoryDto);
   }
 
   // Get all categories with pagination
@@ -66,9 +67,9 @@ export class ProductCategoryController {
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('categoryId', ParseUUIDPipe) categoryId: string,
-    @Body() dto: UpdateProductCategoryDto,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: UpdateProductCategoryDto, transform: true, whitelist: true })) body: unknown,
   ) {
-    return this.categoryService.update(storeId, categoryId, dto);
+    return this.categoryService.update(storeId, categoryId, body as UpdateProductCategoryDto);
   }
 
   // Soft delete category

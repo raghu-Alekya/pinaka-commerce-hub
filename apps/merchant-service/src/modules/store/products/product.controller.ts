@@ -3,6 +3,7 @@ import {
   Body,
   Controller,
   Delete,
+  ForbiddenException,
   Get,
   Inject,
   Param,
@@ -10,9 +11,13 @@ import {
   Post,
   Put,
   Query,
+  Req,
+  ValidationPipe,
 } from '@nestjs/common';
 
 import { ProductService } from './product.service';
+import { RelationshipRequest, relationshipUserId } from '../../shared/relationships.controller';
+import { RequireAuth } from '../../shared/session-auth.guard';
 import {
   CreateProductDto,
   UpdateProductDto,
@@ -33,9 +38,10 @@ export class ProductController {
   @Post()
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
-    @Body() dto: CreateProductDto,
+    @Body(new ValidationPipe({ expectedType: CreateProductDto, transform: true, whitelist: true })) dto: CreateProductDto,
+    @Req() request: RelationshipRequest,
   ) {
-    return this.productService.create(storeId, dto);
+    return this.productService.create(storeId, dto, relationshipUserId(request));
   }
 
   // Get all products with pagination
@@ -66,9 +72,24 @@ export class ProductController {
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('productId', ParseUUIDPipe) productId: string,
-    @Body() dto: UpdateProductDto,
+    @Body(new ValidationPipe({ expectedType: UpdateProductDto, transform: true, whitelist: true })) dto: UpdateProductDto,
+    @Req() request: RelationshipRequest,
   ) {
-    return this.productService.update(storeId, productId, dto);
+    return this.productService.update(storeId, productId, dto, relationshipUserId(request));
+  }
+
+  @Delete(':productId/variations/:variationId')
+  @RequireAuth()
+  async removeVariation(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Param('productId', ParseUUIDPipe) productId: string,
+    @Param('variationId', ParseUUIDPipe) variationId: string,
+    @Req() request: { user?: { storeId?: string; merchantId?: string } },
+  ) {
+    if (request.user?.storeId && request.user.storeId !== storeId) {
+      throw new ForbiddenException('Store does not match the authenticated session');
+    }
+    return this.productService.removeVariation(storeId, productId, variationId, request.user?.merchantId);
   }
 
   // Delete product
