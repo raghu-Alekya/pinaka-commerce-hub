@@ -67,8 +67,8 @@ export class AppController {
   ) {
     verifyAccessToken(extractBearerToken(authorization));
     const normalized = this.normalizeCreateOrder(body, storeHeader, merchantHeader, deviceHeader);
-    if (!normalized.storeId || !normalized.items.length) {
-      throw new BadRequestException('storeId and at least 1 item are required to create an order');
+    if (!normalized.storeId) {
+      throw new BadRequestException('storeId is required to create an order');
     }
     if (normalized.shiftId) {
       console.log(`[shift-debug] request ${JSON.stringify({
