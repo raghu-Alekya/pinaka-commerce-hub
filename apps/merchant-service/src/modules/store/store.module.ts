@@ -8,9 +8,11 @@ import { ProductModule } from './products/product.module';
 import { ProductOptionsService } from './product-options.service';
 import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
 import { PosAuthModule } from '../pos-auth/pos-auth.module';
+import { ProductCategoryModule } from './categories/product-category.module';
+import { ProductTagModule } from './tags/product-tag.module';
 
 @Module({
-  imports: [MerchantModule, StoreSetupModule, CouponModule, PosAuthModule, ProductModule],
+  imports: [MerchantModule, StoreSetupModule, CouponModule, PosAuthModule, ProductModule, ProductCategoryModule, ProductTagModule],
   controllers: [AppController, StorePosPaymentsController],
   providers: [ProductOptionsService, PosEmployeeCatalogGuard],
 })
