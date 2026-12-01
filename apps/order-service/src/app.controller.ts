@@ -7,7 +7,7 @@ import { OrderListPresenter } from './responses/order-list.presenter';
 import { OrderResponsePresenter } from './responses/order-response.presenter';
 import { OrderWebsiteSyncService } from './website-sync/order-website-sync.service';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
-import { attachPaymentTransactionsToOrder, attachPaymentTransactionsToOrders } from './responses/order-payment-transactions';
+import { cardTransactionId } from './responses/order-payment-transactions';
 
 @Controller(['api/v1/orders', 'connector/api/v1/orders'])
 export class AppController {
@@ -135,7 +135,10 @@ export class AppController {
       success: true,
       storeId: targetStore,
       count: orders.length,
-      orders: attachPaymentTransactionsToOrders(orders, transactions),
+      orders: orders.map((order) => ({
+        ...order,
+        transaction_id: cardTransactionId(transactions.get(order.id)),
+      })),
     };
   }
 
@@ -173,7 +176,17 @@ export class AppController {
     await this.hydrateCouponLines(listed.orders);
     const storeIds = [...new Set(listed.orders.map((row) => row.order.storeId).filter(Boolean))];
     const redemptionSettings = await this.orderRepository.loyaltyRedemptionSettings(storeIds);
-    return this.orderLists.present(criteria.page, criteria.perPage, listed.total, listed.orders, redemptionSettings);
+    const paymentTransactions = await this.orderRepository.getOrderPaymentTransactions(
+      listed.orders.map((row) => row.order.id),
+    );
+    return this.orderLists.present(
+      criteria.page,
+      criteria.perPage,
+      listed.total,
+      listed.orders,
+      redemptionSettings,
+      paymentTransactions,
+    );
   }
 
   @Get('website-sync')
@@ -338,10 +351,11 @@ export class AppController {
     }
     const response = this.orderDetails.present(data);
     const transactions = await this.orderRepository.getOrderPaymentTransactions([data.order.id]);
-    const withPayments = attachPaymentTransactionsToOrder(response, transactions.get(data.order.id) ?? null);
-    if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return withPayments;
+    const transactionId = cardTransactionId(transactions.get(data.order.id));
+    response.transaction_id = transactionId || response.transaction_id || '';
+    if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return response;
     const refunds = await this.orderRepository.getOrderRefunds(data.order.id);
-    return { ...withPayments, refunds };
+    return { ...response, refunds };
   }
 
   // --- 4. Update Order Status (State Machine Transition) ---
