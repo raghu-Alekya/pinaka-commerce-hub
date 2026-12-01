@@ -12,10 +12,14 @@ export async function ensureLoyaltySchema(db: DataSource | EntityManager): Promi
       mobile varchar(50),
       username varchar(150) NOT NULL,
       customer_role varchar(50) NOT NULL DEFAULT 'customer',
+      created_by uuid,
+      updated_by uuid,
       created_at timestamptz NOT NULL DEFAULT now(),
       updated_at timestamptz NOT NULL DEFAULT now()
     )
   `);
+  await db.query(`ALTER TABLE public.store_customers ADD COLUMN IF NOT EXISTS created_by uuid`);
+  await db.query(`ALTER TABLE public.store_customers ADD COLUMN IF NOT EXISTS updated_by uuid`);
   await db.query(`
     CREATE INDEX IF NOT EXISTS store_customers_store_role_idx
     ON public.store_customers (merchant_id, store_id, customer_role)

@@ -19,11 +19,12 @@ import { LoyaltyModule } from './loyalty/loyalty.module';
 import { CreatePaymentController } from './payments/create-payment.controller';
 import { CreatePaymentService } from './payments/create-payment.service';
 import { PaymentGatewayClient } from './payments/payment-gateway.client';
+import { PayLaterConnectorController, PayLaterController } from './pay-later.controller';
 
 @Module({
   imports: [OrderPersistenceModule, OrderUpdatesModule, LoyaltyModule],
   // Register fixed order paths before AppController's dynamic GET /:id route.
-  controllers: [CompletedOrdersController, RefundValidUserController, RefundAmountController, FullOrderRefundController, PartialOrderRefundController, CreatePaymentController, AppController, StorePosPaymentsController],
+  controllers: [CompletedOrdersController, RefundValidUserController, RefundAmountController, FullOrderRefundController, PartialOrderRefundController, CreatePaymentController, AppController, StorePosPaymentsController, PayLaterController, PayLaterConnectorController],
   providers: [OrderResponsePresenter, OrderListPresenter, CompletedOrderPresenter, RefundAmountService, FullOrderRefundService, PartialOrderRefundService, OrderWebsiteSyncService, CreatePaymentService, PaymentGatewayClient],
 })
 export class AppModule {}

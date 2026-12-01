@@ -359,7 +359,20 @@ export class AppController {
   }
 
   private normalizeCreateOrder(body: any, storeHeader?: string, merchantHeader?: string, deviceHeader?: string) {
-    const metadata = Array.isArray(body?.meta_data) ? body.meta_data : [];
+    const metadata = Array.isArray(body?.meta_data) ? [...body.meta_data] : [];
+    const metadataValue = (...keys: string[]) => metadata.find((entry: any) => keys.includes(String(entry?.key || '')))?.value;
+    const payLaterUserId = body?.pay_later_user_id ?? body?.payLaterUserId
+      ?? metadataValue('_pay_later_user_id', '_Pay_later_user_id');
+    const payLaterFlag = body?.pay_later ?? body?.payLater ?? body?.is_pay_later
+      ?? metadataValue('_pay_later');
+    if (payLaterFlag !== undefined && payLaterFlag !== null
+      && !metadata.some((entry: any) => entry?.key === '_pay_later')) {
+      metadata.push({ key: '_pay_later', value: payLaterFlag });
+    }
+    if (payLaterUserId !== undefined && payLaterUserId !== null && String(payLaterUserId).trim()
+      && !metadata.some((entry: any) => entry?.key === '_pay_later_user_id')) {
+      metadata.push({ key: '_pay_later_user_id', value: String(payLaterUserId).trim() });
+    }
     const metaValue = (key: string) => metadata.find((entry: any) => entry?.key === key)?.value;
     const sourceItems = Array.isArray(body?.line_items) ? body.line_items : body?.items;
     const items = Array.isArray(sourceItems) ? sourceItems.map((item: any) => {
@@ -400,9 +413,11 @@ export class AppController {
     // completed create request is persisted as completed and can trigger the
     // loyalty completion hook.
     const status = String(normalizedStatus || '').trim().toLowerCase().replace(/^wc-/, '').replace(/-/g, '_');
-    const requestPayload = completedFinancialMovement && paymentsCompleted
-      ? { ...body, status: normalizedStatus }
-      : body;
+    const requestPayload = {
+      ...body,
+      ...(completedFinancialMovement && paymentsCompleted ? { status: normalizedStatus } : {}),
+      ...(metadata.length ? { meta_data: metadata } : {}),
+    };
     const method = String(body?.payment_method || body?.paymentMethod || 'CASH').toUpperCase();
     return {
       ...body,
@@ -426,8 +441,8 @@ export class AppController {
       discountAmount: Number(body?.discountAmount ?? 0),
       tipAmount: Number(body?.tipAmount ?? 0),
       totalAmount: body?.total !== undefined ? Number(body.total) : undefined,
-      customerName: body?.customerName || 'Walk-in Customer',
-      customerPhone: body?.customerPhone || '',
+      customerName: body?.customer_name || body?.customerName || 'Walk-in Customer',
+      customerPhone: body?.customer_phone || body?.customerPhone || '',
       orderType: body?.orderType || OrderType.IN_STORE_POS,
       paymentMethod: method.includes('CARD') ? PaymentMethod.CARD
         : method.includes('UPI') ? PaymentMethod.UPI
