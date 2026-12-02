@@ -6,6 +6,8 @@ import { StoreVendorPaymentEntity } from '../../entities/store-vendor-payment.en
 import { groupFeaturesByCategory } from '../master/common/master-list';
 import { MerchantOnboardingDto } from './onboarding.dto';
 import { ensureProductSchema } from '../store/product.schema';
+import { StoreZoneEntity } from '../../entities/store-zone.entity';
+import { StoreTableEntity } from '../../entities/store-table.entity';
 import { nationalPhone } from './countries';
 import { encryptMerchantPassword } from './merchant-password-crypto';
 import { storeSetup } from '../master/store-setup/store-setup';
@@ -967,6 +969,8 @@ export class MerchantRepository implements OnModuleInit {
         MerchantEntity,
         StoreVendorPaymentEntity,
         StoreEntity,
+        StoreZoneEntity,
+        StoreTableEntity,
         StoreTypeEntity,
         FeatureEntity,
         PermissionEntity,
@@ -1041,6 +1045,8 @@ export class MerchantRepository implements OnModuleInit {
     await this.migrateEncryptedPinsToPlaintext();
     await this.ensureStoreCategoriesTable();
     await ensureProductSchema(this.dataSource);
+    await StoreZoneEntity.ensureForeignKeys(this.dataSource);
+    await StoreTableEntity.ensureForeignKeys(this.dataSource);
     // Existing merchant_vendors tables may predate this pairwise key. The
     // mapping endpoint's ON CONFLICT target requires a matching unique index.
     await this.dataSource.query(`

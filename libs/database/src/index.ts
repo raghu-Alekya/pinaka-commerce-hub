@@ -1060,6 +1060,8 @@ function missingColumnSqlType(column: {
 }): string {
   if ((column.type === 'enum' || column.enumName) && column.enumName) return quoteIdent(column.enumName);
   if (column.type === 'timestamp') return 'timestamp';
+  if (column.type === 'double precision') return 'double precision';
+  if (column.type === 'char') return `char(${Number(column.length) || 1})`;
   return columnSqlType(column);
 }
 
