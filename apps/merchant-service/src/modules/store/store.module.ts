@@ -1,5 +1,7 @@
 import { Module } from '@nestjs/common';
 import { AppController } from './app.controller';
+import { StoreZoneController } from './store-zone.controller';
+import { StoreTableController } from './store-table.controller';
 import { StoreSetupModule } from '../master/store-setup/store-setup.module';
 import { MerchantModule } from '../merchant/merchant.module';
 import { StorePosPaymentsController } from './store-pos-payments.controller';
@@ -13,7 +15,7 @@ import { ProductTagModule } from './tags/product-tag.module';
 
 @Module({
   imports: [MerchantModule, StoreSetupModule, CouponModule, PosAuthModule, ProductModule, ProductCategoryModule, ProductTagModule],
-  controllers: [AppController, StorePosPaymentsController],
+  controllers: [AppController, StorePosPaymentsController, StoreZoneController, StoreTableController],
   providers: [ProductOptionsService, PosEmployeeCatalogGuard],
 })
 export class StoreModule {}
