@@ -1,4 +1,5 @@
-import { ArgumentMetadata, BadRequestException, ValidationPipe } from '@nestjs/common';
+import { ArgumentMetadata, BadRequestException, CallHandler, ExecutionContext, NestInterceptor, ValidationPipe } from '@nestjs/common';
+import { map } from 'rxjs/operators';
 
 const requestFields = {
   category_name: 'categoryName',
@@ -29,5 +30,21 @@ export class ProductTaxonomyValidationPipe extends ValidationPipe {
 
     const validated = await super.transform(body, metadata);
     return Object.fromEntries(Object.entries(validated).filter(([, field]) => field !== undefined));
+  }
+}
+
+function toSnakeCase(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(toSnakeCase);
+  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+
+  return Object.fromEntries(Object.entries(value).map(([key, field]) => [
+    key.replace(/[A-Z]/g, character => `_${character.toLowerCase()}`),
+    toSnakeCase(field),
+  ]));
+}
+
+export class ProductTaxonomyResponseInterceptor implements NestInterceptor {
+  intercept(_context: ExecutionContext, next: CallHandler) {
+    return next.handle().pipe(map(toSnakeCase));
   }
 }
