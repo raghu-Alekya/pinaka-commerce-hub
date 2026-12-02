@@ -1,0 +1,544 @@
+import { BadRequestException, Inject, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { DataSource, Repository } from 'typeorm';
+import { SessionEntity } from '@pinaka-delivery-hub/auth';
+import { connectPostgres } from '@pinaka-delivery-hub/database';
+import { MerchantEntity } from '../../merchant-service/src/entities/merchant.entity';
+import { StoreEntity } from '../../merchant-service/src/entities/store.entity';
+import { StoreTypeEntity } from '../../merchant-service/src/entities/store-type.entity';
+import { StorePosModifierGroupEntity } from './store-modifiers/store-pos-modifier-group.entity';
+import { StorePosModifierEntity } from './store-modifiers/store-pos-modifier.entity';
+import { StorePosMenuEntity } from './entities/store-pos-menu.entity';
+import { ModifierActor, StoreModifiersService } from './store-modifiers/store-modifiers.service';
+
+const platforms: Record<string, string> = { orderout: 'ORDEROUT', pos: 'POS', kiosk: 'KIOSK', online: 'ONLINE' };
+const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
+type Obj = Record<string, any>;
+const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+
+function flattenCategorySource(value: unknown): Obj[] {
+  const roots = Array.isArray(value)
+    ? value
+    : value && typeof value === 'object'
+      ? asList((value as Obj).categories ?? (value as Obj).category ?? (value as Obj).data)
+      : [];
+  const flattened: Obj[] = [];
+  const visit = (items: unknown[], inheritedParent?: unknown) => {
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const category = item as Obj;
+      const id = category.id ?? category.wordpressId ?? category.wordpress_id;
+      const copy = { ...category };
+      if (copy.parent == null && inheritedParent != null) copy.parent = inheritedParent;
+      flattened.push(copy);
+      const children = category.sub_categories ?? category.subcategories ?? category.children;
+      if (Array.isArray(children)) visit(children, id);
+    }
+  };
+  visit(roots);
+  return flattened;
+}
+
+function mergeCategorySources(primary: Obj[], fallback: Obj[]): Obj[] {
+  const merged = new Map<string, Obj>();
+  for (const category of [...fallback, ...primary]) {
+    const rawId = category.id ?? category.wordpressId ?? category.wordpress_id;
+    if (rawId == null) continue;
+    const id = String(rawId);
+    const previous = merged.get(id) ?? {};
+    const next = { ...previous, ...category };
+    for (const [key, value] of Object.entries(category)) {
+      if (value == null && previous[key] != null) next[key] = previous[key];
+    }
+    merged.set(id, next);
+  }
+  return [...merged.values()];
+}
+
+export function completeMenuCategory(category: Obj): Obj {
+  // Keep the catalog object as the source of truth. Older code prefilled every
+  // WooCommerce field with null, which made partial category projections look
+  // like the catalog had explicitly returned null values. Preserve every
+  // supplied field (including nested image/_links data) and only normalize
+  // known naming variants when the canonical key is absent.
+  const result: Obj = { ...category };
+  const aliases: Record<string, string[]> = {
+    parent: ['parentId', 'parent_id'],
+    menu_order: ['menuOrder'],
+    child_count: ['childCount'],
+    _links: ['links'],
+    image: ['categoryImage', 'category_image'],
+  };
+  for (const [key, alternatives] of Object.entries(aliases)) {
+    if (result[key] != null) continue;
+    const alias = alternatives.find((candidate) => category[candidate] != null);
+    if (alias) result[key] = category[alias];
+  }
+  return result;
+}
+
+export function includeProductCategories(categories: Obj[], products: Obj[]): Obj[] {
+  const result = [...categories];
+  const wordpressId = (category: Obj) => String(category.wordpressId ?? category.wordpress_id ??
+    category._links?.self?.[0]?.href?.match(/\/categories\/(\d+)(?:[/?#]|$)/)?.[1] ?? '');
+  const byWordpressId = new Map(categories.map((category) => [wordpressId(category), category]).filter(([id]) => Boolean(id)) as [string, Obj][]);
+  const ids = new Set(categories.map((category) => String(category.id ?? category.wordpressId ?? category.wordpress_id)));
+  for (const product of products) for (const value of asList(product.categories)) {
+    if (!value || typeof value !== 'object') continue;
+    const category = value as Obj;
+    if (category.id == null || !category.name || ids.has(String(category.id))) continue;
+    ids.add(String(category.id));
+    const full = byWordpressId.get(String(category.id));
+    if (full) {
+      result.push({ ...category, ...full, id: category.id });
+    } else result.push({ ...category });
+  }
+  return result;
+}
+
+export function completeMenuProduct(product: Obj): Obj {
+  // Persist the complete catalog response without projecting it onto a fixed
+  // field list. This retains plugin/custom WooCommerce fields as well and
+  // avoids manufacturing nulls for properties the catalog did not return.
+  return { ...product };
+}
+
+export function buildNestedMenuData(
+  categories: Obj[],
+  products: Obj[],
+  selectedCategoryIds: string[],
+  categoryProductIds?: Record<string, string[]> | null,
+  modifierGroups: Obj[] = [],
+  modifiers: Obj[] = [],
+  platform?: string,
+): Obj {
+  const byId = new Map(categories.map((category) => [String(category.id ?? category.wordpressId ?? category.wordpress_id), category]));
+  const result: Obj = { menu_data: { categories: [] } };
+  const nodes = new Map<string, Obj>();
+  const nodeFor = (categoryId: string): Obj | null => {
+    const path: Obj[] = [];
+    const seen = new Set<string>();
+    let category = byId.get(categoryId);
+    while (category && !seen.has(String(category.id))) {
+      seen.add(String(category.id));
+      path.unshift(category);
+      const parentId = String(category.parent ?? category.parentId ?? category.parent_id ?? 0);
+      category = parentId === '0' ? undefined : byId.get(parentId);
+    }
+    if (!path.length) return null;
+    let children = result.menu_data.categories as Obj[];
+    let node: Obj | null = null;
+    for (const part of path) {
+      const id = String(part.id ?? part.wordpressId ?? part.wordpress_id);
+      if (!nodes.has(id)) {
+        const copy = { ...completeMenuCategory(part), sub_categories: [], products: [] };
+        nodes.set(id, copy);
+        children.push(copy);
+      }
+      node = nodes.get(id)!;
+      children = node.sub_categories;
+    }
+    return node;
+  };
+  const categoryIdByName = new Map(categories.map((category) => [String(category.name ?? '').toLowerCase(), String(category.id ?? category.wordpressId ?? category.wordpress_id)]));
+  const addCategoryPath = (linkedCategoryIds: Set<string>, rawId: unknown) => {
+    let currentId = rawId == null ? '' : String(rawId);
+    const seen = new Set<string>();
+    while (currentId && currentId !== '0' && !seen.has(currentId)) {
+      linkedCategoryIds.add(currentId);
+      seen.add(currentId);
+      const category = byId.get(currentId);
+      currentId = category ? String(category.parent ?? category.parentId ?? category.parent_id ?? '0') : '';
+    }
+  };
+  const modifierGroupsForProduct = (product: Obj, categoryId: string) => {
+    const productId = String(product.id);
+    const linkedCategoryIds = new Set<string>();
+    addCategoryPath(linkedCategoryIds, categoryId);
+    for (const value of [product.categoryId, product.category_id, ...asList(product.categories).map((item) => typeof item === 'object' && item !== null ? (item as Obj).id ?? (item as Obj).name : item)]) {
+      if (value == null || value === '') continue;
+      const valueText = String(value);
+      addCategoryPath(linkedCategoryIds, categoryIdByName.get(valueText.toLowerCase()) ?? valueText);
+    }
+    return modifierGroups.filter((group) => {
+      const data = group.jsonData ?? group.json_data ?? {};
+      if (data.is_available === false) return false;
+      const enabledPlatforms = asList(data.platforms).map((value) => String(value).toLowerCase());
+      if (platform && enabledPlatforms.length && !enabledPlatforms.includes(platform.toLowerCase())) return false;
+      if (platform && data[`is_${platform.toLowerCase()}`] === false) return false;
+      const assignedProductIds = asList(data.product_ids ?? data.products).map((item) => String(item && typeof item === 'object' ? (item as Obj).id : item));
+      const assignedCategoryIds = asList(data.category_ids).map(String);
+      return assignedProductIds.includes(productId) || assignedCategoryIds.some((id: string) => linkedCategoryIds.has(id));
+    }).map((group) => {
+      const groupId = String(group.id);
+      const data = group.jsonData ?? group.json_data ?? {};
+      const groupModifiers = modifiers.filter((modifier) => {
+        const modifierData = modifier.jsonData ?? modifier.json_data ?? {};
+        return modifierData.is_available !== false && asList(modifierData.modifier_group_ids).map(String).includes(groupId);
+      }).map((modifier) => ({ id: modifier.id, json_data: modifier.jsonData ?? modifier.json_data ?? {} }));
+      return { id: group.id, json_data: data, modifiers: groupModifiers };
+    });
+  };
+  const productById = new Map(products.map((product) => [String(product.id), product]));
+  for (const categoryId of selectedCategoryIds) {
+    const node = nodeFor(categoryId);
+    if (!node) continue;
+    const assignedIds = categoryProductIds?.[categoryId];
+    const categoryName = String(byId.get(categoryId)?.name ?? '').toLowerCase();
+    const selectedProducts = assignedIds
+      ? assignedIds.map((id) => productById.get(id)).filter((product): product is Obj => Boolean(product))
+      : products.filter((product) =>
+        [product.categoryId, product.category_id, ...asList(product.categories).map((value) => typeof value === 'object' && value !== null ? (value as Obj).id ?? (value as Obj).name : value)].some((value) => String(value).toLowerCase() === categoryId || String(value).toLowerCase() === categoryName));
+    node.products = selectedProducts.map((product) => {
+      const attachedGroups = modifierGroupsForProduct(product, categoryId);
+      return attachedGroups.length ? { ...product, modifier_groups: attachedGroups } : product;
+    });
+  }
+  return result;
+}
+
+export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
+  const menu: Obj = { menus: [], categories: [], items: [], modifier_groups: [], name: input.menuName, description: input.menuDescription };
+  const categoryMap = new Map<string, Obj>();
+  const selectedCategoryIds = input.selectedCategoryIds ? new Set(input.selectedCategoryIds.map(String)) : null;
+  for (const category of input.categories) {
+    const id = String(category.id ?? category.wordpressId ?? category.wordpress_id ?? '');
+    if (selectedCategoryIds?.has(id)) categoryMap.set(id, { id, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+  }
+  const selectedGroupIds = new Set<string>();
+  const productGroups = new Map<string, string[]>();
+  const productCategories = new Map<string, string[]>();
+  for (const product of input.products) {
+    const id = String(product.id);
+    const categoryIds = [...new Set([product.categoryId, product.category_id, ...(Array.isArray(product.categories) ? product.categories.map((category: Obj | string) => typeof category === 'object' ? category.id : category) : [])].filter((value) => value != null && value !== '').map(String))].filter((id) => !selectedCategoryIds || selectedCategoryIds.has(id));
+    productCategories.set(id, categoryIds);
+    const attached = input.groups.filter((group) => {
+      const data = group.jsonData ?? {};
+      const productIds = (data.product_ids ?? data.products ?? []).map((item: Obj | string) => String(typeof item === 'object' ? item.id : item));
+      return data.is_available !== false && (productIds.includes(id) || (data.category_ids ?? []).map(String).some((key: string) => categoryIds.includes(key)));
+    }).map((group) => String(group.id));
+    productGroups.set(id, attached);
+    attached.forEach((key) => selectedGroupIds.add(key));
+  }
+  for (const groupId of selectedGroupIds) {
+    const group = input.groups.find((row) => String(row.id) === groupId);
+    if (!group) continue;
+    const data = group.jsonData ?? {};
+    const attached = input.modifiers.filter((modifier) => {
+      const value = modifier.jsonData ?? {};
+      return value.is_available !== false && (value.modifier_group_ids ?? []).map(String).includes(groupId);
+    });
+    const options = attached.map((modifier) => ({ type: 'ITEM', id: 'modifier-' + modifier.id }));
+    for (const modifier of attached) {
+      const value = modifier.jsonData ?? {};
+      menu.items.push({ id: 'modifier-' + modifier.id, title: { translations: { en_us: value.name } }, description: { translations: { en_us: value.description || '' } }, quantity_info: {}, external_data: String(modifier.id), price_info: { price: Math.round(Number(value.price || 0) * 100) } });
+    }
+    menu.modifier_groups.push({ id: 'group-' + group.id, title: { translations: { en_us: data.name } }, external_data: String(group.id), quantity_info: { minimum_quantity: Number(data.minimum_quantity ?? 0), maximum_quantity: Number(data.maximum_quantity ?? options.length) }, modifier_options: options });
+  }
+  for (const product of input.products) {
+    const id = String(product.id);
+    const image = product.images?.[0]?.src ?? product.image;
+    const imageUrl = typeof image === 'string' ? image : typeof image?.src === 'string' ? image.src : '';
+    menu.items.push({ id, title: { translations: { en_us: String(product.name ?? '') } }, description: { translations: { en_us: String(product.description ?? '').replace(/<[^>]*>/g, '').trim() } }, image_url: imageUrl, quantity_info: {}, external_data: id, price_info: { price: Math.round(Number(product.effective_price ?? product.price ?? 0) * 100) }, modifier_group_ids: { ids: (productGroups.get(id) ?? []).map((key) => 'group-' + key) }, tax_info: { tax_rate: Number(product.tax_rate ?? 0), vat_rate_percentage: 0 } });
+    for (const categoryId of productCategories.get(id) ?? []) {
+      const category = input.categories.find((row) => String(row.id ?? row.wordpressId ?? row.wordpress_id) === categoryId);
+      if (!category) continue;
+      if (!categoryMap.has(categoryId)) categoryMap.set(categoryId, { id: categoryId, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+      categoryMap.get(categoryId)!.entities.push({ type: 'ITEM', id });
+    }
+  }
+  menu.categories = [...categoryMap.values()];
+  const hours = new Map(input.hours.map((day) => [String(day.day).toLowerCase(), day]));
+  const hasOpenPeriod = input.hours.some((day) => day.status !== 'Closed');
+  menu.menus.push({ id: 'main-menu', title: { translations: { en_us: input.menuName } }, service_availability: weekdays.map((day) => {
+    const saved = hours.get(day);
+    return { day_of_week: day, time_periods: hasOpenPeriod && saved?.status === 'Closed' ? [] : [{ start_time: saved?.status === 'Open' ? saved.open || '00:00' : '00:00', end_time: saved?.status === 'Open' ? saved.close || '23:59' : '23:59' }] };
+  }), category_ids: [...categoryMap.keys()] });
+  return menu;
+}
+
+@Injectable()
+export class MenuBuilderService implements OnModuleInit {
+  private source!: DataSource;
+  private menus!: Repository<StorePosMenuEntity>;
+  private groups!: Repository<StorePosModifierGroupEntity>;
+  private modifiers!: Repository<StorePosModifierEntity>;
+  constructor(@Inject(StoreModifiersService) private readonly access: StoreModifiersService) {}
+
+  async onModuleInit() {
+    this.source = await connectPostgres('Menu Service menu records', [StorePosMenuEntity, StorePosModifierGroupEntity, StorePosModifierEntity, StoreEntity, StoreTypeEntity, MerchantEntity, SessionEntity], { synchronize: false });
+    await this.source.query(`CREATE TABLE IF NOT EXISTS public.store_pos_menu (
+      id uuid PRIMARY KEY DEFAULT gen_random_uuid(), merchant_id uuid NOT NULL, store_id uuid NOT NULL,
+      platform varchar(30) NOT NULL, menu_name varchar(255) NOT NULL, menu_description text,
+      menu_data jsonb NOT NULL DEFAULT '{}'::jsonb, meta_data jsonb NOT NULL DEFAULT '{}'::jsonb,
+      is_published boolean NOT NULL DEFAULT false, created_by uuid, updated_by uuid,
+      created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), is_deleted boolean NOT NULL DEFAULT false
+    ); CREATE INDEX IF NOT EXISTS idx_store_pos_menu_store ON public.store_pos_menu(store_id)`);
+    await this.source.query(`
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS merchant_id uuid;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS store_id uuid;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS platform varchar(30);
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS menu_name varchar(255);
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS menu_description text;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS menu_data jsonb NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS meta_data jsonb NOT NULL DEFAULT '{}'::jsonb;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS is_published boolean NOT NULL DEFAULT false;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS created_by uuid;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS updated_by uuid;
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT now();
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS updated_at timestamptz NOT NULL DEFAULT now();
+      ALTER TABLE public.store_pos_menu ADD COLUMN IF NOT EXISTS is_deleted boolean NOT NULL DEFAULT false;
+    `);
+    this.menus = this.source.getRepository(StorePosMenuEntity);
+    this.groups = this.source.getRepository(StorePosModifierGroupEntity);
+    this.modifiers = this.source.getRepository(StorePosModifierEntity);
+  }
+
+  async list(storeId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const records = await this.menus.find({ where: { storeId: store.id, isDeleted: false }, order: { updatedAt: 'DESC' } });
+    return records.map((record) => ({
+      id: record.id,
+      merchant_id: record.merchantId,
+      store_id: record.storeId,
+      platform: record.platform,
+      menu_name: record.menuName,
+      menu_description: record.menuDescription ?? null,
+      menu_data: record.menuData,
+      meta_data: record.metaData,
+      is_published: record.isPublished,
+      is_deleted: record.isDeleted,
+      created_by: record.createdBy ?? null,
+      updated_by: record.updatedBy ?? null,
+      created_at: record.createdAt,
+      updated_at: record.updatedAt,
+    }));
+  }
+
+  async orderOutTemplate(storeId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const products: Obj[] = (await this.source.query(`SELECT COALESCE(jsonb_agg(item), '[]'::jsonb) AS products FROM public.store_products catalog CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false`, [store.id]))[0]?.products ?? [];
+    const categories = await this.loadStoreCategories(store.id);
+    const groups = (await this.groups.find({ where: { storeId: store.id, isDeleted: false } })).map((row) => ({ id: row.id, jsonData: row.jsonData }));
+    const modifiers = (await this.modifiers.find({ where: { storeId: store.id, isDeleted: false } })).map((row) => ({ id: row.id, jsonData: row.jsonData }));
+    return { success: true, storeId: store.id, merchantId: store.merchantId, categories: includeProductCategories(categories, products), products, modifierGroups: groups, modifiers, storeTimes: { timezone: store.timezone, hours: store.onboardingSetup?.hours ?? [] } };
+  }
+
+  async save(storeId: string, body: Obj, actor: ModifierActor, routeMenuId?: string) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const menuName = typeof body.menu_name === 'string' ? body.menu_name.trim() : '';
+    if (!menuName || menuName.length > 255) throw new BadRequestException('menu_name is required (maximum 255 characters)');
+    const selectedPlatforms = [...new Set((Array.isArray(body.platforms) ? body.platforms : []).map((value: unknown) => String(value).toLowerCase()).filter((value: string) => Boolean(platforms[value])))];
+    if (!selectedPlatforms.length) throw new BadRequestException('Select at least one menu platform');
+    if (selectedPlatforms.includes('orderout') && (!process.env.ORDEROUT_POS_API_KEY || !process.env.ORDEROUT_RESTAURANT_ID)) {
+      throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service before saving an OrderOut menu');
+    }
+    const productIds = Array.isArray(body.product_ids) ? [...new Set(body.product_ids.map(String))] : [];
+    if (productIds.some((id) => !/^\d+$/.test(id))) throw new BadRequestException('product_ids must contain catalog numeric IDs');
+    const menuId = routeMenuId ?? (typeof body.menu_id === 'string' ? body.menu_id : undefined);
+    const catalogRows = await this.source.query(`SELECT COALESCE(jsonb_agg(item), '[]'::jsonb) AS products FROM public.store_products catalog CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND item->>'id'=ANY($2::text[])`, [store.id, productIds]);
+    const products: Obj[] = catalogRows[0]?.products ?? [];
+    const catalogCountRows = await this.source.query(`SELECT count(*)::int AS count FROM public.store_products catalog CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND item->>'id'=ANY($2::text[])`, [store.id, productIds]);
+    if (Number(catalogCountRows[0]?.count ?? 0) !== productIds.length) throw new BadRequestException('One or more selected products are not in this store catalog');
+    const selectedCategoryIds = new Set((Array.isArray(body.category_ids) ? body.category_ids : []).map(String));
+    const rawAssignments = body.category_product_ids;
+    const categoryProductIds = rawAssignments && typeof rawAssignments === 'object' && !Array.isArray(rawAssignments)
+      ? Object.fromEntries(Object.entries(rawAssignments as Obj).map(([categoryId, ids]) => [categoryId, Array.isArray(ids) ? [...new Set(ids.map(String))] : []])) as Record<string, string[]>
+      : null;
+    if (categoryProductIds && (Object.entries(categoryProductIds).some(([categoryId, ids]) => !selectedCategoryIds.has(categoryId) || ids.some((id) => !productIds.includes(id)))
+      || productIds.some((id) => !Object.values(categoryProductIds).some((ids) => ids.includes(id))))) {
+      throw new BadRequestException('category_product_ids must assign selected products to selected categories');
+    }
+    let categories = await this.loadStoreCategories(store.id);
+    const parentRows = await this.source.query(`SELECT COALESCE(jsonb_agg(item), '[]'::jsonb) AS products FROM public.store_products catalog CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false`, [store.id]);
+    const catalogById = new Map<string, Obj>(((parentRows[0]?.products ?? []) as Obj[]).map((item) => [String(item.id), item]));
+    // The menu form receives complete category records from the store catalog
+    // endpoint. Merge those snapshots to fill gaps in older/sparse DB payloads,
+    // but only for IDs already present in this store's categories or products.
+    const catalogCategories = includeProductCategories(categories, [...catalogById.values()]);
+    const knownCategoryIds = new Set(catalogCategories.map((category) => String(category.id ?? category.wordpressId ?? category.wordpress_id)));
+    const submittedCategoryRows = flattenCategorySource(body.category_data);
+    const submittedById = new Map(submittedCategoryRows.map((category) => [String(category.id ?? category.wordpressId ?? category.wordpress_id), category]));
+    const acceptedCategoryIds = new Set(knownCategoryIds);
+    // Keep parent records needed to serialize the selected hierarchy, even if
+    // an older product/category payload omitted those ancestors.
+    for (const selectedId of selectedCategoryIds) {
+      let currentId = selectedId;
+      const seen = new Set<string>();
+      while (submittedById.has(currentId) && !seen.has(currentId)) {
+        seen.add(currentId);
+        acceptedCategoryIds.add(currentId);
+        const category = submittedById.get(currentId)!;
+        const parentId = String(category.parent ?? category.parentId ?? category.parent_id ?? '0');
+        if (parentId === '0') break;
+        currentId = parentId;
+      }
+    }
+    const submittedCategories = submittedCategoryRows
+      .filter((category) => acceptedCategoryIds.has(String(category.id ?? category.wordpressId ?? category.wordpress_id)));
+    categories = mergeCategorySources(catalogCategories, submittedCategories);
+    const categoryIdByName = new Map(categories.map((category) => [String(category.name ?? '').toLowerCase(), String(category.id ?? category.wordpressId ?? category.wordpress_id)]));
+    const catalogCategoryIds = (product: Obj): string[] => [product.categoryId, product.category_id, ...asList(product.categories).map((category) => typeof category === 'object' && category !== null ? (category as Obj).id ?? (category as Obj).name : category)]
+      .filter((value) => value != null && value !== '')
+      .map((value) => categoryIdByName.get(String(value).toLowerCase()) ?? String(value));
+    const selectedProducts = products.map((product) => {
+      const parent = catalogById.get(String(product.parent_id ?? product.parentId ?? ''));
+      const inherited = parent ? { ...product, categoryId: product.categoryId ?? product.category_id ?? parent.categoryId ?? parent.category_id, categories: Array.isArray(product.categories) && product.categories.length ? product.categories : parent.categories ?? [] } : product;
+      if (!categoryProductIds) return inherited;
+      const assigned = Object.entries(categoryProductIds).filter(([, ids]) => ids.includes(String(product.id))).map(([id]) => id);
+      const catalogCategories = catalogCategoryIds(inherited);
+      if (assigned.some((id) => !catalogCategories.includes(id))) throw new BadRequestException('Products can only be assigned to their catalog categories');
+      return { ...inherited, categoryId: assigned[0] ?? '', category_id: assigned[0] ?? '', categories: assigned.map((id) => ({ id })) };
+    }).filter((product) => {
+      const ids = catalogCategoryIds(product);
+      return selectedCategoryIds.size === 0 || ids.some((id) => selectedCategoryIds.has(id));
+    });
+    if (productIds.length && !selectedProducts.length) throw new BadRequestException('Selected categories do not contain any of the selected products');
+    const validCategoryIds = new Set(categories.map((category) => String(category.id ?? category.wordpressId ?? category.wordpress_id ?? '')));
+    if ([...selectedCategoryIds].some((id) => !validCategoryIds.has(id))) throw new BadRequestException('One or more selected categories are not in this store catalog');
+    const groupRows = await this.groups.find({ where: { storeId: store.id, isDeleted: false } });
+    const modifierRows = await this.modifiers.find({ where: { storeId: store.id, isDeleted: false } });
+    const groupData = groupRows.map((row) => ({ id: row.id, jsonData: row.jsonData }));
+    const modifierData = modifierRows.map((row) => ({ id: row.id, jsonData: row.jsonData }));
+    const availableGroups = groupData.filter((group) => {
+      const data = group.jsonData ?? {};
+      if (data.is_available === false) return false;
+      const assignedProducts = asList(data.product_ids ?? data.products).map((item) => String(item && typeof item === 'object' ? (item as Obj).id : item));
+      return selectedProducts.some((product) => assignedProducts.includes(String(product.id)))
+        || asList(data.category_ids).map(String).some((id) => selectedCategoryIds.has(id));
+    });
+    const availableGroupIds = new Set(availableGroups.map((group) => String(group.id)));
+    const availableModifiers = modifierData.filter((modifier) => modifier.jsonData?.is_available !== false && asList(modifier.jsonData?.modifier_group_ids).map(String).some((id) => availableGroupIds.has(id)));
+    const selectedProductIdSet = new Set(selectedProducts.map((item) => String(item.id)));
+    const rawSelectedProducts = products.filter((item) => selectedProductIdSet.has(String(item.id)));
+    const nestedAssignments = categoryProductIds ?? Object.fromEntries([...selectedCategoryIds].map((categoryId) => [categoryId, selectedProducts.filter((item) => catalogCategoryIds(item).includes(categoryId)).map((item) => String(item.id))]));
+    const metaData: { timezone: string; hours: Obj[] } = { timezone: store.timezone || 'UTC', hours: Array.isArray(store.onboardingSetup?.hours) ? store.onboardingSetup.hours as Obj[] : [] };
+    const saved = [];
+    for (const key of [...selectedPlatforms].sort((left, right) => Number(left === 'orderout') - Number(right === 'orderout'))) {
+      const platform = platforms[key];
+      const menuData = key === 'orderout'
+        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts, categories, selectedCategoryIds: [...selectedCategoryIds], groups: groupData, modifiers: modifierData, hours: metaData.hours, platform: key })
+        : buildNestedMenuData(
+          categories,
+          rawSelectedProducts.map(completeMenuProduct),
+          [...selectedCategoryIds],
+          nestedAssignments,
+          groupData,
+          modifierData,
+          key,
+        );
+      if (key === 'orderout' && menuData.categories.some((category: Obj) => !category.entities.length)) throw new BadRequestException('Each OrderOut category must contain a catalog product');
+      const existing = menuId ? await this.menus.findOne({ where: { id: menuId, storeId: store.id, platform, isDeleted: false } }) : null;
+      if (menuId && !existing) throw new NotFoundException('Menu not found for selected platform');
+      const record = existing ?? this.menus.create({ storeId: store.id, merchantId: store.merchantId, platform, menuName, menuDescription: String(body.menu_description ?? ''), menuData, metaData, isPublished: false, createdBy: actor.id ?? null });
+      if (record.isPublished && platform === 'ORDEROUT' && !menuId) throw new BadRequestException('Published OrderOut menus must be updated with the Publish OrderOut action');
+      record.menuName = menuName; record.menuDescription = String(body.menu_description ?? ''); record.menuData = menuData;
+      record.metaData = { ...(record.metaData ?? {}), ...metaData, ...(key === 'orderout'
+        ? { orderout_restaurant_id: record.metaData?.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID }
+        : { selection: { category_ids: [...selectedCategoryIds], product_ids: selectedProducts.map((item) => String(item.id)), category_product_ids: nestedAssignments, modifier_groups: availableGroups, modifiers: availableModifiers } }) };
+      record.updatedBy = actor.id ?? null;
+      const stored = await this.menus.save(record);
+      saved.push(key === 'orderout' ? await this.uploadOrderOut(stored, actor) : stored);
+    }
+    return { success: true, menus: saved };
+  }
+
+  private async loadStoreCategories(storeId: string): Promise<Obj[]> {
+    const rows = await this.source.query(
+      `SELECT payload, categories_with_tax FROM public.store_categories
+       WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false LIMIT 1`,
+      [storeId],
+    );
+    const row = rows[0] ?? {};
+    return mergeCategorySources(
+      flattenCategorySource(row.payload),
+      flattenCategorySource(row.categories_with_tax),
+    );
+  }
+
+  async syncStoreMenus(storeId: string, actor: ModifierActor) {
+    const records = await this.list(storeId, actor);
+    const synced: string[] = [];
+    const failures: Array<{ menuId: string; message: string }> = [];
+    for (const record of records) {
+      const data = record.platform === 'ORDEROUT' ? record.menu_data as Obj : (record.meta_data?.selection as Obj | undefined) ?? record.menu_data as Obj;
+      const categoryIds = record.platform === 'ORDEROUT'
+        ? asList(data.categories).map((category) => String((category as Obj).id))
+        : asList(data.category_ids).map(String);
+      const productIds = record.platform === 'ORDEROUT'
+        ? asList(data.categories).flatMap((category) => asList((category as Obj).entities).filter((entity) => (entity as Obj).type === 'ITEM').map((entity) => String((entity as Obj).id)))
+        : asList(data.product_ids).map(String);
+      const categoryProductIds = record.platform === 'ORDEROUT'
+        ? Object.fromEntries(asList(data.categories).map((category) => [String((category as Obj).id), asList((category as Obj).entities).filter((entity) => (entity as Obj).type === 'ITEM').map((entity) => String((entity as Obj).id))]))
+        : data.category_product_ids;
+      if (!categoryIds.length || !productIds.length) {
+        failures.push({ menuId: record.id, message: 'Menu has no selected category or product IDs to sync' });
+        continue;
+      }
+      try {
+        await this.save(storeId, {
+          menu_name: record.menu_name,
+          menu_description: record.menu_description ?? '',
+          platforms: [record.platform.toLowerCase()],
+          category_ids: [...new Set(categoryIds)],
+          product_ids: [...new Set(productIds)],
+          category_product_ids: categoryProductIds,
+        }, actor, record.id);
+        synced.push(record.id);
+      } catch (error) {
+        failures.push({ menuId: record.id, message: error instanceof Error ? error.message : 'Menu sync failed' });
+      }
+    }
+    return { success: true, synced, failures };
+  }
+
+  private async uploadOrderOut(record: StorePosMenuEntity, actor: ModifierActor) {
+    const apiKey = process.env.ORDEROUT_POS_API_KEY;
+    const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
+    if (!apiKey || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
+    const oldId = String(record.metaData.orderout_menu_id ?? '');
+    const url = `https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/menu${oldId ? `/${encodeURIComponent(oldId)}` : ''}`;
+    try {
+      const response = await fetch(url, { method: oldId ? 'PUT' : 'POST', headers: { accept: 'application/json', 'api-key': apiKey, 'content-type': 'application/json' }, body: JSON.stringify(record.menuData), signal: AbortSignal.timeout(60000) });
+      const result = await response.json().catch(() => null) as Obj | null;
+      if (!response.ok) throw new BadRequestException({ message: result?.message || 'OrderOut menu upload failed', upstreamStatus: response.status });
+      const remoteId = result?.menu?.id ?? result?.id ?? oldId;
+      if (!remoteId) throw new BadRequestException('OrderOut did not return a menu ID');
+      const metaData = { ...record.metaData };
+      delete metaData.orderout_upload_error;
+      delete metaData.orderout_push_requested_at;
+      delete metaData.orderout_push_response;
+      record.metaData = { ...metaData, orderout_menu_id: remoteId, orderout_last_response: result };
+      record.isPublished = false; record.updatedBy = actor.id ?? null;
+      return this.menus.save(record);
+    } catch (error) {
+      record.metaData = { ...record.metaData, orderout_upload_error: error instanceof Error ? error.message : 'OrderOut menu upload failed' };
+      await this.menus.save(record);
+      throw error;
+    }
+  }
+
+  async publishOrderOut(storeId: string, menuId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
+    if (!record) throw new NotFoundException('Menu not found');
+    if (record.platform !== 'ORDEROUT') throw new BadRequestException('Only OrderOut menu records can be published');
+    const apiKey = process.env.ORDEROUT_POS_API_KEY;
+    const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
+    const remoteId = record.metaData.orderout_menu_id;
+    if (!apiKey || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
+    if (!remoteId) throw new BadRequestException('Upload the menu to OrderOut before publishing');
+    const response = await fetch(`https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/push_menu/${encodeURIComponent(String(remoteId))}`, { method: 'POST', headers: { accept: 'application/json', 'api-key': apiKey }, signal: AbortSignal.timeout(60000) });
+    const result = await response.json().catch(() => null) as Obj | null;
+    if (!response.ok) throw new BadRequestException({ message: result?.message || 'OrderOut menu push failed', upstreamStatus: response.status });
+    record.metaData = { ...record.metaData, orderout_push_response: result, orderout_push_requested_at: new Date().toISOString() };
+    record.updatedBy = actor.id ?? null;
+    return { success: true, menu: await this.menus.save(record), orderout: result, status: 'PENDING_WEBHOOK' };
+  }
+
+  async remove(storeId: string, menuId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
+    if (!record) throw new NotFoundException('Menu not found');
+    record.isDeleted = true; record.updatedBy = actor.id ?? null; await this.menus.save(record); return { success: true };
+  }
+}
