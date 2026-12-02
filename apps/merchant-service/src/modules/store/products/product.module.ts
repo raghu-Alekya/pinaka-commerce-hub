@@ -5,10 +5,11 @@ import { ProductRepository } from './product.repository';
 import { ProductService } from './product.service';
 import { ProductCsvImportService } from './product-csv-import.service';
 import { StoreUploadImageController } from '../store-upload-image.controller';
+import { StoreProductCatalogController } from './store-product-catalog.controller';
 
 @Module({
   imports: [MerchantModule],
-  controllers: [ProductController, StoreUploadImageController],
+  controllers: [ProductController, StoreUploadImageController, StoreProductCatalogController],
   providers: [ProductService, ProductRepository, ProductCsvImportService],
 })
 export class ProductModule {}
