@@ -4077,15 +4077,14 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       return record ? [record] : [];
     });
     const { taxConfiguration, categoriesById } = await this.loadStoreProductTaxContext(storeId, records);
-    return products.map((product) => {
-      const record = this.asRecord(product);
-      if (!record) return product;
+    const pricedProducts = await this.priceStoreProducts(storeId, records, taxConfiguration);
+    return pricedProducts.map(({ product: record, basePrice, result }) => {
       const tax = this.productTax(
         record,
         this.categoryForProductTax(record, categoriesById),
         taxConfiguration,
       );
-      return { ...record, tax_rate: tax.rate };
+      return { ...record, tax_rate: tax.rate, ...(result.ruleId ? { price_html: null } : {}), base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
     });
   }
 
@@ -4134,13 +4133,16 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     if (!Array.isArray(products) || products.length === 0) return null;
     const records = products.map((product) => this.asRecord(product) ?? {});
     const { taxConfiguration, categoriesById } = await this.loadStoreProductTaxContext(storeId, records);
-    return records.map((product) =>
-      this.presentWooProduct(
+    const pricedProducts = await this.priceStoreProducts(storeId, records, taxConfiguration);
+    return pricedProducts.map(({ product, basePrice, result }) => {
+      const response = this.presentWooProduct(
         product,
         this.categoryForProductTax(product, categoriesById),
         taxConfiguration,
-      ),
-    );
+      );
+      if (result.ruleId) response.price_html = null;
+      return { ...response, base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
+    });
   }
 
   async getStoreProductVariations(
@@ -4253,7 +4255,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     if (!/^\d+$/.test(categoryKey)) {
       throw new BadRequestException('categoryId must be a number');
     }
-    const [productRows, categoryRows, taxConfiguration, store] = await Promise.all([
+    const [productRows, categoryRows, taxConfiguration] = await Promise.all([
       this.dataSource.query(
         `SELECT COALESCE(jsonb_agg(product), '[]'::jsonb) AS products
          FROM public.store_products AS catalog
@@ -4304,26 +4306,39 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
         throw error;
       }),
       this.getStoreProductTaxConfiguration(storeId),
-      this.getStoreById(storeId),
     ]);
     const products = productRows[0]?.products;
     if (!Array.isArray(products) || products.length === 0) return null;
     const category = this.asRecord(categoryRows[0]?.category);
-    const productIds = products.map((product) => String(this.asRecord(product)?.id ?? ''));
-    const allCategoryIds = [...new Set(products.flatMap((item) => {
-      const product = this.asRecord(item) ?? {};
-      return [String(product.categoryId ?? ''), ...(Array.isArray(product.categories) ? product.categories.map((entry) => String(this.asRecord(entry)?.id ?? '')) : [])];
-    }).filter(Boolean))];
+    const pricedProducts = await this.priceStoreProducts(storeId, products.map((item) => this.asRecord(item) ?? {}), taxConfiguration);
+    return pricedProducts.map(({ product: priced, basePrice, result }) => {
+      const response = this.presentWooProduct(priced, category, taxConfiguration);
+      if (result.ruleId) response.price_html = null;
+      return { ...response, base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
+    });
+  }
+
+  private async priceStoreProducts(
+    storeId: string,
+    products: Record<string, unknown>[],
+    taxConfiguration: StoreProductTaxConfiguration | null,
+  ) {
+    const productIds = products.map((product) => String(product.id ?? '')).filter(Boolean);
+    const categoryIdsFor = (product: Record<string, unknown>) => [
+      String(product.categoryId ?? ''),
+      ...(Array.isArray(product.categories) ? product.categories.map((entry) => String(this.asRecord(entry)?.id ?? '')) : []),
+    ].filter(Boolean);
+    const allCategoryIds = [...new Set(products.flatMap(categoryIdsFor))];
+    const store = await this.getStoreById(storeId);
     const pricingRows: Array<{ category_id: string | null; product_id: string | null; json_data: PricingData }> = await this.dataSource.query(
       `SELECT category_id, product_id, json_data FROM public.store_product_dynamic_pricing
        WHERE store_id=$1::uuid AND is_deleted=false
          AND (category_id=ANY($2::text[]) OR product_id=ANY($3::text[])) ORDER BY updated_at DESC, id`,
       [storeId, allCategoryIds, productIds],
     );
-    return products.map((item) => {
-      const product = this.asRecord(item) ?? {};
+    return products.map((product) => {
       const id = String(product.id ?? '');
-      const categoryIds = [String(product.categoryId ?? ''), ...(Array.isArray(product.categories) ? product.categories.map((entry) => String(this.asRecord(entry)?.id ?? '')) : [])];
+      const categoryIds = categoryIdsFor(product);
       const scoped = pricingRows.filter((row) => row.product_id === id || (row.category_id !== null && categoryIds.includes(row.category_id)));
       const setups = [
         ...scoped.filter((row) => row.product_id === id && row.json_data?.schedule_type === 'date'),
@@ -4333,10 +4348,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       ];
       const basePrice = String(product.price ?? product.sale_price ?? product.regular_price ?? '');
       const result = effectivePrice(basePrice, store?.timezone || 'UTC', setups.map((row) => row.json_data), new Date(), taxConfiguration?.decimalPlaces ?? 2);
-      const priced = result.ruleId ? { ...product, price: result.price } : product;
-      const response = this.presentWooProduct(priced, category, taxConfiguration);
-      if (result.ruleId) response.price_html = null;
-      return { ...response, base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
+      return { product: result.ruleId ? { ...product, price: result.price } : product, basePrice, result };
     });
   }
 
