@@ -378,6 +378,44 @@ export class StorePosConfigurationsService {
     };
   }
 
+  async setPayLater(
+    storeId: string,
+    enabled: unknown,
+    actorId?: string,
+    origin?: string,
+  ): Promise<Record<string, unknown>> {
+    if (typeof enabled !== 'boolean') {
+      throw new BadRequestException('enabled must be a boolean');
+    }
+
+    const resolvedStoreId = await this.storeUuid(storeId);
+    const repository = this.repository();
+    const configurationName = 'functionality_settings';
+    const configuration = await repository.findOne({
+      where: { storeId: resolvedStoreId, configurationName },
+    });
+
+    if (configuration) {
+      const current = this.asObject(configuration.configurationValue) ?? {};
+      const features = this.asObject(current.features);
+      configuration.configurationValue = features
+        ? { ...current, features: { ...features, payLater: enabled } }
+        : { ...current, payLater: enabled };
+      if (actorId) configuration.updatedBy = actorId;
+      await repository.save(configuration);
+    } else {
+      await repository.save(repository.create({
+        storeId: resolvedStoreId,
+        configurationName,
+        configurationValue: { payLater: enabled },
+        createdBy: actorId || null,
+        updatedBy: actorId || null,
+      }));
+    }
+
+    return this.getStoreInfo(resolvedStoreId, origin);
+  }
+
   private taxList(taxesConfig: Record<string, unknown> | null): Array<{ slug: string; name: string }> {
     const taxClasses = taxesConfig?.taxClasses;
     if (!Array.isArray(taxClasses)) return [];

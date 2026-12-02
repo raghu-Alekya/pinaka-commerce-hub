@@ -107,15 +107,48 @@ export class MerchantDashboardService {
          AND lower(o.status) IN ('completed','processing')
        GROUP BY 1,2 ORDER BY SUM(COALESCE(NULLIF(item->>'quantity','')::numeric,0)) DESC LIMIT 5`, params);
     const topCategories = await db.query(`
-      SELECT COALESCE(category->>'name', category->>'slug', 'Uncategorized') AS name,
-             SUM(COALESCE(NULLIF(item->>'quantity','')::numeric,0))::numeric(14,2)::text AS units
-        FROM public.store_orders o JOIN public.stores s ON s.id=o.store_id AND s.merchant_id=$1::uuid
-        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.line_items,'[]'::jsonb)) item
-        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(item->'categories')='array' THEN item->'categories' ELSE '[{"name":"Uncategorized"}]'::jsonb END) category
-       WHERE ($2::text IS NULL OR o.store_id::text=$2)
-         AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
-         AND lower(o.status) IN ('completed','processing')
-       GROUP BY 1 ORDER BY units DESC LIMIT 5`, params);
+      WITH scoped_orders AS (
+        SELECT o.store_id, o.line_items
+          FROM public.store_orders o
+          JOIN public.stores s ON s.id=o.store_id AND s.merchant_id=$1::uuid
+         WHERE ($2::text IS NULL OR o.store_id::text=$2)
+           AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
+           AND lower(o.status) IN ('completed','processing')
+      ),
+      catalog_products AS (
+        SELECT catalog.store_id, product->>'id' AS product_id, product->'categories' AS categories
+          FROM public.store_products catalog
+          CROSS JOIN LATERAL jsonb_array_elements(
+            CASE
+              WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
+              WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
+              ELSE '[]'::jsonb
+            END
+          ) product
+         WHERE COALESCE(catalog.is_deleted, false) = false
+           AND EXISTS (SELECT 1 FROM scoped_orders so WHERE so.store_id = catalog.store_id)
+      ),
+      category_sales AS (
+        SELECT COALESCE(category->>'name', category->>'slug', 'Uncategorized') AS name,
+               SUM(COALESCE(NULLIF(item->>'quantity','')::numeric,0))::numeric(14,2) AS units
+          FROM scoped_orders o
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.line_items,'[]'::jsonb)) item
+          LEFT JOIN catalog_products catalog_product
+            ON catalog_product.store_id = o.store_id
+           AND catalog_product.product_id = COALESCE(item->>'product_id', item->>'productId')
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE
+            WHEN jsonb_typeof(item->'categories') = 'array' AND jsonb_array_length(item->'categories') > 0 THEN item->'categories'
+            WHEN jsonb_typeof(catalog_product.categories) = 'array' AND jsonb_array_length(catalog_product.categories) > 0 THEN catalog_product.categories
+            ELSE '[{"name":"Uncategorized"}]'::jsonb
+          END
+        ) category
+         GROUP BY 1
+      )
+      SELECT name, units::text AS units
+        FROM category_sales
+       ORDER BY category_sales.units DESC, name ASC
+       LIMIT 5`, params);
     const shift = storeId ? null : (await db.query(`
       SELECT sh.id AS shift_id, sh.store_id AS store_id, s.store_name AS store_name, sh.opened_at AS started_at,
              sh.created_by AS opened_by,

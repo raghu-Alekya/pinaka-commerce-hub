@@ -118,6 +118,20 @@ export class StorePosConfigurationController {
   getStoreBootstrap(@Param('storeId') storeId: string, @Req() request: IconRequest) {
     return this.service.getStoreInfo(storeId, requestOrigin(request));
   }
+
+  /**
+   * Enable or disable PayLater through the store bootstrap endpoint.
+   * PATCH /api/v1/store/store-pos-configuration/:storeId/bootstrap
+   */
+  @Patch(':storeId/bootstrap')
+  setPayLater(
+    @Param('storeId') storeId: string,
+    @Body() body: { enabled?: unknown },
+    @Req() request: IconRequest,
+  ) {
+    return this.service.setPayLater(storeId, body?.enabled, request.user?.id, requestOrigin(request));
+  }
+
   /**
    * Get a specific POS configuration.
    *

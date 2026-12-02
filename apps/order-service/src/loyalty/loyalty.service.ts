@@ -20,6 +20,7 @@ import {
   type PosLineItem,
 } from '../calculations/store-order.calculations';
 import { OrderRepository } from '../order.repository';
+import { PayLaterCustomerRepository } from '../pay-later-customer.repository';
 import { LoyaltyRepository, type CustomerRow, type LoyaltyScope, type OrderRow } from './loyalty.repository';
 import {
   availableFromLedger,
@@ -60,6 +61,7 @@ export class LoyaltyService implements OnModuleInit {
   constructor(
     @Inject(OrderRepository) private readonly orders: OrderRepository,
     @Inject(LoyaltyRepository) private readonly loyalty: LoyaltyRepository,
+    @Inject(PayLaterCustomerRepository) private readonly payLaterCustomers: PayLaterCustomerRepository,
   ) {}
 
   onModuleInit(): void {
@@ -137,6 +139,8 @@ export class LoyaltyService implements OnModuleInit {
           ...(email ? { billing_email: contact } : { billing_phone: contact }),
         }, manager);
       } else {
+        await this.loyalty.markCustomerUpdated(scope, customer.id, manager);
+        customer.updated_by = scope.actorId || null;
         await this.loyalty.writeMeta(customer.id, { contact }, manager);
       }
       const metaEntries: Array<{ key: string; value: unknown }> = [
@@ -369,6 +373,7 @@ export class LoyaltyService implements OnModuleInit {
       const transactions = applyFifoTransactionStatuses(snapshot.transactions);
       data.push({
         user_id: customer.id,
+        customer_type: 'loyalty',
         name: customer.name,
         contact: customer.contact,
         credited: Number(meta.pinaka_total_credited) || 0,
@@ -389,7 +394,16 @@ export class LoyaltyService implements OnModuleInit {
         })),
       });
     }
-    return { success: true, total_customers: data.length, data };
+    await this.payLaterCustomers.ensure();
+    const payLaterCustomers = await this.orders.listPayLaterCustomers(scope.storeId);
+    const allCustomers = [...data, ...payLaterCustomers];
+    return {
+      success: true,
+      total_customers: allCustomers.length,
+      total_loyalty_customers: data.length,
+      total_paylater_customers: payLaterCustomers.length,
+      data: allCustomers,
+    };
   }
 
   async getSettings(scope: LoyaltyScope) {
