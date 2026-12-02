@@ -5,6 +5,7 @@ import {
   UpdateProductTagDto,
 } from './product-tag.dto';
 import { ProductTagEntity } from '../../../entities/product-tag.entity';
+import { toSnakeCase } from '../product-taxonomy-validation.pipe';
 
 @Injectable()
 export class ProductTagRepository {
@@ -24,7 +25,7 @@ export class ProductTagRepository {
       storeId,
       tagName: dto.tagName,
       slug: dto.slug ?? null,
-      payload: { ...dto },
+      payload: toSnakeCase(dto) as Record<string, any>,
     });
 
     return this.repository.save(tag);
@@ -100,6 +101,7 @@ export class ProductTagRepository {
       ...(tag.payload ?? {}),
       ...dto,
     };
+    tag.payload = toSnakeCase(tag.payload) as Record<string, any>;
 
     return this.repository.save(tag);
   }
