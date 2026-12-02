@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductCategoryEntity } from '../../../entities/product-category.entity';
+import { toSnakeCase } from '../product-taxonomy-validation.pipe';
 import {
   CreateProductCategoryDto,
   UpdateProductCategoryDto,
@@ -25,7 +26,7 @@ export class ProductCategoryRepository {
       categoryName: dto.categoryName,
       slug: dto.slug ?? null,
       parentCategoryId: dto.parentCategoryId ?? null,
-      payload: { ...dto },
+      payload: toSnakeCase(dto) as Record<string, any>,
     });
 
     return this.repository.save(category);
@@ -105,6 +106,7 @@ export class ProductCategoryRepository {
       ...(category.payload ?? {}),
       ...dto,
     };
+    category.payload = toSnakeCase(category.payload) as Record<string, any>;
 
     return this.repository.save(category);
   }

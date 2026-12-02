@@ -33,7 +33,7 @@ export class ProductTaxonomyValidationPipe extends ValidationPipe {
   }
 }
 
-function toSnakeCase(value: unknown): unknown {
+export function toSnakeCase(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(toSnakeCase);
   if (!value || typeof value !== 'object' || value instanceof Date) return value;
 
