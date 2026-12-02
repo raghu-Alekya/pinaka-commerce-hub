@@ -22,6 +22,7 @@ const platforms: Record<string, string> = {
 const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 type Obj = Record<string, any>;
 const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+const orderOutConfigured = () => Boolean(process.env.ORDEROUT_POS_API_KEY?.trim() && process.env.ORDEROUT_RESTAURANT_ID?.trim());
 
 function flattenCategorySource(value: unknown): Obj[] {
   const roots = Array.isArray(value)
@@ -63,11 +64,8 @@ function mergeCategorySources(primary: Obj[], fallback: Obj[]): Obj[] {
 }
 
 export function completeMenuCategory(category: Obj): Obj {
-  // Keep the catalog object as the source of truth. Older code prefilled every
-  // WooCommerce field with null, which made partial category projections look
-  // like the catalog had explicitly returned null values. Preserve every
-  // supplied field (including nested image/_links data) and only normalize
-  // known naming variants when the canonical key is absent.
+  // Preserve the catalog values and add the category response keys that are
+  // absent from sparse store_product_categories payloads.
   const result: Obj = { ...category };
   const aliases: Record<string, string[]> = {
     parent: ['parentId', 'parent_id'],
@@ -80,6 +78,25 @@ export function completeMenuCategory(category: Obj): Obj {
     if (result[key] != null) continue;
     const alias = alternatives.find((candidate) => category[candidate] != null);
     if (alias) result[key] = category[alias];
+  }
+  const defaults: Obj = {
+    id: null, name: '', slug: '', parent: null, description: '',
+    display: null, image: null, menu_order: null, count: null,
+    child_count: null, _links: null,
+  };
+  for (const [key, value] of Object.entries(defaults)) {
+    if (!Object.prototype.hasOwnProperty.call(result, key)) result[key] = value;
+  }
+  if (result.taxClass !== undefined && result.tax_class === undefined) result.tax_class = result.taxClass;
+  for (const alias of ['categoryName', 'categoryImage', 'parentCategoryId', 'parentId', 'parent_id', 'menuOrder', 'childCount', 'links', 'taxClass']) delete result[alias];
+  if (result.image && typeof result.image === 'object' && !Array.isArray(result.image)) {
+    result.image = {
+      id: null, date_created: null, date_created_gmt: null,
+      date_modified: null, date_modified_gmt: null,
+      src: result.image.url ?? null, name: null, alt: null,
+      ...result.image,
+    };
+    delete result.image.url;
   }
   return result;
 }
@@ -104,10 +121,26 @@ export function includeProductCategories(categories: Obj[], products: Obj[]): Ob
 }
 
 export function completeMenuProduct(product: Obj): Obj {
-  // Persist the complete catalog response without projecting it onto a fixed
-  // field list. This retains plugin/custom WooCommerce fields as well and
-  // avoids manufacturing nulls for properties the catalog did not return.
-  return { ...product };
+  // Keep every source value and custom field. Supply the WooCommerce-style
+  // response keys for store_product_items rows that have a sparse payload.
+  // Unknown values stay null; they must not be presented as catalog facts.
+  const result: Obj = {
+    id: null, is_variant: null, is_combo: null, in_stock: null,
+    name: '', slug: '', date_created: null, date_modified: null,
+    status: null, description: '', short_description: '', sku: null,
+    price: null, regular_price: null, sale_price: null,
+    date_on_sale_from: null, date_on_sale_to: null, on_sale: null,
+    purchasable: null, stock_quantity: null, stock_status: null,
+    backorders: null, backorders_allowed: null, low_stock_amount: null,
+    weight: null, dimensions: { length: '', width: '', height: '' },
+    categories: [], tags: [], images: [], attributes: [], meta_data: [],
+    permalink: null, is_veg: null,
+    ...product,
+  };
+  if (product.dimensions && typeof product.dimensions === 'object' && !Array.isArray(product.dimensions)) {
+    result.dimensions = { length: '', width: '', height: '', ...product.dimensions };
+  }
+  return result;
 }
 
 export function buildNestedMenuData(
@@ -167,7 +200,7 @@ export function buildNestedMenuData(
       const valueText = String(value);
       addCategoryPath(linkedCategoryIds, categoryIdByName.get(valueText.toLowerCase()) ?? valueText);
     }
-    const matchedGroups = modifierGroups.filter((group) => {
+    const matchedGroups = [...new Map(modifierGroups.filter((group) => {
       const data = group.jsonData ?? group.json_data ?? {};
       if (data.is_available === false) return false;
       const enabledPlatforms = asList(data.platforms).map((value) => String(value).toLowerCase());
@@ -176,20 +209,20 @@ export function buildNestedMenuData(
       const assignedProductIds = asList(data.product_ids ?? data.products).map((item) => String(item && typeof item === 'object' ? (item as Obj).id : item));
       const assignedCategoryIds = asList(data.category_ids).map(String);
       return assignedProductIds.includes(productId) || assignedCategoryIds.some((id: string) => linkedCategoryIds.has(id));
-    });
+    }).map((group) => [String(group.id), group] as [string, Obj])).values()];
     const groupsWithModifiers = matchedGroups.map((group) => {
       const groupId = String(group.id);
-      const groupModifiers = modifiers.filter((modifier) => {
+      const groupModifiers = [...new Map(modifiers.filter((modifier) => {
         const modifierData = modifier.jsonData ?? modifier.json_data ?? {};
         return modifierData.is_available !== false && asList(modifierData.modifier_group_ids).map(String).includes(groupId);
-      }).map((modifier) => {
+      }).map((modifier) => [String(modifier.id), modifier] as [string, Obj])).values()].map((modifier) => {
         const value = modifier.jsonData ?? modifier.json_data ?? {};
         return { id: value.id ?? modifier.id, restaurant_id: value.restaurant_id ?? null,
           name: value.name, price: Number(value.price ?? 0), type: value.type ?? 'modifier' };
       });
       return { id: group.id, json_data: group.jsonData ?? group.json_data ?? {}, modifiers: groupModifiers };
     });
-    const uniqueModifiers = [...new Map(groupsWithModifiers.flatMap((group) => group.modifiers).map((modifier) => [String(modifier.id), modifier])).values()];
+    const uniqueModifiers = [...new Map(groupsWithModifiers.flatMap((group) => group.modifiers).map((modifier) => [String(modifier.id), modifier] as [string, Obj])).values()];
     return { groups: groupsWithModifiers, modifiers: uniqueModifiers };
   };
   const productById = new Map(products.map((product) => [String(product.id), product]));
@@ -204,7 +237,7 @@ export function buildNestedMenuData(
         [product.categoryId, product.category_id, ...asList(product.categories).map((value) => typeof value === 'object' && value !== null ? (value as Obj).id ?? (value as Obj).name : value)].some((value) => String(value).toLowerCase() === categoryId || String(value).toLowerCase() === categoryName));
     node.products = selectedProducts.map((product) => {
       const attached = modifierGroupsForProduct(product, categoryId);
-      return { ...product, ...(attached.groups.length ? { modifier_groups: attached.groups } : {}), modifiers: { status: 'success', data: attached.modifiers } };
+      return { ...completeMenuProduct(product), ...(attached.groups.length ? { modifier_groups: attached.groups } : {}), modifiers: { status: 'success', data: attached.modifiers } };
     });
   }
   return result;
@@ -349,9 +382,6 @@ export class MenuBuilderService implements OnModuleInit {
     if (!menuName || menuName.length > 255) throw new BadRequestException('menu_name is required (maximum 255 characters)');
     const selectedPlatforms = [...new Set((Array.isArray(body.platforms) ? body.platforms : []).map((value: unknown) => String(value).toLowerCase()).filter((value: string) => Boolean(platforms[value])))];
     if (!selectedPlatforms.length) throw new BadRequestException('Select at least one menu platform');
-    if (selectedPlatforms.includes('orderout') && (!process.env.ORDEROUT_POS_API_KEY || !process.env.ORDEROUT_RESTAURANT_ID)) {
-      throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service before saving an OrderOut menu');
-    }
     const productIds = Array.isArray(body.product_ids) ? [...new Set(body.product_ids.map(String))] : [];
     if (productIds.some((id) => !/^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id))) throw new BadRequestException('product_ids must contain catalog product IDs');
     const menuId = routeMenuId ?? (typeof body.menu_id === 'string' ? body.menu_id : undefined);
@@ -370,6 +400,16 @@ export class MenuBuilderService implements OnModuleInit {
     const itemProducts = itemRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, sku: row.sku, type: row.product_type, status: row.status, regular_price: row.regular_price, sale_price: row.sale_price, price: row.payload?.price ?? row.sale_price ?? row.regular_price }));
     const products: Obj[] = [...(catalogRows[0]?.products ?? []), ...itemProducts];
     if (new Set(products.map((item) => String(item.id))).size !== productIds.length) throw new BadRequestException('One or more selected products are not in this store catalog');
+    const parsePrices = (input: unknown, field: string): Record<string, string> => {
+      if (input == null) return {};
+      if (typeof input !== 'object' || Array.isArray(input)) throw new BadRequestException(`${field} must be an object`);
+      const entries = Object.entries(input as Obj);
+      if (entries.some(([, value]) => !/^(?:0|[1-9]\d*)(?:\.\d{1,2})?$/.test(String(value)))) throw new BadRequestException(`${field} must contain non-negative prices with at most two decimals`);
+      return Object.fromEntries(entries.map(([id, value]) => [id, String(value)]));
+    };
+    const productPrices = parsePrices(body.product_prices, 'product_prices');
+    const modifierPrices = parsePrices(body.modifier_prices, 'modifier_prices');
+    if (Object.keys(productPrices).some((id) => !productIds.includes(id))) throw new BadRequestException('product_prices must refer to selected products');
     const selectedCategoryIds = new Set((Array.isArray(body.category_ids) ? body.category_ids : []).map(String));
     const rawAssignments = body.category_product_ids;
     const categoryProductIds = rawAssignments && typeof rawAssignments === 'object' && !Array.isArray(rawAssignments)
@@ -430,6 +470,9 @@ export class MenuBuilderService implements OnModuleInit {
     const modifierRows = await this.modifiers.find({ where: { storeId: store.id, isDeleted: false } });
     const groupData = groupRows.map((row) => ({ id: row.id, jsonData: row.jsonData }));
     const modifierData = modifierRows.map((row) => ({ id: row.id, jsonData: row.jsonData }));
+    if (Object.keys(modifierPrices).some((id) => !modifierData.some((modifier) => String(modifier.id) === id))) throw new BadRequestException('modifier_prices must refer to store modifiers');
+    const pricedModifiers = modifierData.map((modifier) => ({ ...modifier,
+      jsonData: modifierPrices[String(modifier.id)] === undefined ? modifier.jsonData : { ...modifier.jsonData, price: modifierPrices[String(modifier.id)] } }));
     const availableGroups = groupData.filter((group) => {
       const data = group.jsonData ?? {};
       if (data.is_available === false) return false;
@@ -441,20 +484,22 @@ export class MenuBuilderService implements OnModuleInit {
     const availableModifiers = modifierData.filter((modifier) => modifier.jsonData?.is_available !== false && asList(modifier.jsonData?.modifier_group_ids).map(String).some((id) => availableGroupIds.has(id)));
     const selectedProductIdSet = new Set(selectedProducts.map((item) => String(item.id)));
     const rawSelectedProducts = products.filter((item) => selectedProductIdSet.has(String(item.id)));
+    const withMenuPrice = (product: Obj): Obj => productPrices[String(product.id)] === undefined ? product
+      : { ...product, price: productPrices[String(product.id)], effective_price: productPrices[String(product.id)] };
     const nestedAssignments = categoryProductIds ?? Object.fromEntries([...selectedCategoryIds].map((categoryId) => [categoryId, selectedProducts.filter((item) => catalogCategoryIds(item).includes(categoryId)).map((item) => String(item.id))]));
     const metaData: { timezone: string; hours: Obj[] } = { timezone: store.timezone || 'UTC', hours: Array.isArray(store.onboardingSetup?.hours) ? store.onboardingSetup.hours as Obj[] : [] };
     const saved = [];
     for (const key of [...selectedPlatforms].sort((left, right) => Number(left === 'orderout') - Number(right === 'orderout'))) {
       const platform = platforms[key];
       const menuData = key === 'orderout'
-        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts, categories, selectedCategoryIds: [...selectedCategoryIds], groups: groupData, modifiers: modifierData, hours: metaData.hours, platform: key })
+        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts.map(withMenuPrice), categories, selectedCategoryIds: [...selectedCategoryIds], groups: groupData, modifiers: pricedModifiers, hours: metaData.hours, platform: key })
         : buildNestedMenuData(
           categories,
-          rawSelectedProducts.map(completeMenuProduct),
+          rawSelectedProducts.map(withMenuPrice).map(completeMenuProduct),
           [...selectedCategoryIds],
           nestedAssignments,
           groupData,
-          modifierData,
+          pricedModifiers,
           key,
         );
       if (key === 'orderout' && menuData.categories.some((category: Obj) => !category.entities.length)) throw new BadRequestException('Each OrderOut category must contain a catalog product');
@@ -464,11 +509,14 @@ export class MenuBuilderService implements OnModuleInit {
       if (record.isPublished && platform === 'ORDEROUT' && !menuId) throw new BadRequestException('Published OrderOut menus must be updated with the Publish OrderOut action');
       record.menuName = menuName; record.menuDescription = String(body.menu_description ?? ''); record.menuData = menuData;
       record.metaData = { ...(record.metaData ?? {}), ...metaData, ...(key === 'orderout'
-        ? { orderout_restaurant_id: record.metaData?.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID }
+        ? { orderout_restaurant_id: record.metaData?.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? null,
+            orderout_upload_pending: !orderOutConfigured() }
         : { selection: { category_ids: [...selectedCategoryIds], product_ids: selectedProducts.map((item) => String(item.id)), category_product_ids: nestedAssignments, modifier_groups: availableGroups, modifiers: availableModifiers } }) };
+      record.metaData.price_overrides = { product_prices: productPrices, modifier_prices: modifierPrices };
+      if (key === 'orderout' && !orderOutConfigured()) record.isPublished = false;
       record.updatedBy = actor.id ?? null;
       const stored = await this.menus.save(record);
-      saved.push(key === 'orderout' ? await this.uploadOrderOut(stored, actor) : stored);
+      saved.push(key === 'orderout' && orderOutConfigured() ? await this.uploadOrderOut(stored, actor) : stored);
     }
     return { success: true, menus: saved };
   }
@@ -528,8 +576,13 @@ export class MenuBuilderService implements OnModuleInit {
   async syncStoreMenus(storeId: string, actor: ModifierActor) {
     const records = await this.list(storeId, actor);
     const synced: string[] = [];
+    const skipped: string[] = [];
     const failures: Array<{ menuId: string; message: string }> = [];
     for (const record of records) {
+      if (record.platform === 'ORDEROUT' && !orderOutConfigured()) {
+        skipped.push(record.id);
+        continue;
+      }
       const data = record.platform === 'ORDEROUT' ? record.menu_data as Obj : (record.meta_data?.selection as Obj | undefined) ?? record.menu_data as Obj;
       const categoryIds = record.platform === 'ORDEROUT'
         ? asList(data.categories).map((category) => String((category as Obj).id))
@@ -552,19 +605,21 @@ export class MenuBuilderService implements OnModuleInit {
           category_ids: [...new Set(categoryIds)],
           product_ids: [...new Set(productIds)],
           category_product_ids: categoryProductIds,
+          product_prices: record.meta_data?.price_overrides?.product_prices ?? {},
+          modifier_prices: record.meta_data?.price_overrides?.modifier_prices ?? {},
         }, actor, record.id);
         synced.push(record.id);
       } catch (error) {
         failures.push({ menuId: record.id, message: error instanceof Error ? error.message : 'Menu sync failed' });
       }
     }
-    return { success: true, synced, failures };
+    return { success: true, synced, skipped, failures };
   }
 
   private async uploadOrderOut(record: StorePosMenuEntity, actor: ModifierActor) {
     const apiKey = process.env.ORDEROUT_POS_API_KEY;
     const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
-    if (!apiKey || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
+    if (!orderOutConfigured() || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
     const oldId = String(record.metaData.orderout_menu_id ?? '');
     const url = `https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/menu${oldId ? `/${encodeURIComponent(oldId)}` : ''}`;
     try {
@@ -575,6 +630,7 @@ export class MenuBuilderService implements OnModuleInit {
       if (!remoteId) throw new BadRequestException('OrderOut did not return a menu ID');
       const metaData = { ...record.metaData };
       delete metaData.orderout_upload_error;
+      delete metaData.orderout_upload_pending;
       delete metaData.orderout_push_requested_at;
       delete metaData.orderout_push_response;
       record.metaData = { ...metaData, orderout_menu_id: remoteId, orderout_last_response: result };
@@ -595,7 +651,7 @@ export class MenuBuilderService implements OnModuleInit {
     const apiKey = process.env.ORDEROUT_POS_API_KEY;
     const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
     const remoteId = record.metaData.orderout_menu_id;
-    if (!apiKey || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
+    if (!orderOutConfigured() || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
     if (!remoteId) throw new BadRequestException('Upload the menu to OrderOut before publishing');
     const response = await fetch(`https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/push_menu/${encodeURIComponent(String(remoteId))}`, { method: 'POST', headers: { accept: 'application/json', 'api-key': apiKey }, signal: AbortSignal.timeout(60000) });
     const result = await response.json().catch(() => null) as Obj | null;
