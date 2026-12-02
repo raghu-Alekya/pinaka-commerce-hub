@@ -1,0 +1,272 @@
+import { plainToInstance } from 'class-transformer';
+import { validate, ValidationError } from 'class-validator';
+import { CreateProductDto, CreateProductVariationDto } from './product.dto';
+import { CsvRecord } from './product-csv-parser';
+
+export type CsvRowError = {
+  row: number;
+  sku?: string;
+  field?: string;
+  message: string;
+};
+
+export type AssembledCsvProduct = {
+  row: number;
+  record: CsvRecord;
+  variations: Array<{ row: number; record: CsvRecord }>;
+};
+
+const PRODUCT_TYPES = new Set(['simple', 'grouped', 'external', 'variable']);
+
+export class WooProductCsvAssembler {
+  private open: AssembledCsvProduct | null = null;
+  private readonly pending = new Map<string, Array<{ row: number; record: CsvRecord }>>();
+  readonly errors: CsvRowError[] = [];
+
+  push(row: number, record: CsvRecord): AssembledCsvProduct | null {
+    const type = (record.Type ?? '').trim().toLowerCase();
+    if (type === 'variation') {
+      this.holdVariation(row, record);
+      return null;
+    }
+    const finished = this.open;
+    const sku = (record.SKU ?? '').trim();
+    const waiting = sku ? this.pending.get(sku) ?? [] : [];
+    if (sku) this.pending.delete(sku);
+    if (type !== 'variable' && waiting.length > 0) {
+      waiting.forEach((variation) => {
+        this.errors.push({
+          row: variation.row,
+          sku: variation.record.SKU,
+          field: 'Parent',
+          message: `Parent SKU '${sku}' is not a variable product`,
+        });
+      });
+    }
+    this.open = { row, record, variations: type === 'variable' ? waiting : [] };
+    return finished;
+  }
+
+  finish(): AssembledCsvProduct | null {
+    const finished = this.open;
+    this.open = null;
+    this.pending.forEach((variations, sku) => {
+      variations.forEach((variation) => {
+        this.errors.push({
+          row: variation.row,
+          sku: variation.record.SKU,
+          field: 'Parent',
+          message: `Parent SKU '${sku}' was not found in the CSV`,
+        });
+      });
+    });
+    this.pending.clear();
+    return finished;
+  }
+
+  private holdVariation(row: number, record: CsvRecord) {
+    const parentSku = (record.Parent ?? '').trim();
+    if (!parentSku) {
+      this.errors.push({ row, sku: record.SKU, field: 'Parent', message: 'Variation parent SKU is required' });
+      return;
+    }
+    if (this.open && (this.open.record.SKU ?? '').trim() === parentSku) {
+      this.open.variations.push({ row, record });
+      return;
+    }
+    const waiting = this.pending.get(parentSku) ?? [];
+    waiting.push({ row, record });
+    this.pending.set(parentSku, waiting);
+  }
+}
+
+export async function mapCsvProduct(product: AssembledCsvProduct): Promise<{ dto: CreateProductDto } | { errors: CsvRowError[] }> {
+  const errors: CsvRowError[] = [];
+  const record = product.record;
+  const sku = (record.SKU ?? '').trim();
+  const type = (record.Type ?? '').trim().toLowerCase();
+  const name = (record.Name ?? '').trim();
+
+  if (!PRODUCT_TYPES.has(type)) {
+    errors.push({ row: product.row, sku, field: 'Type', message: 'Type must be simple, grouped, external, or variable' });
+  }
+  if (!name) {
+    errors.push({ row: product.row, sku, field: 'Name', message: 'Name is required' });
+  }
+
+  const regularPrice = optionalPrice(record['Regular price'], product.row, sku, 'Regular price', errors);
+  const salePrice = optionalPrice(record['Sale price'], product.row, sku, 'Sale price', errors);
+  const status = publishedStatus(record.Published, product.row, sku, errors);
+  const stockQuantity = optionalInteger(record.Stock, product.row, sku, 'Stock', errors);
+  const variations = product.variations.flatMap((variation) => {
+    const mapped = mapVariation(variation.row, variation.record, errors);
+    return mapped ? [mapped] : [];
+  });
+
+  if (errors.length > 0) return { errors };
+
+  const dto = plainToInstance(CreateProductDto, {
+    type,
+    name,
+    sku: sku || undefined,
+    status,
+    featured: flag(record['Is featured?']),
+    catalog_visibility: allowed(record['Visibility in catalog'], ['visible', 'catalog', 'search', 'hidden']),
+    description: text(record.description),
+    short_description: text(record['Short description']),
+    regular_price: regularPrice,
+    sale_price: salePrice,
+    tax_status: allowed(record['Tax status'], ['taxable', 'shipping', 'none']),
+    tax_class: text(record['Tax class']),
+    manage_stock: stockQuantity !== undefined,
+    stock_quantity: stockQuantity,
+    stock_status: stockStatus(record['In stock?']),
+    backorders: backorders(record['Backorders allowed?']),
+    sold_individually: flag(record['Sold individually?']),
+    weight: text(record['Weight (lbs)']),
+    dimensions: dimensions(record),
+    reviews_allowed: flag(record['Allow customer reviews?']),
+    purchase_note: text(record['Purchase note']),
+    shipping_class: text(record['Shipping class']),
+    external_url: text(record['External URL']),
+    button_text: text(record['Button text']),
+    categories: categoryTerms(record.Categories),
+    tags: commaTerms(record.Tags),
+    images: imageList(record.Images),
+    attributes: attributeList(record, false),
+    variations: type === 'variable' ? variations : undefined,
+  });
+  const validationErrors = flattenValidationErrors(product.row, sku, await validate(dto));
+  if (validationErrors.length > 0) return { errors: validationErrors };
+  return { dto };
+}
+
+function mapVariation(row: number, record: CsvRecord, errors: CsvRowError[]): CreateProductVariationDto | null {
+  const sku = (record.SKU ?? '').trim();
+  const before = errors.length;
+  const variation = {
+    sku: sku || undefined,
+    description: text(record.description),
+    regular_price: optionalPrice(record['Regular price'], row, sku, 'Regular price', errors),
+    sale_price: optionalPrice(record['Sale price'], row, sku, 'Sale price', errors),
+    status: publishedStatus(record.Published, row, sku, errors),
+    manage_stock: (record.Stock ?? '').trim() !== '',
+    stock_quantity: optionalInteger(record.Stock, row, sku, 'Stock', errors),
+    stock_status: stockStatus(record['In stock?']),
+    backorders: backorders(record['Backorders allowed?']),
+    weight: text(record['Weight (lbs)']),
+    dimensions: dimensions(record),
+    image: imageList(record.Images)[0],
+    attributes: attributeList(record, true),
+  };
+  if (errors.length > before) return null;
+  return plainToInstance(CreateProductVariationDto, variation);
+}
+
+function optionalPrice(value: string | undefined, row: number, sku: string, field: string, errors: CsvRowError[]) {
+  const price = (value ?? '').trim();
+  if (!price) return undefined;
+  if (!/^[0-9]{1,10}(?:\.[0-9]{1,2})?$/.test(price)) {
+    errors.push({ row, sku, field, message: 'Invalid price' });
+    return undefined;
+  }
+  return price;
+}
+
+function optionalInteger(value: string | undefined, row: number, sku: string, field: string, errors: CsvRowError[]) {
+  const textValue = (value ?? '').trim();
+  if (!textValue) return undefined;
+  if (!/^\d+$/.test(textValue)) {
+    errors.push({ row, sku, field, message: 'Invalid whole number' });
+    return undefined;
+  }
+  return Number(textValue);
+}
+
+function publishedStatus(value: string | undefined, row: number, sku: string, errors: CsvRowError[]) {
+  const status = (value ?? '').trim().toLowerCase();
+  if (!status || status === '1' || status === 'publish' || status === 'active') return 'active';
+  if (status === '0' || status === 'draft' || status === 'private' || status === 'inactive') return 'inactive';
+  errors.push({ row, sku, field: 'Published', message: 'Published must be 1 or 0' });
+  return undefined;
+}
+
+function stockStatus(value: string | undefined) {
+  const status = (value ?? '').trim().toLowerCase();
+  if (status === '1' || status === 'yes' || status === 'instock') return 'instock';
+  if (status === '0' || status === 'no' || status === 'outofstock') return 'outofstock';
+  if (status === 'onbackorder') return 'onbackorder';
+  return undefined;
+}
+
+function backorders(value: string | undefined) {
+  const status = (value ?? '').trim().toLowerCase();
+  if (status === '1' || status === 'yes') return 'yes';
+  if (status === '0' || status === 'no') return 'no';
+  if (status === 'notify') return 'notify';
+  return undefined;
+}
+
+function flag(value: string | undefined) {
+  const status = (value ?? '').trim().toLowerCase();
+  if (status === '1' || status === 'yes' || status === 'true') return true;
+  if (status === '0' || status === 'no' || status === 'false') return false;
+  return undefined;
+}
+
+function allowed(value: string | undefined, choices: string[]) {
+  const status = (value ?? '').trim().toLowerCase();
+  return choices.includes(status) ? status : undefined;
+}
+
+function text(value: string | undefined) {
+  const trimmed = (value ?? '').trim();
+  return trimmed || undefined;
+}
+
+function dimensions(record: CsvRecord) {
+  const length = text(record['Length (in)']);
+  const width = text(record['Width (in)']);
+  const height = text(record['Height (in)']);
+  if (!length && !width && !height) return undefined;
+  return { length, width, height };
+}
+
+function categoryTerms(value: string | undefined) {
+  return (value ?? '').split('|').map((path) => path.trim()).filter(Boolean).map((path) => {
+    const name = path.split('>').pop()?.trim() || path;
+    return { name, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') };
+  });
+}
+
+function commaTerms(value: string | undefined) {
+  return (value ?? '').split(',').map((name) => name.trim()).filter(Boolean).map((name) => ({
+    name,
+    slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
+  }));
+}
+
+function imageList(value: string | undefined) {
+  return (value ?? '').split(',').map((src) => src.trim()).filter(Boolean).map((src) => ({ src }));
+}
+
+function attributeList(record: CsvRecord, variation: boolean) {
+  const attributes = [];
+  for (let index = 1; index <= 5; index += 1) {
+    const name = text(record[`Attribute ${index} name`]);
+    const values = text(record[`Attribute ${index} value(s)`]);
+    if (!name || !values) continue;
+    attributes.push(variation
+      ? { name, option: values }
+      : { name, options: values.split('|').map((option) => option.trim()).filter(Boolean), visible: true, variation: true, position: index - 1 });
+  }
+  return attributes;
+}
+
+function flattenValidationErrors(row: number, sku: string, errors: ValidationError[], fieldPrefix = ''): CsvRowError[] {
+  return errors.flatMap((error) => {
+    const field = `${fieldPrefix}${error.property}`;
+    const own = Object.values(error.constraints ?? {}).map((message) => ({ row, sku, field, message }));
+    return own.concat(flattenValidationErrors(row, sku, error.children ?? [], `${field}.`));
+  });
+}

@@ -12,10 +12,15 @@ import {
   Put,
   Query,
   Req,
+  UploadedFile,
+  UseFilters,
+  UseInterceptors,
   ValidationPipe,
 } from '@nestjs/common';
 
 import { ProductService } from './product.service';
+import { ProductCsvImportService } from './product-csv-import.service';
+import { ProductCsvUploadExceptionFilter, productCsvUpload } from './product-csv-upload';
 import { RelationshipRequest, relationshipUserId } from '../../shared/relationships.controller';
 import { RequireAuth } from '../../shared/session-auth.guard';
 import {
@@ -32,6 +37,8 @@ export class ProductController {
   constructor(
     @Inject(ProductService)
     private readonly productService: ProductService,
+    @Inject(ProductCsvImportService)
+    private readonly csvImport: ProductCsvImportService,
   ) {}
 
   // Create product
@@ -42,6 +49,23 @@ export class ProductController {
     @Req() request: RelationshipRequest,
   ) {
     return this.productService.create(storeId, dto, relationshipUserId(request));
+  }
+
+  // Accept a CSV on disk. Row parsing is added in the next step.
+    @Post('import-csv')
+  @UseInterceptors(productCsvUpload)
+  @UseFilters(ProductCsvUploadExceptionFilter)
+  async importCsv(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Req() request: RelationshipRequest,
+  ) {
+    return this.csvImport.receiveUploadedCsv(
+      storeId,
+      request.user?.merchantId,
+      file,
+      relationshipUserId(request),
+    );
   }
 
   // Get all products with pagination
