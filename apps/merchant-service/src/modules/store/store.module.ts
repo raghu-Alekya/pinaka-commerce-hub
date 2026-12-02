@@ -12,9 +12,10 @@ import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
 import { PosAuthModule } from '../pos-auth/pos-auth.module';
 import { ProductCategoryModule } from './categories/product-category.module';
 import { ProductTagModule } from './tags/product-tag.module';
+import { ProductAttributesModule } from './attributes/product-attributes.module';
 
 @Module({
-  imports: [MerchantModule, StoreSetupModule, CouponModule, PosAuthModule, ProductModule, ProductCategoryModule, ProductTagModule],
+  imports: [MerchantModule, StoreSetupModule, CouponModule, PosAuthModule, ProductModule, ProductCategoryModule, ProductTagModule, ProductAttributesModule],
   controllers: [AppController, StorePosPaymentsController, StoreZoneController, StoreTableController],
   providers: [ProductOptionsService, PosEmployeeCatalogGuard],
 })
