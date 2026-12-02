@@ -10,9 +10,10 @@ import {
   Post,
   Put,
   Query,
+  UseInterceptors,
 } from '@nestjs/common';
 
-import { ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
+import { ProductTaxonomyResponseInterceptor, ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
 import { ProductTagService } from './product-tag.service';
 import {
   CreateProductTagDto,
@@ -32,6 +33,7 @@ export class ProductTagController {
 
   // Create tag
   @Post()
+  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductTagDto, transform: true, whitelist: true })) body: unknown,
@@ -64,6 +66,7 @@ export class ProductTagController {
 
   // Update tag
   @Put(':tagId')
+  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('tagId', ParseUUIDPipe) tagId: string,

@@ -10,9 +10,10 @@ import {
   Post,
   Put,
   Query,
+  UseInterceptors,
 } from '@nestjs/common';
 
-import { ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
+import { ProductTaxonomyResponseInterceptor, ProductTaxonomyValidationPipe } from '../product-taxonomy-validation.pipe';
 import { ProductCategoryService } from './product-category.service';
 import {
   CreateProductCategoryDto,
@@ -32,6 +33,7 @@ export class ProductCategoryController {
 
   // Create category
   @Post()
+  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductCategoryDto, transform: true, whitelist: true })) body: unknown,
@@ -64,6 +66,7 @@ export class ProductCategoryController {
 
   // Update category
   @Put(':categoryId')
+  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('categoryId', ParseUUIDPipe) categoryId: string,
