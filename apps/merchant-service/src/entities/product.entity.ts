@@ -1,26 +1,80 @@
+
 import {
-  Column,
-  CreateDateColumn,
   Entity,
-  Index,
   PrimaryGeneratedColumn,
-  UpdateDateColumn,
+  Column,
 } from 'typeorm';
 
-@Entity('products')
-@Index(['storeId', 'wordpressId', 'wordpressCategoryId'], { unique: true })
-export class ProductEntity {
-  @PrimaryGeneratedColumn('uuid') id!: string;
-  @Column({ type: 'varchar', length: 100 }) merchantId!: string;
-  @Column({ type: 'varchar', length: 100 }) storeId!: string;
-  @Column({ type: 'uuid' }) categoryId!: string;
-  @Column({ type: 'int' }) wordpressId!: number;
-  @Column({ type: 'int' }) wordpressCategoryId!: number;
-  @Column({ type: 'varchar', length: 255 }) name!: string;
-  @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true }) price?: string | null;
-  @Column({ type: 'varchar', length: 2048, nullable: true }) image?: string | null;
-  @Column({ type: 'jsonb', default: [] }) tags!: unknown[];
-  @Column({ type: 'jsonb' }) payload!: Record<string, unknown>;
-  @CreateDateColumn({ type: 'timestamptz' }) createdAt!: Date;
-  @UpdateDateColumn({ type: 'timestamptz' }) updatedAt!: Date;
+import {
+  Audited,
+  AuditColumns,
+} from './commerce-enums';
+
+@Audited()
+@Entity('store_product_items', { schema: 'public' })
+export class ProductEntity extends AuditColumns {
+  @PrimaryGeneratedColumn('uuid')
+  id!: string;
+
+  @Column({ name: 'store_id', type: 'uuid' })
+  storeId!: string;
+
+  @Column({
+    type: 'varchar',
+    length: 100,
+    nullable: true,
+  })
+  sku?: string | null;
+
+  @Column({
+    type: 'varchar',
+    length: 255,
+  })
+  name!: string;
+
+  @Column({
+    type: 'varchar',
+    length: 255,
+    nullable: true,
+  })
+  slug?: string | null;
+
+  @Column({
+    name: 'product_type',
+    type: 'varchar',
+    length: 50,
+    default: 'simple',
+  })
+  productType!: string;
+
+  @Column({
+    type: 'varchar',
+    length: 30,
+    default: 'active',
+  })
+  status!: string;
+
+  @Column({
+    name: 'regular_price',
+    type: 'numeric',
+    precision: 12,
+    scale: 2,
+    default: 0,
+  })
+  regularPrice!: string;
+
+  @Column({
+    name: 'sale_price',
+    type: 'numeric',
+    precision: 12,
+    scale: 2,
+    nullable: true,
+  })
+  salePrice?: string | null;
+
+  @Column({
+    type: 'jsonb',
+    default: () => "'{}'::jsonb",
+  })
+  payload!: Record<string, any>;
 }
