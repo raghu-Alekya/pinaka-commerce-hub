@@ -43,6 +43,8 @@ export class StoreProductCatalogController {
       const firstCategory = linkedCategories[0] as { id?: unknown; name?: unknown } | undefined;
       const firstImage = Array.isArray(payload.images) ? payload.images[0] as { src?: unknown } | undefined : undefined;
       return { ...payload, id: row.id, name: row.name, slug: row.slug ?? '', sku: row.sku ?? '',
+        is_veg: payload.is_veg === true || payload.is_veg === 1 || ['true', 'yes', '1'].includes(String(payload.is_veg).trim().toLowerCase())
+          ? true : payload.is_veg === false || payload.is_veg === 0 || ['false', 'no', '0'].includes(String(payload.is_veg).trim().toLowerCase()) ? false : null,
         type: row.productType, status: row.status, price: payload.price ?? row.salePrice ?? row.regularPrice,
         regular_price: payload.regular_price ?? row.regularPrice, sale_price: payload.sale_price ?? row.salePrice ?? '',
         categories: linkedCategories, tags: linkedTags, categoryId: firstCategory?.id ?? '',

@@ -157,7 +157,7 @@ export class ProductService {
       ...(['simple', 'variable'].includes(product.productType) ? {
         is_combo: dto.is_combo ?? 'No',
         in_stock: stockStatus === 'outofstock' ? 'No' : 'Yes',
-        is_veg: dto.is_veg ?? false,
+        is_veg: dto.is_veg ?? null,
         low_stock_amount: dto.low_stock_amount ?? null,
         customs_commodity_code: dto.customs_commodity_code ?? null,
         customs_country_of_origin: dto.customs_country_of_origin ?? null,

@@ -17,9 +17,10 @@ export class StoreMenuController {
   async list(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Query('platform') platform: string | undefined,
+    @Query('include_all') includeAll: string | undefined,
     @Headers('authorization') authorization?: string,
   ) {
-    return this.menus.list(storeId, await this.actor(authorization), { platform });
+    return this.menus.list(storeId, await this.actor(authorization), { platform, includeAll: includeAll === 'true' });
   }
 
   @Post()

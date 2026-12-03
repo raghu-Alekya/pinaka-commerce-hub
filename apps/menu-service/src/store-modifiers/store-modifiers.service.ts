@@ -111,7 +111,7 @@ export class StoreModifiersService {
     if (await this.groups.count({ where: { id: In(ids), storeId, isDeleted: false } }) !== ids.length) throw new BadRequestException('All modifier groups must belong to this store');
   }
 
-  async list(kind: ModifierKind, storeId: string, actor?: ModifierActor) { const store = await this.storeForActor(storeId, actor); return this.repository(kind).find({ where: { storeId: store.id, isDeleted: false }, order: { createdAt: 'DESC' } }); }
+  async list(kind: ModifierKind, storeId: string, actor?: ModifierActor) { const store = await this.storeForActor(storeId, actor); return this.repository(kind).find({ where: { storeId: store.id }, order: { createdAt: 'DESC' } }); }
   async get(kind: ModifierKind, storeId: string, id: string, actor?: ModifierActor) {
     const store = await this.storeForActor(storeId, actor);
     const record = await this.repository(kind).findOne({ where: { id, storeId: store.id, isDeleted: false } });
@@ -136,6 +136,13 @@ export class StoreModifiersService {
   async remove(kind: ModifierKind, storeId: string, id: string, actor?: ModifierActor) {
     const record = await this.get(kind, storeId, id, actor); record.isDeleted = true; record.updatedBy = actor?.id ?? null;
     await this.repository(kind).save(record); return { success: true };
+  }
+  async reactivate(kind: ModifierKind, storeId: string, id: string, actor?: ModifierActor) {
+    const store = await this.storeForActor(storeId, actor);
+    const record = await this.repository(kind).findOne({ where: { id, storeId: store.id } });
+    if (!record) throw new NotFoundException(kind === 'groups' ? 'Modifier group not found' : 'Modifier not found');
+    record.isDeleted = false; record.updatedBy = actor?.id ?? null;
+    return this.repository(kind).save(record);
   }
 
   async actorFromAuthorization(authorization?: string): Promise<ModifierActor> {
