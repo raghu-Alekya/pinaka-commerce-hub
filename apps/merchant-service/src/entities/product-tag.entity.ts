@@ -1,3 +1,4 @@
+import type { DataSource } from 'typeorm';
 import {
   Entity,
   PrimaryGeneratedColumn,
@@ -27,7 +28,7 @@ export class ProductTagEntity extends AuditColumns {
   storeId!: string;
 
   @Column({
-    name: 'tag_name',
+    name: 'name',
     type: 'varchar',
     length: 255,
   })
@@ -45,4 +46,22 @@ export class ProductTagEntity extends AuditColumns {
     default: () => "'{}'::jsonb",
   })
   payload!: Record<string, any>;
+
+  static async renameLegacyColumns(db: DataSource): Promise<void> {
+    await db.transaction(async manager => {
+      await manager.query('SELECT pg_advisory_xact_lock(724621, 75)');
+      await manager.query(`
+        DO $$
+        BEGIN
+          IF EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'store_product_tags' AND column_name = 'tag_name'
+          ) THEN
+            ALTER TABLE public.store_product_tags RENAME COLUMN tag_name TO name;
+          END IF;
+        END;
+        $$;
+      `);
+    });
+  }
 }

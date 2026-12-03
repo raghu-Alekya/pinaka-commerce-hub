@@ -5,6 +5,8 @@ import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductEntity } from '../../../entities/product.entity';
 import { CreateProductDto, UpdateProductDto } from './product.dto';
 
+type ProductSnapshot = (product: ProductEntity) => Promise<Record<string, unknown>>;
+
 @Injectable()
 export class ProductRepository {
   constructor(
@@ -18,7 +20,7 @@ export class ProductRepository {
       .getRepository(ProductEntity);
   }
 
-  async create(storeId: string, dto: CreateProductDto, createdBy: string) {
+  async create(storeId: string, dto: CreateProductDto, createdBy: string, snapshot?: ProductSnapshot) {
     if (dto.variations?.length && dto.type !== 'variable') {
       throw new BadRequestException('variations requires type variable');
     }
@@ -44,10 +46,16 @@ export class ProductRepository {
       salePrice: dto.sale_price || null,
       payload: {
         ...dto,
+        is_variant: dto.type === 'variable' ? 'Yes' : 'No',
         ...(dto.sku !== undefined ? { sku: sku ?? '' } : {}),
         ...(variations ? { variations } : {}),
       },
     });
+    if (product.productType === 'simple' && snapshot) {
+      product.id = randomUUID();
+      product.createdAt = product.updatedAt = new Date();
+      product.payload = await snapshot(product);
+    }
     return this.saveProduct(repository, product);
   }
 
@@ -117,6 +125,7 @@ export class ProductRepository {
     productId: string,
     dto: UpdateProductDto,
     updatedBy: string,
+    snapshot?: ProductSnapshot,
   ) {
     return this.merchantRepository.getDataSource().transaction(async manager => {
       const repository = manager.getRepository(ProductEntity);
@@ -165,7 +174,15 @@ export class ProductRepository {
       product.updatedBy = updatedBy;
       if (dto.regular_price !== undefined) product.regularPrice = dto.regular_price || '0';
       if (dto.sale_price !== undefined) product.salePrice = dto.sale_price || null;
+      if (dto.in_stock !== undefined && dto.stock_status === undefined) {
+        payload.stock_status = dto.in_stock === 'No' ? 'outofstock' : 'instock';
+      }
+      payload.is_variant = type === 'variable' ? 'Yes' : 'No';
       product.payload = payload;
+      if (product.productType === 'simple' && snapshot) {
+        product.updatedAt = new Date();
+        product.payload = await snapshot(product);
+      }
       return this.saveProduct(repository, product);
     });
   }

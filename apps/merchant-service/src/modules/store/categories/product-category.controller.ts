@@ -33,7 +33,6 @@ export class ProductCategoryController {
 
   // Create category
   @Post()
-  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductCategoryDto, transform: true, whitelist: true })) body: unknown,
