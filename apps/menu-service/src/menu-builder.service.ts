@@ -246,6 +246,23 @@ export function buildNestedMenuData(
 export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
   const menu: Obj = { menus: [], categories: [], items: [], modifier_groups: [], name: input.menuName, description: input.menuDescription };
   const categoryMap = new Map<string, Obj>();
+  const categoryById = new Map(input.categories.map((category) => [String(category.id ?? category.wordpressId ?? category.wordpress_id), category]));
+  const categoryIdByName = new Map(input.categories.map((category) => [String(category.name ?? '').toLowerCase(), String(category.id ?? category.wordpressId ?? category.wordpress_id)]));
+  const categoryAncestors = (rawIds: unknown[]) => {
+    const ids = new Set<string>();
+    for (const rawId of rawIds) {
+      const text = rawId == null ? '' : String(rawId);
+      let currentId = categoryIdByName.get(text.toLowerCase()) ?? text;
+      const seen = new Set<string>();
+      while (currentId && currentId !== '0' && !seen.has(currentId)) {
+        ids.add(currentId);
+        seen.add(currentId);
+        const category = categoryById.get(currentId);
+        currentId = category ? String(category.parent ?? category.parentId ?? category.parent_id ?? '0') : '';
+      }
+    }
+    return ids;
+  };
   const selectedCategoryIds = input.selectedCategoryIds ? new Set(input.selectedCategoryIds.map(String)) : null;
   for (const category of input.categories) {
     const id = String(category.id ?? category.wordpressId ?? category.wordpress_id ?? '');
@@ -257,15 +274,17 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
   const productCategories = new Map<string, string[]>();
   for (const product of input.products) {
     const id = String(product.id);
-    const categoryIds = [...new Set([product.categoryId, product.category_id, ...(Array.isArray(product.categories) ? product.categories.map((category: Obj | string) => typeof category === 'object' ? category.id : category) : [])].filter((value) => value != null && value !== '').map(String))].filter((id) => !selectedCategoryIds || selectedCategoryIds.has(id));
+    const rawCategoryIds = [product.categoryId, product.category_id, ...(Array.isArray(product.categories) ? product.categories.map((category: Obj | string) => typeof category === 'object' ? category.id ?? category.name : category) : [])].filter((value) => value != null && value !== '');
+    const allCategoryIds = categoryAncestors(rawCategoryIds);
+    const categoryIds = [...allCategoryIds].filter((categoryId) => !selectedCategoryIds || selectedCategoryIds.has(categoryId));
     productCategories.set(id, categoryIds);
     const attached = input.groups.filter((group) => {
       const data = group.jsonData ?? {};
-      const productIds = (data.product_ids ?? data.products ?? []).map((item: Obj | string) => String(typeof item === 'object' ? item.id : item));
+      const productIds = asList(data.product_ids ?? data.products).map((item) => String(item && typeof item === 'object' ? (item as Obj).id : item));
       const enabledPlatforms = asList(data.platforms).map((value) => String(value).toLowerCase());
       return data.is_available !== false && data.is_orderout !== false
         && (!enabledPlatforms.length || enabledPlatforms.includes('orderout'))
-        && (productIds.includes(id) || (data.category_ids ?? []).map(String).some((key: string) => categoryIds.includes(key)));
+        && (productIds.includes(id) || asList(data.category_ids).map(String).some((key) => allCategoryIds.has(key)));
     }).map((group) => String(group.id));
     productGroups.set(id, attached);
     attached.forEach((key) => selectedGroupIds.add(key));
@@ -276,7 +295,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
     const data = group.jsonData ?? {};
     const attached = input.modifiers.filter((modifier) => {
       const value = modifier.jsonData ?? {};
-      return value.is_available !== false && (value.modifier_group_ids ?? []).map(String).includes(groupId);
+      return value.is_available !== false && asList(value.modifier_group_ids).map(String).includes(groupId);
     });
     const options = attached.map((modifier) => ({ type: 'ITEM', id: 'modifier-' + modifier.id }));
     for (const modifier of attached) {
@@ -346,10 +365,15 @@ export class MenuBuilderService implements OnModuleInit {
     this.modifiers = this.source.getRepository(StorePosModifierEntity);
   }
 
-  async list(storeId: string, actor: ModifierActor) {
+  async list(storeId: string, actor: ModifierActor, filters: { platform?: string } = {}) {
     const store = await this.access.storeForActor(storeId, actor);
-    const records = await this.menus.find({ where: { storeId: store.id, isDeleted: false }, order: { updatedAt: 'DESC' } });
-    return records.map((record) => ({
+    const records = await this.menus.find({ where: { storeId: store.id }, order: { updatedAt: 'DESC' } });
+    const normalizeFilter = (value?: string) => value?.trim().toLowerCase();
+    const platformFilter = normalizeFilter(filters.platform);
+    return records.filter((record) => {
+      if (platformFilter && String(record.platform).trim().toLowerCase() !== platformFilter) return false;
+      return true;
+    }).map((record) => ({
       id: record.id,
       merchant_id: record.merchantId,
       store_id: record.storeId,
@@ -579,6 +603,7 @@ export class MenuBuilderService implements OnModuleInit {
     const skipped: string[] = [];
     const failures: Array<{ menuId: string; message: string }> = [];
     for (const record of records) {
+      if (record.is_deleted) continue;
       if (record.platform === 'ORDEROUT' && !orderOutConfigured()) {
         skipped.push(record.id);
         continue;
@@ -647,7 +672,12 @@ export class MenuBuilderService implements OnModuleInit {
     const store = await this.access.storeForActor(storeId, actor);
     const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
     if (!record) throw new NotFoundException('Menu not found');
-    if (record.platform !== 'ORDEROUT') throw new BadRequestException('Only OrderOut menu records can be published');
+    if (record.platform !== 'ORDEROUT') {
+      record.isPublished = true;
+      record.updatedBy = actor.id ?? null;
+      const menu = await this.menus.save(record);
+      return { success: true, menu, status: 'PUBLISHED' };
+    }
     const apiKey = process.env.ORDEROUT_POS_API_KEY;
     const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
     const remoteId = record.metaData.orderout_menu_id;
@@ -666,5 +696,22 @@ export class MenuBuilderService implements OnModuleInit {
     const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
     if (!record) throw new NotFoundException('Menu not found');
     record.isDeleted = true; record.updatedBy = actor.id ?? null; await this.menus.save(record); return { success: true };
+  }
+
+  async reactivate(storeId: string, menuId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: true } });
+    if (!record) throw new NotFoundException('Inactive menu not found');
+    const duplicate = await this.menus.createQueryBuilder('menu')
+      .where('menu.storeId = :storeId', { storeId: store.id })
+      .andWhere('menu.platform = :platform', { platform: record.platform })
+      .andWhere('lower(trim(menu.menuName)) = lower(:menuName)', { menuName: record.menuName })
+      .andWhere('menu.isDeleted = false')
+      .getOne();
+    if (duplicate) throw new ConflictException(`An active menu named "${record.menuName}" already exists for ${record.platform}`);
+    record.isDeleted = false;
+    record.isPublished = false;
+    record.updatedBy = actor.id ?? null;
+    return { success: true, menu: await this.menus.save(record) };
   }
 }
