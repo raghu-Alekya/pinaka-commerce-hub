@@ -119,13 +119,13 @@ export class ProductService {
   private async toProductResponse(product: ProductEntity) {
     const dto: UpdateProductDto = product.payload;
     const storeId = product.storeId;
-    const taxonomy = dto.categories?.length || dto.tags?.length
-      ? await this.productRepository.getCatalogTaxonomies(storeId)
-      : { categories: [], tags: [] };
+    const taxonomy = dto.categories?.length || dto.tags?.length || dto.attributes?.length
+      ? await this.productRepository.getCatalogTaxonomies(storeId, dto)
+      : { categories: [], tags: [], attributes: [] };
     const withTaxonomyDetails = (terms: Record<string, unknown>[] = [], saved: Record<string, unknown>[]) => {
-      const byId = new Map(saved.map(term => [String(term.id), term]));
+      const byId = new Map(saved.map(term => [String(term.id).toLowerCase(), term]));
       return terms.map(term => {
-        const match = byId.get(String(term.id));
+        const match = term.id == null ? undefined : byId.get(String(term.id).toLowerCase());
         return { id: term.id, name: match?.name ?? term.name ?? '', slug: match?.slug ?? term.slug ?? '' };
       });
     };
@@ -147,8 +147,11 @@ export class ProductService {
     const manageStock = dto.manage_stock ?? false;
     const stockQuantity = manageStock ? (dto.stock_quantity ?? null) : null;
     const stockStatus = dto.stock_status ?? (dto.in_stock === 'No' ? 'outofstock' : 'instock');
-    const attributes = (dto.attributes ?? []).map(attribute => ({
-      id: 0, slug: '', position: 0, visible: true, variation: false, options: [], ...attribute,
+    const attributeDetails = withTaxonomyDetails(dto.attributes, taxonomy.attributes);
+    const attributes = (dto.attributes ?? []).map((attribute, index) => ({
+      id: 0, position: 0, visible: true, variation: false, options: [], ...attribute,
+      name: attributeDetails[index].name,
+      slug: attributeDetails[index].slug,
     }));
 
     return {
