@@ -453,14 +453,14 @@ export class MenuBuilderService implements OnModuleInit {
     this.modifiers = this.source.getRepository(StorePosModifierEntity);
   }
 
-  async list(storeId: string, actor: ModifierActor, filters: { platform?: string } = {}) {
+  async list(storeId: string, actor: ModifierActor, filters: { platform?: string; includeAll?: boolean } = {}) {
     const store = await this.access.storeForActor(storeId, actor);
     const records = await this.menus.find({ where: { storeId: store.id }, order: { updatedAt: 'DESC' } });
     const normalizeFilter = (value?: string) => value?.trim().toLowerCase();
     const platformFilter = normalizeFilter(filters.platform);
     return records.filter((record) => {
       if (platformFilter && String(record.platform).trim().toLowerCase() !== platformFilter) return false;
-      return true;
+      return filters.includeAll || (record.isPublished && !record.isDeleted);
     }).map((record) => ({
       id: record.id,
       merchant_id: record.merchantId,
@@ -471,6 +471,7 @@ export class MenuBuilderService implements OnModuleInit {
       menu_data: record.menuData,
       meta_data: record.metaData,
       is_published: record.isPublished,
+      is_active: record.isPublished && !record.isDeleted,
       is_deleted: record.isDeleted,
       created_by: record.createdBy ?? null,
       updated_by: record.updatedBy ?? null,
@@ -686,7 +687,7 @@ export class MenuBuilderService implements OnModuleInit {
 }
 
   async syncStoreMenus(storeId: string, actor: ModifierActor) {
-    const records = await this.list(storeId, actor);
+    const records = await this.list(storeId, actor, { includeAll: true });
     const synced: string[] = [];
     const skipped: string[] = [];
     const failures: Array<{ menuId: string; message: string }> = [];
@@ -718,8 +719,8 @@ export class MenuBuilderService implements OnModuleInit {
           category_ids: [...new Set(categoryIds)],
           product_ids: [...new Set(productIds)],
           category_product_ids: categoryProductIds,
-          product_prices: record.meta_data?.price_overrides?.product_prices ?? {},
-          modifier_prices: record.meta_data?.price_overrides?.modifier_prices ?? {},
+          product_prices: (record.meta_data?.price_overrides as Obj | undefined)?.product_prices ?? {},
+          modifier_prices: (record.meta_data?.price_overrides as Obj | undefined)?.modifier_prices ?? {},
         }, actor, record.id);
         synced.push(record.id);
       } catch (error) {
@@ -736,7 +737,7 @@ export class MenuBuilderService implements OnModuleInit {
     const oldId = String(record.metaData.orderout_menu_id ?? '');
     const url = `https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/menu${oldId ? `/${encodeURIComponent(oldId)}` : ''}`;
     try {
-      const response = await fetch(url, { method: oldId ? 'PUT' : 'POST', headers: { accept: 'application/json', 'api-key': apiKey, 'content-type': 'application/json' }, body: JSON.stringify(record.menuData), signal: AbortSignal.timeout(60000) });
+      const response = await fetch(url, { method: oldId ? 'PUT' : 'POST', headers: { accept: 'application/json', 'api-key': apiKey!, 'content-type': 'application/json' }, body: JSON.stringify(record.menuData), signal: AbortSignal.timeout(60000) });
       const result = await response.json().catch(() => null) as Obj | null;
       if (!response.ok) throw new BadRequestException({ message: result?.message || 'OrderOut menu upload failed', upstreamStatus: response.status });
       const remoteId = result?.menu?.id ?? result?.id ?? oldId;
@@ -761,9 +762,7 @@ export class MenuBuilderService implements OnModuleInit {
     const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
     if (!record) throw new NotFoundException('Menu not found');
     if (record.platform !== 'ORDEROUT') {
-      record.isPublished = true;
-      record.updatedBy = actor.id ?? null;
-      const menu = await this.menus.save(record);
+      const menu = await this.activatePublishedMenu(record, actor);
       return { success: true, menu, status: 'PUBLISHED' };
     }
     const apiKey = process.env.ORDEROUT_POS_API_KEY;
@@ -771,12 +770,24 @@ export class MenuBuilderService implements OnModuleInit {
     const remoteId = record.metaData.orderout_menu_id;
     if (!orderOutConfigured() || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
     if (!remoteId) throw new BadRequestException('Upload the menu to OrderOut before publishing');
-    const response = await fetch(`https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/push_menu/${encodeURIComponent(String(remoteId))}`, { method: 'POST', headers: { accept: 'application/json', 'api-key': apiKey }, signal: AbortSignal.timeout(60000) });
+    const response = await fetch(`https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/push_menu/${encodeURIComponent(String(remoteId))}`, { method: 'POST', headers: { accept: 'application/json', 'api-key': apiKey! }, signal: AbortSignal.timeout(60000) });
     const result = await response.json().catch(() => null) as Obj | null;
     if (!response.ok) throw new BadRequestException({ message: result?.message || 'OrderOut menu push failed', upstreamStatus: response.status });
     record.metaData = { ...record.metaData, orderout_push_response: result, orderout_push_requested_at: new Date().toISOString() };
-    record.updatedBy = actor.id ?? null;
-    return { success: true, menu: await this.menus.save(record), orderout: result, status: 'PENDING_WEBHOOK' };
+    const menu = await this.activatePublishedMenu(record, actor);
+    return { success: true, menu, orderout: result, status: 'PUBLISHED' };
+  }
+
+  private async activatePublishedMenu(record: StorePosMenuEntity, actor: ModifierActor) {
+    return this.source.transaction(async (manager) => {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))', [record.storeId, record.platform]);
+      await manager.query(`UPDATE public.store_pos_menu SET is_published=false, updated_at=now(), updated_by=$3::uuid
+        WHERE store_id=$1::uuid AND platform=$2 AND id<>$4::uuid AND is_published=true AND is_deleted=false`,
+        [record.storeId, record.platform, actor.id ?? null, record.id]);
+      record.isPublished = true;
+      record.updatedBy = actor.id ?? null;
+      return manager.getRepository(StorePosMenuEntity).save(record);
+    });
   }
 
   async remove(storeId: string, menuId: string, actor: ModifierActor) {
