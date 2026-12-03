@@ -548,8 +548,8 @@ export class MenuBuilderService implements OnModuleInit {
   private async loadStoreCategories(
     storeId: string
 ): Promise<Obj[]> {
-    const categoryRows = await this.source.query(`SELECT id, category_name, slug, parent_category_id, payload FROM public.store_product_categories WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [storeId]);
-    if (categoryRows.length) return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.category_name, slug: row.slug, parent: row.parent_category_id ?? 0 }));
+    const categoryRows = await this.source.query(`SELECT id, COALESCE(to_jsonb(c)->>'name', to_jsonb(c)->>'category_name') AS name, slug, COALESCE(to_jsonb(c)->>'parent', to_jsonb(c)->>'parent_category_id') AS parent, payload FROM public.store_product_categories c WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [storeId]);
+    if (categoryRows.length) return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, parent: row.parent ?? 0 }));
     const rows = await this.source.query(
         `SELECT payload, categories_with_tax
          FROM public.store_categories

@@ -33,10 +33,9 @@ export class ProductTagController {
 
   // Create tag
   @Post()
-  @UseInterceptors(ProductTaxonomyResponseInterceptor)
   async create(
     @Param('storeId', ParseUUIDPipe) storeId: string,
-    @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductTagDto, transform: true, whitelist: true })) body: unknown,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: CreateProductTagDto, transform: true, whitelist: true }, 'tagName')) body: unknown,
   ) {
     return this.tagService.create(storeId, body as CreateProductTagDto);
   }
@@ -70,7 +69,7 @@ export class ProductTagController {
   async update(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Param('tagId', ParseUUIDPipe) tagId: string,
-    @Body(new ProductTaxonomyValidationPipe({ expectedType: UpdateProductTagDto, transform: true, whitelist: true })) body: unknown,
+    @Body(new ProductTaxonomyValidationPipe({ expectedType: UpdateProductTagDto, transform: true, whitelist: true }, 'tagName')) body: unknown,
   ) {
     return this.tagService.update(storeId, tagId, body as UpdateProductTagDto);
   }
