@@ -57,6 +57,16 @@ export class StoreZoneEntity {
       await manager.query(`
         DO $$
         BEGIN
+          IF NOT EXISTS (
+            SELECT 1
+            FROM pg_constraint c
+            JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attname = 'uuid'
+            WHERE c.conrelid = 'public.store_zones'::regclass
+              AND c.contype IN ('p', 'u') AND NOT c.condeferrable
+              AND c.conkey = ARRAY[a.attnum]
+          ) THEN
+            ALTER TABLE public.store_zones ADD CONSTRAINT store_zones_uuid_uq UNIQUE (uuid);
+          END IF;
           IF EXISTS (
             SELECT 1 FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'store_zones' AND column_name = 'updated_at'
