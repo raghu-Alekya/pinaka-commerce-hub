@@ -617,9 +617,9 @@ export class MenuBuilderService implements OnModuleInit {
   }
 
   private async uploadOrderOut(record: StorePosMenuEntity, actor: ModifierActor) {
-    const apiKey = process.env.ORDEROUT_POS_API_KEY;
-    const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
-    if (!orderOutConfigured() || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
+    const apiKey = process.env.ORDEROUT_API_KEY?.trim() || process.env.ORDEROUT_POS_API_KEY?.trim();
+    const restaurantId = String(record.metaData.orderout_restaurant_id ?? '');
+    if (!apiKey || !restaurantId) throw new BadRequestException('OrderOut API key or restaurant id is missing');
     const oldId = String(record.metaData.orderout_menu_id ?? '');
     const url = `https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/menu${oldId ? `/${encodeURIComponent(oldId)}` : ''}`;
     try {
@@ -648,17 +648,19 @@ export class MenuBuilderService implements OnModuleInit {
     const record = await this.menus.findOne({ where: { id: menuId, storeId: store.id, isDeleted: false } });
     if (!record) throw new NotFoundException('Menu not found');
     if (record.platform !== 'ORDEROUT') throw new BadRequestException('Only OrderOut menu records can be published');
-    const apiKey = process.env.ORDEROUT_POS_API_KEY;
-    const restaurantId = String(record.metaData.orderout_restaurant_id ?? process.env.ORDEROUT_RESTAURANT_ID ?? '');
-    const remoteId = record.metaData.orderout_menu_id;
-    if (!orderOutConfigured() || !restaurantId) throw new BadRequestException('Configure ORDEROUT_POS_API_KEY and ORDEROUT_RESTAURANT_ID in menu-service');
-    if (!remoteId) throw new BadRequestException('Upload the menu to OrderOut before publishing');
-    const response = await fetch(`https://api.orderout.co/api/pos/restaurant/${encodeURIComponent(restaurantId)}/push_menu/${encodeURIComponent(String(remoteId))}`, { method: 'POST', headers: { accept: 'application/json', 'api-key': apiKey }, signal: AbortSignal.timeout(60000) });
-    const result = await response.json().catch(() => null) as Obj | null;
-    if (!response.ok) throw new BadRequestException({ message: result?.message || 'OrderOut menu push failed', upstreamStatus: response.status });
-    record.metaData = { ...record.metaData, orderout_push_response: result, orderout_push_requested_at: new Date().toISOString() };
-    record.updatedBy = actor.id ?? null;
-    return { success: true, menu: await this.menus.save(record), orderout: result, status: 'PENDING_WEBHOOK' };
+    const rows = await this.source.query(
+      `SELECT orderout_restaurant_id::text AS orderout_restaurant_id
+         FROM public.orderout_restaurants
+        WHERE store_id = $1::uuid
+          AND COALESCE(is_deleted, false) = false
+        LIMIT 1`,
+      [store.id],
+    );
+    const restaurantId = rows[0]?.orderout_restaurant_id;
+    if (!restaurantId) throw new BadRequestException('Onboard this store to OrderOut before publishing the menu');
+    record.metaData = { ...record.metaData, orderout_restaurant_id: restaurantId };
+    const uploaded = await this.uploadOrderOut(record, actor);
+    return { success: true, menu: uploaded, status: 'UPLOADED' };
   }
 
   async remove(storeId: string, menuId: string, actor: ModifierActor) {
