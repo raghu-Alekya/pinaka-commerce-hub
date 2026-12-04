@@ -3,7 +3,38 @@ import { parse } from 'csv-parse';
 
 export const PRODUCT_CSV_BATCH_SIZE = 200;
 
-export const REQUIRED_CSV_HEADERS = ['Type', 'SKU', 'Name', 'Regular price'] as const;
+export const REQUIRED_CSV_HEADERS = ['Name'] as const;
+
+const HEADER_ALIASES: Record<string, string> = {
+  productname: 'Name',
+  name: 'Name',
+  producttype: 'Type',
+  type: 'Type',
+  sku: 'SKU',
+  regularprice: 'Regular price',
+  price: 'Regular price',
+  saleprice: 'Sale price',
+  taxstatus: 'Tax status',
+  taxclass: 'Tax class',
+  category: 'Categories',
+  categories: 'Categories',
+  productcategories: 'Categories',
+  tags: 'Tags',
+  producttags: 'Tags',
+  images: 'Images',
+  image: 'Images',
+};
+
+function canonicalHeader(header: string): string {
+  const trimmed = header.trim().replace(/^\uFEFF/, '');
+  const attributeHeader = trimmed.match(/^attribute\s*(\d+)\s*(name|value(?:\s*\(s\)|s)?)$/i);
+  if (attributeHeader) {
+    const suffix = attributeHeader[2].toLowerCase().startsWith('name') ? 'name' : 'value(s)';
+    return `Attribute ${attributeHeader[1]} ${suffix}`;
+  }
+  const key = trimmed.toLowerCase().replace(/[^a-z0-9]/g, '');
+  return HEADER_ALIASES[key] ?? trimmed;
+}
 
 export type CsvRecord = Record<string, string>;
 
@@ -26,11 +57,12 @@ export async function streamProductCsv(
     bom: true,
     columns: (headers: string[]) => {
       headersChecked = true;
-      const missing = REQUIRED_CSV_HEADERS.filter((header) => !headers.includes(header));
+      const normalizedHeaders = headers.map(canonicalHeader);
+      const missing = REQUIRED_CSV_HEADERS.filter((header) => !normalizedHeaders.includes(header));
       if (missing.length > 0) {
         throw new Error(`Missing required CSV columns: ${missing.join(', ')}`);
       }
-      return headers.map((header) => header.trim());
+      return normalizedHeaders;
     },
     relax_column_count: true,
     relax_quotes: true,

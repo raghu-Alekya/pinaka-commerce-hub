@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { Not, Raw, Repository } from 'typeorm';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductEntity } from '../../../entities/product.entity';
+import { ProductCategoryEntity } from '../../../entities/product-category.entity';
+import { ProductTagEntity } from '../../../entities/product-tag.entity';
 import { CreateProductDto, UpdateProductDto } from './product.dto';
 
 type ProductSnapshot = (product: ProductEntity) => Promise<Record<string, unknown>>;
@@ -24,6 +26,8 @@ export class ProductRepository {
     if (dto.variations?.length && dto.type !== 'variable') {
       throw new BadRequestException('variations requires type variable');
     }
+    dto = await this.ensureCatalogAttributes(storeId, dto) as CreateProductDto;
+    dto = await this.ensureCatalogTaxonomies(storeId, dto) as CreateProductDto;
     const repository = this.repository;
     const sku = dto.sku?.trim() || null;
     await this.assertSkuAvailable(repository, storeId, sku);
@@ -57,6 +61,182 @@ export class ProductRepository {
       product.payload = await snapshot(product);
     }
     return this.saveProduct(repository, product);
+  }
+
+  async findOneBySku(storeId: string, sku: string) {
+    return this.repository.findOne({
+      where: {
+        storeId,
+        isDeleted: false,
+        sku: Raw(column => `lower(btrim(${column})) = lower(:sku)`, { sku: sku.trim() }),
+      },
+    });
+  }
+
+  private async ensureCategoriesExist(storeId: string, terms?: Record<string, unknown>[]) {
+    if (!terms?.length) return terms;
+    const repository = this.merchantRepository.getDataSource().getRepository(ProductCategoryEntity);
+    const resolved: Record<string, unknown>[] = [];
+    for (const term of terms) {
+      const name = String(term.name ?? '').trim();
+      if (!name) continue;
+      const path = Array.isArray(term.path) ? term.path.map(String).map(value => value.trim()).filter(Boolean) : [name];
+      let parentId: string | null = null;
+      let leaf: ProductCategoryEntity | null = null;
+      for (const pathName of path) {
+        let existing = await repository.createQueryBuilder('category')
+          .where('category.store_id = :storeId', { storeId })
+          .andWhere('LOWER(category.name) = LOWER(:name)', { name: pathName })
+          .andWhere('COALESCE(category.is_deleted, false) = false')
+          .andWhere('category.parent IS NOT DISTINCT FROM :parentId', { parentId })
+          .getOne();
+        if (!existing) {
+          const slug = pathName.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+          existing = await repository.save(repository.create({
+            storeId, categoryName: pathName, slug: slug || null, parentCategoryId: parentId, payload: {},
+          }));
+        }
+        leaf = existing;
+        parentId = existing.id;
+      }
+      if (leaf) resolved.push({ ...term, id: leaf.id, name: leaf.categoryName, slug: leaf.slug ?? term.slug ?? '' });
+    }
+    return resolved;
+  }
+
+  private async ensureTagsExist(storeId: string, terms?: Record<string, unknown>[]) {
+    if (!terms?.length) return terms;
+    const repository = this.merchantRepository.getDataSource().getRepository(ProductTagEntity);
+    const resolved: Record<string, unknown>[] = [];
+    for (const term of terms) {
+      const name = String(term.name ?? '').trim();
+      if (!name) continue;
+      const existing = await repository.createQueryBuilder('tag')
+        .where('tag.store_id = :storeId', { storeId })
+        .andWhere('LOWER(tag.name) = LOWER(:name)', { name })
+        .andWhere('COALESCE(tag.is_deleted, false) = false')
+        .getOne();
+      if (existing) {
+        resolved.push({ ...term, id: existing.id, name, slug: existing.slug ?? term.slug ?? '' });
+        continue;
+      }
+      const slug = String(term.slug ?? name.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''));
+      const saved = await repository.save(repository.create({ storeId, tagName: name, slug: slug || null, payload: {} }));
+      resolved.push({ ...term, id: saved.id, name, slug: saved.slug ?? slug });
+    }
+    return resolved;
+  }
+
+  private async ensureCatalogTaxonomies<T extends CreateProductDto | UpdateProductDto>(storeId: string, dto: T): Promise<T> {
+    const [categories, tags] = await Promise.all([
+      this.ensureCategoriesExist(storeId, dto.categories),
+      this.ensureTagsExist(storeId, dto.tags),
+    ]);
+    return { ...dto, ...(categories !== undefined ? { categories } : {}), ...(tags !== undefined ? { tags } : {}) } as T;
+  }
+
+  private async ensureCatalogAttributes<T extends CreateProductDto | UpdateProductDto>(storeId: string, dto: T): Promise<T> {
+    const attributes = (dto.attributes ?? []) as Record<string, any>[];
+    const variations = (dto.variations ?? []) as Array<Record<string, any>>;
+    if (!attributes.length && !variations.some(variation => Array.isArray(variation.attributes) && variation.attributes.length)) return dto;
+
+    const db = this.merchantRepository.getDataSource();
+    const [store] = await db.query('SELECT merchant_id::text AS merchant_id FROM public.stores WHERE id = $1::uuid', [storeId]);
+    if (!store?.merchant_id) throw new BadRequestException('Cannot create product attributes because the store merchant was not found');
+    await db.query(`CREATE TABLE IF NOT EXISTS public.store_product_attributes (
+      id uuid PRIMARY KEY, merchant_id uuid NOT NULL, store_id uuid NOT NULL REFERENCES public.stores(id),
+      name varchar(120) NOT NULL, slug varchar(120) NOT NULL, status varchar(16) NOT NULL DEFAULT 'active',
+      created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+      CONSTRAINT store_product_attributes_store_name_uq UNIQUE (store_id, name),
+      CONSTRAINT store_product_attributes_store_slug_uq UNIQUE (store_id, slug))`);
+    await db.query(`CREATE TABLE IF NOT EXISTS public.store_product_attribute_terms (
+      id uuid PRIMARY KEY, attribute_id uuid NOT NULL REFERENCES public.store_product_attributes(id) ON DELETE CASCADE,
+      name varchar(120) NOT NULL, slug varchar(120) NOT NULL, description text NOT NULL DEFAULT '',
+      menu_order integer NOT NULL DEFAULT 0, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(),
+      CONSTRAINT store_product_attribute_terms_name_uq UNIQUE (attribute_id, name),
+      CONSTRAINT store_product_attribute_terms_slug_uq UNIQUE (attribute_id, slug))`);
+
+    const resolved = await db.transaction(async manager => {
+      const slugify = (value: string) => value.normalize('NFKD').toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '').slice(0, 120);
+      const resolveAttribute = async (raw: Record<string, any>) => {
+        const name = String(raw.name ?? '').trim();
+        if (!name) return null;
+        if (name.length > 120) throw new BadRequestException(`Attribute name '${name}' exceeds 120 characters`);
+        let [attribute] = await manager.query(
+          'SELECT id::text id,name,slug FROM public.store_product_attributes WHERE store_id=$1::uuid AND lower(name)=lower($2) LIMIT 1',
+          [storeId, name],
+        );
+        if (!attribute) {
+          let slug = slugify(String(raw.slug ?? name)) || `attribute-${randomUUID().slice(0, 8)}`;
+          const [slugMatch] = await manager.query(
+            'SELECT id FROM public.store_product_attributes WHERE store_id=$1::uuid AND slug=$2 LIMIT 1',
+            [storeId, slug],
+          );
+          if (slugMatch) slug = `${slug.slice(0, 108)}-${randomUUID().slice(0, 8)}`;
+          [attribute] = await manager.query(
+            `INSERT INTO public.store_product_attributes(id,merchant_id,store_id,name,slug,status)
+             VALUES($1::uuid,$2::uuid,$3::uuid,$4,$5,'active') RETURNING id::text id,name,slug`,
+            [randomUUID(), store.merchant_id, storeId, name, slug],
+          );
+        }
+        const rawOptions = Array.isArray(raw.options) ? raw.options : raw.option !== undefined ? [raw.option] : [];
+        const options: string[] = [];
+        const termIds: string[] = [];
+        for (const rawOption of rawOptions) {
+          const option = String(rawOption && typeof rawOption === 'object' ? rawOption.name ?? rawOption.value ?? '' : rawOption).trim();
+          if (!option || options.some(saved => saved.toLowerCase() === option.toLowerCase())) continue;
+          if (option.length > 120) throw new BadRequestException(`Term '${option}' for attribute '${name}' exceeds 120 characters`);
+          let [term] = await manager.query(
+            'SELECT id::text id,name FROM public.store_product_attribute_terms WHERE attribute_id=$1::uuid AND lower(name)=lower($2) LIMIT 1',
+            [attribute.id, option],
+          );
+          if (!term) {
+            let termSlug = slugify(option) || `term-${randomUUID().slice(0, 8)}`;
+            const [slugMatch] = await manager.query(
+              'SELECT id FROM public.store_product_attribute_terms WHERE attribute_id=$1::uuid AND slug=$2 LIMIT 1',
+              [attribute.id, termSlug],
+            );
+            if (slugMatch) termSlug = `${termSlug.slice(0, 108)}-${randomUUID().slice(0, 8)}`;
+            [term] = await manager.query(
+              `INSERT INTO public.store_product_attribute_terms(id,attribute_id,name,slug)
+               VALUES($1::uuid,$2::uuid,$3,$4) RETURNING id::text id,name`,
+              [randomUUID(), attribute.id, option, termSlug],
+            );
+          }
+          options.push(term.name);
+          termIds.push(term.id);
+        }
+        return {
+          ...raw,
+          id: attribute.id,
+          name: attribute.name,
+          slug: attribute.slug,
+          options: raw.option !== undefined ? raw.options : options,
+          ...(raw.option !== undefined ? { option: options[0] ?? raw.option, term_id: termIds[0] } : { term_ids: termIds }),
+        };
+      };
+
+      const productAttributes: Array<Record<string, unknown> | null> = [];
+      for (const attribute of attributes) productAttributes.push(await resolveAttribute(attribute));
+      const nextVariations: Array<Record<string, any>> = [];
+      for (const variation of variations) {
+        const variationAttributes: Array<Record<string, unknown> | null> = [];
+        if (Array.isArray(variation.attributes)) {
+          for (const attribute of variation.attributes) variationAttributes.push(await resolveAttribute(attribute));
+        }
+        nextVariations.push({
+          ...variation,
+          ...(Array.isArray(variation.attributes) ? { attributes: variationAttributes.filter(Boolean) } : {}),
+        });
+      }
+      return { attributes: productAttributes.filter(Boolean), variations: nextVariations };
+    });
+    return {
+      ...dto,
+      ...(attributes.length ? { attributes: resolved.attributes } : {}),
+      ...(variations.length ? { variations: resolved.variations } : {}),
+    } as T;
   }
 
   private async assertSkuAvailable(repository: Repository<ProductEntity>, storeId: string, sku: string | null, productId?: string) {
@@ -149,6 +329,8 @@ export class ProductRepository {
     updatedBy: string,
     snapshot?: ProductSnapshot,
   ) {
+    dto = await this.ensureCatalogAttributes(storeId, dto) as UpdateProductDto;
+    dto = await this.ensureCatalogTaxonomies(storeId, dto) as UpdateProductDto;
     return this.merchantRepository.getDataSource().transaction(async manager => {
       const repository = manager.getRepository(ProductEntity);
       const product = await repository.findOne({

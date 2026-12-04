@@ -13,6 +13,7 @@ import { ProductRepository } from './product.repository';
 import { CsvRowError, mapCsvProduct, WooProductCsvAssembler } from './product-csv-mapper';
 import { streamProductCsv } from './product-csv-parser';
 import { PRODUCT_CSV_MAX_BYTES } from './product-csv-upload';
+import { CreateProductDto } from './product.dto';
 
 const MAX_RETURNED_ERRORS = 100;
 
@@ -22,10 +23,12 @@ export type ReceivedProductCsv = {
     total_rows: number;
     success_count: number;
     failed_count: number;
+    warning_count: number;
     skipped_count: number;
     errors_truncated: boolean;
   };
   errors: CsvRowError[];
+  warnings: CsvRowError[];
 };
 
 @Injectable()
@@ -53,19 +56,27 @@ export class ProductCsvImportService {
 
       const assembler = new WooProductCsvAssembler();
       const errors: CsvRowError[] = [];
+      const warnings: CsvRowError[] = [];
       let totalRows = 0;
       let successCount = 0;
       let rowNumber = 1;
 
       const importAssembled = async (product: { row: number; record: { SKU?: string }; variations: unknown[] } | null) => {
         if (!product) return;
-        const mapped = await mapCsvProduct(product as never);
+        const sku = product.record.SKU?.trim();
+        const existing = sku ? await this.products.findOneBySku(storeId, sku) : null;
+        const mapped = await mapCsvProduct(product as never, Boolean(existing));
         if ('errors' in mapped) {
           errors.push(...mapped.errors);
           return;
         }
+        warnings.push(...mapped.warnings);
         try {
-          await this.products.create(storeId, mapped.dto, createdBy);
+          if (existing) {
+            await this.products.update(storeId, existing.id, mapped.dto, createdBy);
+          } else {
+            await this.products.create(storeId, mapped.dto as CreateProductDto, createdBy);
+          }
           successCount += 1;
         } catch (error) {
           errors.push({
@@ -98,10 +109,12 @@ export class ProductCsvImportService {
           total_rows: totalRows,
           success_count: successCount,
           failed_count: errors.length,
+          warning_count: warnings.length,
           skipped_count: 0,
           errors_truncated: errors.length > MAX_RETURNED_ERRORS,
         },
         errors: errors.slice(0, MAX_RETURNED_ERRORS),
+        warnings: warnings.slice(0, MAX_RETURNED_ERRORS),
       };
     } finally {
       if (file?.path) await unlink(file.path).catch(() => undefined);

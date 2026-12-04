@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { OrderRepository } from './order.repository';
 import { OrderStatus, OrderType, PaymentMethod, PaymentStatus } from './entities/order.entity';
 import { storedOrderRequest, type StoreOrderCalculationInput } from './calculations/store-order.calculations';
@@ -65,11 +65,30 @@ export class AppController {
     @Headers('x-merchant-id') merchantHeader?: string,
     @Headers('x-device-id') deviceHeader?: string,
   ) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const token = verifyAccessToken(extractBearerToken(authorization));
     const normalized = this.normalizeCreateOrder(body, storeHeader, merchantHeader, deviceHeader);
     if (!normalized.storeId) {
       throw new BadRequestException('storeId is required to create an order');
     }
+    const tokenStoreId = String(token.storeId || '').trim();
+    const tokenMerchantId = String(token.merchantId || '').trim();
+    if (!tokenStoreId) {
+      throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+    }
+    normalized.storeId = this.storeId(normalized.storeId);
+    const requestedStoreIds = [storeHeader, body?.storeId, body?.store_id]
+      .map((value) => String(value || '').trim())
+      .filter(Boolean);
+    if (requestedStoreIds.some((storeId) => storeId.toLowerCase() !== tokenStoreId.toLowerCase())) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    const requestedMerchantId = String(normalized.merchantId || '').trim();
+    if (tokenMerchantId && requestedMerchantId && tokenMerchantId.toLowerCase() !== requestedMerchantId.toLowerCase()) {
+      throw new ForbiddenException('Requested merchant does not match the bearer token');
+    }
+    normalized.merchantId = tokenMerchantId || requestedMerchantId || undefined;
+    normalized.authorizedStoreId = tokenStoreId || undefined;
+    normalized.authorizedMerchantId = tokenMerchantId || undefined;
     if (normalized.shiftId) {
       console.log(`[shift-debug] request ${JSON.stringify({
         action: 'POST /orders',

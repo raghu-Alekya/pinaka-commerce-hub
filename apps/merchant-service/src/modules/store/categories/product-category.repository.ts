@@ -93,8 +93,39 @@ export class ProductCategoryRepository {
       take: pageSize,
     });
 
+    const productCounts: Array<{ category_id: string; product_count: number | string }> = categories.length
+      ? await this.merchantRepository.getDataSource().query(
+        `SELECT category.id AS category_id, COUNT(DISTINCT product.id)::int AS product_count
+         FROM public.store_product_categories AS category
+         LEFT JOIN public.store_product_items AS product
+           ON product.store_id = category.store_id
+          AND COALESCE(product.is_deleted, false) = false
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(product.payload->'categories') = 'array'
+                  THEN product.payload->'categories'
+                ELSE '[]'::jsonb
+              END
+            ) AS assigned_category
+            WHERE assigned_category->>'id' = category.id::text
+               OR LOWER(assigned_category->>'name') = LOWER(category.name)
+          )
+         WHERE category.store_id = $1::uuid
+           AND category.id = ANY($2::uuid[])
+           AND COALESCE(category.is_deleted, false) = false
+         GROUP BY category.id`,
+        [storeId, categories.map(category => category.id)],
+      )
+      : [];
+    const countsByCategoryId = new Map(productCounts.map(row => [row.category_id, Number(row.product_count)]));
+
     return {
-      categories,
+      categories: categories.map(category => {
+        const productCount = countsByCategoryId.get(category.id) ?? 0;
+        return { ...category, productCount, count: productCount };
+      }),
       pagination: {
         page: currentPage,
         limit: pageSize,

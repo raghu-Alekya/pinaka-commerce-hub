@@ -73,8 +73,39 @@ export class ProductTagRepository {
       take: pageSize,
     });
 
+    const productCounts: Array<{ tag_id: string; product_count: number | string }> = tags.length
+      ? await this.merchantRepository.getDataSource().query(
+        `SELECT tag.id AS tag_id, COUNT(DISTINCT product.id)::int AS product_count
+         FROM public.store_product_tags AS tag
+         LEFT JOIN public.store_product_items AS product
+           ON product.store_id = tag.store_id
+          AND COALESCE(product.is_deleted, false) = false
+          AND EXISTS (
+            SELECT 1
+            FROM jsonb_array_elements(
+              CASE
+                WHEN jsonb_typeof(product.payload->'tags') = 'array'
+                  THEN product.payload->'tags'
+                ELSE '[]'::jsonb
+              END
+            ) AS assigned_tag
+            WHERE assigned_tag->>'id' = tag.id::text
+               OR LOWER(assigned_tag->>'name') = LOWER(tag.name)
+          )
+         WHERE tag.store_id = $1::uuid
+           AND tag.id = ANY($2::uuid[])
+           AND COALESCE(tag.is_deleted, false) = false
+         GROUP BY tag.id`,
+        [storeId, tags.map(tag => tag.id)],
+      )
+      : [];
+    const countsByTagId = new Map(productCounts.map(row => [row.tag_id, Number(row.product_count)]));
+
     return {
-      tags,
+      tags: tags.map(tag => {
+        const productCount = countsByTagId.get(tag.id) ?? 0;
+        return { ...tag, productCount, count: productCount };
+      }),
       pagination: {
         page: currentPage,
         limit: pageSize,
