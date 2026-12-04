@@ -246,7 +246,19 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       if (!stores.length) {
         throw new BadRequestException(`Store '${orderData.storeId}' was not found`);
       }
-      orderData.merchantId = orderData.merchantId || stores[0].merchant_id;
+      const storeMerchantId = String(stores[0].merchant_id || '');
+      if (orderData.authorizedStoreId
+        && String(orderData.authorizedStoreId).toLowerCase() !== String(stores[0].id).toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      if (orderData.authorizedMerchantId
+        && String(orderData.authorizedMerchantId).toLowerCase() !== storeMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      if (orderData.merchantId && String(orderData.merchantId).toLowerCase() !== storeMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Merchant does not own the requested store');
+      }
+      orderData.merchantId = storeMerchantId;
       orderData.currency = stores[0].currency || 'USD';
       orderData.timezone = stores[0].timezone || 'UTC';
     }
