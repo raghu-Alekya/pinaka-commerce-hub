@@ -3,7 +3,7 @@ import {
   NotFoundException, Param, ParseUUIDPipe, Post, Put, Query, Req, ValidationPipe,
 } from '@nestjs/common';
 import { Transform } from 'class-transformer';
-import { IsIn, IsNumber, IsString, IsUUID, Matches, MaxLength, Min, ValidateIf } from 'class-validator';
+import { ArrayNotEmpty, IsArray, IsIn, IsNumber, IsString, IsUUID, Matches, MaxLength, Min, ValidateIf } from 'class-validator';
 import { Raw } from 'typeorm';
 import type { EntityManager, FindOptionsWhere } from 'typeorm';
 import { StoreTableEntity, StoreTableStatus } from '../../entities/store-table.entity';
@@ -11,7 +11,8 @@ import { StoreZoneEntity } from '../../entities/store-zone.entity';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { relationshipUserId } from '../shared/relationships.controller';
 import { RequireAuth } from '../shared/session-auth.guard';
-import { requireRestaurantStore, storeLayoutScope, StoreLayoutRequest } from './store-layout-access';
+import { requireRestaurantStore, storeLayoutScope } from './store-layout-access';
+import type { StoreLayoutRequest } from './store-layout-access';
 
 class TableScopeDto {
   @IsUUID()
@@ -74,6 +75,22 @@ class UpdateStoreTableDto extends TableLayoutDto {
   @ValidateIf((_, value) => value !== undefined) @IsIn(Object.values(StoreTableStatus).filter(status => status !== StoreTableStatus.INACTIVE))
   status?: StoreTableStatus;
 }
+
+class MergeTargetDto extends TableScopeDto {
+  @IsUUID()
+  parent_table_id!: string;
+}
+
+class MergeTablesDto extends MergeTargetDto {
+  @IsArray()
+  @ArrayNotEmpty()
+  @IsUUID(undefined, { each: true })
+  child_table_ids!: string[];
+}
+
+const mergeParentStatuses: StoreTableStatus[] = [
+  StoreTableStatus.AVAILABLE, StoreTableStatus.DINE_IN, StoreTableStatus.READY_TO_PAY,
+];
 
 type TableFilters = { uuid?: string; merchantId?: string; storeId?: string; zoneId?: string };
 
@@ -147,13 +164,60 @@ export class StoreTableController {
     return { success: true, message: 'Store table deleted', table: this.toResponse(table) };
   }
 
+  @Get('get-all-merge-tables')
+  async getMergeCandidates(
+    @Query(new ValidationPipe({ expectedType: TableScopeDto, transform: true, whitelist: true })) query: TableScopeDto,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    const scope = this.bodyScope(request, query);
+    const db = this.merchants.getDataSource();
+    await this.requireZone(db, scope);
+    const tables = await db.getRepository(StoreTableEntity).find({ where: scope, order: { tableName: 'ASC', uuid: 'ASC' } });
+    const candidates = this.presentTables(tables);
+    return {
+      success: true,
+      parent_tables: candidates.filter(table => !table.is_merged && mergeParentStatuses.includes(table.status)),
+      child_tables: candidates.filter(table => !table.is_merged && table.status === StoreTableStatus.AVAILABLE),
+    };
+  }
+
+  @Post('create-merge-tables-with-table-status')
+  createMerge(
+    @Body(new ValidationPipe({ expectedType: MergeTablesDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: MergeTablesDto,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    return this.writeMerge(request, body, 'create', body.child_table_ids);
+  }
+
+  @Post('update-merge-tables-with-table-status')
+  updateMerge(
+    @Body(new ValidationPipe({ expectedType: MergeTablesDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: MergeTablesDto,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    return this.writeMerge(request, body, 'update', body.child_table_ids);
+  }
+
+  @Post('delete-merge-tables-with-table-status')
+  removeMerge(
+    @Body(new ValidationPipe({ expectedType: MergeTargetDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: MergeTargetDto,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    return this.writeMerge(request, body, 'remove', []);
+  }
+
   @Get('get-tables-by-id')
   async get(@Query('table_id', ParseUUIDPipe) tableId: string, @Req() request: StoreLayoutRequest) {
     const db = this.merchants.getDataSource();
-    const table = await db.getRepository(StoreTableEntity).findOneBy(storeLayoutScope(request, { uuid: tableId }));
+    const table = await db.getRepository(StoreTableEntity).findOneBy(storeLayoutScope<TableFilters>(request, { uuid: tableId }));
     if (!table) throw new NotFoundException('Store table not found');
     await this.requireZone(db, table);
-    return { success: true, table: this.toResponse(table) };
+    const tables = await db.getRepository(StoreTableEntity).find({
+      where: { merchantId: table.merchantId, storeId: table.storeId, zoneId: table.zoneId, isDeleted: false },
+      order: { tableName: 'ASC', uuid: 'ASC' },
+    });
+    const result = this.presentTables(tables).find(row => row.uuid === table.uuid);
+    if (!result) throw new NotFoundException('Store table not found');
+    return { success: true, table: result };
   }
 
   @Get()
@@ -208,7 +272,7 @@ export class StoreTableController {
       },
       order: { tableName: 'ASC', uuid: 'ASC' },
     });
-    return { success: true, count: tables.length, tables: tables.map(table => this.toResponse(table)) };
+    return { success: true, count: tables.length, tables: this.presentTables(tables) };
   }
 
   private bodyScope(request: StoreLayoutRequest, body: TableScopeDto) {
@@ -227,16 +291,122 @@ export class StoreTableController {
     const scope = this.bodyScope(request, body);
     return this.merchants.getDataSource().transaction(async manager => {
       await this.requireZone(manager, scope);
+      await this.lockZoneTables(manager, scope.zoneId);
       const repository = manager.getRepository(StoreTableEntity);
       const table = await repository.findOne({
         where: { ...scope, uuid: body.table_id },
         lock: { mode: 'pessimistic_write' },
       });
       if (!table) throw new NotFoundException('Store table not found');
+      if (changes.isDeleted && (table.parentTableId || await repository.existsBy({ ...scope, parentTableId: table.uuid }))) {
+        throw new ConflictException('Unmerge this table before deleting it');
+      }
       if (changes.tableName !== undefined) {
         await this.assertTableNameAvailable(manager, table.storeId, changes.tableName, table.uuid);
       }
       return repository.save(Object.assign(table, changes));
+    });
+  }
+
+  private async writeMerge(
+    request: StoreLayoutRequest, body: MergeTargetDto, operation: 'create' | 'update' | 'remove', childIds: string[],
+  ) {
+    const scope = this.bodyScope(request, body);
+    const actor = relationshipUserId(request);
+    const parentId = body.parent_table_id.toLowerCase();
+    const selected = new Set(childIds.map(id => id.toLowerCase()));
+    if (selected.has(parentId) || selected.size !== childIds.length) {
+      throw new BadRequestException('Choose distinct child tables other than the parent');
+    }
+
+    return this.merchants.getDataSource().transaction(async manager => {
+      await this.requireZone(manager, scope);
+      await this.lockZoneTables(manager, scope.zoneId);
+      const repository = manager.getRepository(StoreTableEntity);
+      const tables = await repository.find({ where: scope, order: { tableName: 'ASC', uuid: 'ASC' } });
+      const parent = tables.find(table => table.uuid === parentId);
+      if (!parent) throw new NotFoundException('Parent table not found in this zone');
+      if (parent.parentTableId) throw new ConflictException('A child table cannot be a merge parent');
+
+      const current = tables.filter(table => table.parentTableId === parentId);
+      if (operation === 'create' && current.length) throw new ConflictException('Parent already has a merge group');
+      if (operation !== 'create' && !current.length) throw new NotFoundException('Table merge not found');
+      if (operation !== 'remove' && !mergeParentStatuses.includes(parent.status)) {
+        throw new ConflictException('Parent table must be Available, Dine In, or Ready to Pay');
+      }
+
+      const children = tables.filter(table => selected.has(table.uuid));
+      if (children.length !== selected.size) throw new NotFoundException('One or more child tables were not found in this zone');
+      const parents = new Set(tables.map(table => table.parentTableId));
+      for (const child of children) {
+        if (parents.has(child.uuid) || (child.parentTableId && child.parentTableId !== parentId)) {
+          throw new ConflictException('A selected child already belongs to another merge group');
+        }
+        if (!child.parentTableId && child.status !== StoreTableStatus.AVAILABLE) {
+          throw new ConflictException('New child tables must be Available');
+        }
+      }
+
+      const now = new Date();
+      const changed: StoreTableEntity[] = [Object.assign(parent, {
+        mergeRole: selected.size ? 'parent' : null,
+        parentTableId: null,
+        childTableIds: selected.size ? [...selected].sort() : null,
+        updatedAt: now,
+        updatedBy: actor,
+      })];
+      for (const table of tables) {
+        if (table.parentTableId !== parentId && !selected.has(table.uuid)) continue;
+        const nextParent = selected.has(table.uuid) ? parentId : null;
+        if (table.parentTableId === nextParent) continue;
+        changed.push(Object.assign(table, {
+          mergeRole: nextParent ? 'child' : null,
+          parentTableId: nextParent,
+          childTableIds: null,
+          updatedAt: now,
+          updatedBy: actor,
+        }));
+      }
+      await repository.save(changed);
+
+      const affected = new Set([parentId, ...current.map(table => table.uuid), ...selected]);
+      return { success: true, merged_tables: this.presentTables(tables).filter(table => affected.has(table.uuid)) };
+    });
+  }
+
+  private async lockZoneTables(manager: EntityManager, zoneId: string) {
+    await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1::uuid::text, 76))', [zoneId]);
+  }
+
+  private presentTables(tables: StoreTableEntity[]) {
+    const byId = new Map(tables.map(table => [table.uuid, table]));
+    const childGroups = new Map<string, StoreTableEntity[]>();
+    for (const table of tables) {
+      if (!table.parentTableId) continue;
+      const children = childGroups.get(table.parentTableId) ?? [];
+      children.push(table);
+      childGroups.set(table.parentTableId, children);
+    }
+    return tables.map(table => {
+      const response = this.toResponse(table);
+      const children = childGroups.get(table.uuid);
+      if (children?.length) return {
+        ...response,
+        capacity: response.capacity + children.reduce((total, child) => total + Number(child.capacity), 0),
+        is_merged: true,
+        merge_role: 'parent',
+        child_table_ids: children.map(child => child.uuid),
+        merged_tables: [table.tableName, ...children.map(child => child.tableName)].join('-'),
+      };
+      const parent = table.parentTableId ? byId.get(table.parentTableId) : undefined;
+      return parent ? {
+        ...response,
+        capacity: 0,
+        is_merged: true,
+        merge_role: 'child',
+        parent_table_id: parent.uuid,
+        merged_tables: [parent.tableName, table.tableName].join('-'),
+      } : { ...response, is_merged: false, merged_tables: table.tableName };
     });
   }
 
@@ -259,6 +429,9 @@ export class StoreTableController {
       store_id: table.storeId,
       zone_id: table.zoneId,
       table_name: table.tableName,
+      merge_role: table.mergeRole ?? null,
+      parent_table_id: table.parentTableId ?? null,
+      child_table_ids: table.childTableIds ?? null,
       capacity: Number(table.capacity),
       shape: table.shape.trimEnd(),
       pos_x: table.posX,

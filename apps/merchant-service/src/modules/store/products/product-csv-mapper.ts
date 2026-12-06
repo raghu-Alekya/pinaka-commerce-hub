@@ -1,6 +1,6 @@
 import { plainToInstance } from 'class-transformer';
 import { validate, ValidationError } from 'class-validator';
-import { CreateProductDto, CreateProductVariationDto } from './product.dto';
+import { CreateProductDto, CreateProductVariationDto, UpdateProductDto } from './product.dto';
 import { CsvRecord } from './product-csv-parser';
 
 export type CsvRowError = {
@@ -80,17 +80,19 @@ export class WooProductCsvAssembler {
   }
 }
 
-export async function mapCsvProduct(product: AssembledCsvProduct): Promise<{ dto: CreateProductDto } | { errors: CsvRowError[] }> {
+export async function mapCsvProduct(product: AssembledCsvProduct, partial = false): Promise<{ dto: CreateProductDto | UpdateProductDto; warnings: CsvRowError[] } | { errors: CsvRowError[] }> {
   const errors: CsvRowError[] = [];
+  const warnings: CsvRowError[] = [];
   const record = product.record;
   const sku = (record.SKU ?? '').trim();
-  const type = (record.Type ?? '').trim().toLowerCase();
+  const rawType = (record.Type ?? '').trim().toLowerCase();
+  const type = rawType || (partial ? '' : 'simple');
   const name = (record.Name ?? '').trim();
 
-  if (!PRODUCT_TYPES.has(type)) {
+  if (type && !PRODUCT_TYPES.has(type)) {
     errors.push({ row: product.row, sku, field: 'Type', message: 'Type must be simple, grouped, external, or variable' });
   }
-  if (!name) {
+  if (!name && !partial) {
     errors.push({ row: product.row, sku, field: 'Name', message: 'Name is required' });
   }
 
@@ -99,15 +101,16 @@ export async function mapCsvProduct(product: AssembledCsvProduct): Promise<{ dto
   const status = publishedStatus(record.Published, product.row, sku, errors);
   const stockQuantity = optionalInteger(record.Stock, product.row, sku, 'Stock', errors);
   const variations = product.variations.flatMap((variation) => {
-    const mapped = mapVariation(variation.row, variation.record, errors);
+    const mapped = mapVariation(variation.row, variation.record, errors, warnings);
     return mapped ? [mapped] : [];
   });
+  const images = text(record.Images) ? imageList(record.Images, product.row, sku, warnings) : [];
 
   if (errors.length > 0) return { errors };
 
-  const dto = plainToInstance(CreateProductDto, {
-    type,
-    name,
+  const dto = plainToInstance(partial ? UpdateProductDto : CreateProductDto, {
+    ...(type ? { type } : {}),
+    ...(name ? { name } : {}),
     sku: sku || undefined,
     status,
     featured: flag(record['Is featured?']),
@@ -118,7 +121,7 @@ export async function mapCsvProduct(product: AssembledCsvProduct): Promise<{ dto
     sale_price: salePrice,
     tax_status: allowed(record['Tax status'], ['taxable', 'shipping', 'none']),
     tax_class: text(record['Tax class']),
-    manage_stock: stockQuantity !== undefined,
+    manage_stock: stockQuantity !== undefined ? true : undefined,
     stock_quantity: stockQuantity,
     stock_status: stockStatus(record['In stock?']),
     backorders: backorders(record['Backorders allowed?']),
@@ -130,18 +133,18 @@ export async function mapCsvProduct(product: AssembledCsvProduct): Promise<{ dto
     shipping_class: text(record['Shipping class']),
     external_url: text(record['External URL']),
     button_text: text(record['Button text']),
-    categories: categoryTerms(record.Categories),
-    tags: commaTerms(record.Tags),
-    images: imageList(record.Images),
-    attributes: attributeList(record, false),
-    variations: type === 'variable' ? variations : undefined,
+    ...(text(record.Categories) ? { categories: categoryTerms(record.Categories) } : {}),
+    ...(text(record.Tags) ? { tags: commaTerms(record.Tags) } : {}),
+    ...(images.length ? { images } : {}),
+    ...(attributeList(record, false).length ? { attributes: attributeList(record, false) } : {}),
+    ...(type === 'variable' && (!partial || variations.length > 0) ? { variations } : {}),
   });
   const validationErrors = flattenValidationErrors(product.row, sku, await validate(dto));
   if (validationErrors.length > 0) return { errors: validationErrors };
-  return { dto };
+  return { dto, warnings };
 }
 
-function mapVariation(row: number, record: CsvRecord, errors: CsvRowError[]): CreateProductVariationDto | null {
+function mapVariation(row: number, record: CsvRecord, errors: CsvRowError[], warnings: CsvRowError[]): CreateProductVariationDto | null {
   const sku = (record.SKU ?? '').trim();
   const before = errors.length;
   const variation = {
@@ -156,7 +159,7 @@ function mapVariation(row: number, record: CsvRecord, errors: CsvRowError[]): Cr
     backorders: backorders(record['Backorders allowed?']),
     weight: text(record['Weight (lbs)']),
     dimensions: dimensions(record),
-    image: imageList(record.Images)[0],
+    image: imageList(record.Images, row, sku, warnings)[0],
     attributes: attributeList(record, true),
   };
   if (errors.length > before) return null;
@@ -164,8 +167,9 @@ function mapVariation(row: number, record: CsvRecord, errors: CsvRowError[]): Cr
 }
 
 function optionalPrice(value: string | undefined, row: number, sku: string, field: string, errors: CsvRowError[]) {
-  const price = (value ?? '').trim();
-  if (!price) return undefined;
+  const rawPrice = (value ?? '').trim();
+  if (!rawPrice) return undefined;
+  const price = rawPrice.replace(/^\$\s*/, '').replace(/,/g, '');
   if (!/^[0-9]{1,10}(?:\.[0-9]{1,2})?$/.test(price)) {
     errors.push({ row, sku, field, message: 'Invalid price' });
     return undefined;
@@ -185,7 +189,8 @@ function optionalInteger(value: string | undefined, row: number, sku: string, fi
 
 function publishedStatus(value: string | undefined, row: number, sku: string, errors: CsvRowError[]) {
   const status = (value ?? '').trim().toLowerCase();
-  if (!status || status === '1' || status === 'publish' || status === 'active') return 'active';
+  if (!status) return undefined;
+  if (status === '1' || status === 'publish' || status === 'active') return 'active';
   if (status === '0' || status === 'draft' || status === 'private' || status === 'inactive') return 'inactive';
   errors.push({ row, sku, field: 'Published', message: 'Published must be 1 or 0' });
   return undefined;
@@ -233,21 +238,31 @@ function dimensions(record: CsvRecord) {
 }
 
 function categoryTerms(value: string | undefined) {
-  return (value ?? '').split('|').map((path) => path.trim()).filter(Boolean).map((path) => {
-    const name = path.split('>').pop()?.trim() || path;
-    return { name, slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') };
+  return (value ?? '').split(/[|,]/).map((path) => path.trim()).filter(Boolean).map((path) => {
+    const names = path.split('>').map((name) => name.trim()).filter(Boolean);
+    const name = names.at(-1) || path;
+    return { name, path: names.length ? names : [name], slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') };
   });
 }
 
 function commaTerms(value: string | undefined) {
-  return (value ?? '').split(',').map((name) => name.trim()).filter(Boolean).map((name) => ({
+  return (value ?? '').split(/[|,]/).map((name) => name.trim()).filter(Boolean).map((name) => ({
     name,
     slug: name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
   }));
 }
 
-function imageList(value: string | undefined) {
-  return (value ?? '').split(',').map((src) => src.trim()).filter(Boolean).map((src) => ({ src }));
+function imageList(value: string | undefined, row: number, sku: string, warnings: CsvRowError[]) {
+  return (value ?? '').split(',').map((entry) => entry.trim().split(/\s+-\s+/)[0].trim().replace(/^['"]+|['"]+$/g, '')).filter(Boolean).flatMap((src) => {
+    if (/^(?:https?:\/\/|\/uploads\/)/i.test(src)) return [{ src }];
+    warnings.push({
+      row,
+      sku,
+      field: 'Images',
+      message: 'Local image paths cannot be read from the CSV. Use a public image URL or upload the image separately.',
+    });
+    return [];
+  });
 }
 
 function attributeList(record: CsvRecord, variation: boolean) {
@@ -255,10 +270,10 @@ function attributeList(record: CsvRecord, variation: boolean) {
   for (let index = 1; index <= 5; index += 1) {
     const name = text(record[`Attribute ${index} name`]);
     const values = text(record[`Attribute ${index} value(s)`]);
-    if (!name || !values) continue;
+    if (!name || (variation && !values)) continue;
     attributes.push(variation
       ? { name, option: values }
-      : { name, options: values.split('|').map((option) => option.trim()).filter(Boolean), visible: true, variation: true, position: index - 1 });
+      : { name, options: values ? values.split('|').map((option) => option.trim()).filter(Boolean) : [], visible: true, variation: true, position: index - 1 });
   }
   return attributes;
 }
