@@ -12,6 +12,30 @@ import {
   UpdateProductDto,
 } from './product.dto';
 
+const productFieldOrder = [
+  'id', 'is_variant', 'is_combo', 'in_stock', 'is_veg',
+  'name', 'slug', 'permalink', 'date_created', 'date_created_gmt',
+  'date_modified', 'date_modified_gmt', 'type', 'status', 'featured',
+  'catalog_visibility', 'description', 'short_description', 'sku', 'price',
+  'regular_price', 'sale_price', 'date_on_sale_from', 'date_on_sale_from_gmt', 'date_on_sale_to',
+  'date_on_sale_to_gmt', 'on_sale', 'purchasable', 'total_sales', 'virtual',
+  'downloadable', 'downloads', 'download_limit', 'download_expiry', 'external_url',
+  'button_text', 'tax_status', 'tax_class', 'manage_stock', 'stock_quantity',
+  'backorders', 'backorders_allowed', 'backordered', 'low_stock_amount', 'sold_individually',
+  'weight', 'dimensions', 'shipping_required', 'shipping_taxable', 'shipping_class',
+  'shipping_class_id', 'reviews_allowed', 'average_rating', 'rating_count', 'upsell_ids',
+  'cross_sell_ids', 'parent_id', 'purchase_note', 'categories', 'brands',
+  'tags', 'images', 'attributes', 'default_attributes', 'variations',
+  'grouped_products', 'menu_order', 'price_html', 'related_ids', 'meta_data',
+  'stock_status', 'has_options', 'post_password', 'global_unique_id', 'customs_commodity_code',
+  'customs_country_of_origin', 'customs_description', '_links',
+];
+
+function orderProductResponse(payload: Record<string, unknown>, fields = productFieldOrder) {
+  const ordered = Object.fromEntries(fields.filter(key => Object.hasOwn(payload, key)).map(key => [key, payload[key]]));
+  return { ...ordered, ...payload };
+}
+
 @Injectable()
 export class ProductService {
   constructor(
@@ -21,19 +45,87 @@ export class ProductService {
 
   // Create product
   async create(storeId: string, dto: CreateProductDto, createdBy: string) {
-    return this.toProductResponse(await this.productRepository.create(storeId, dto, createdBy));
+    const product = await this.productRepository.create(storeId, dto, createdBy, item => this.toProductResponse(item));
+    return this.formatProductResponse(product);
+  }
+
+  private async formatProductResponse(product: ProductEntity) {
+    if (product.productType === 'simple') return orderProductResponse(product.payload);
+
+    const parent = await this.toProductResponse(product);
+    if (product.productType !== 'variable') return parent;
+
+    const savedVariations: NonNullable<UpdateProductDto['variations']> = Array.isArray(product.payload.variations)
+      ? product.payload.variations
+      : [];
+    const variationDetails = await Promise.all(savedVariations.filter(variation => variation?.id).map(async variation => {
+      const options = (variation.attributes ?? []).map(attribute => attribute.option)
+        .filter((option): option is string => typeof option === 'string' && option !== '');
+      const name = options.length ? product.name + ' - ' + options.join(' / ') : product.name;
+      const slugSuffix = options.join('-').normalize('NFKC').toLowerCase()
+        .replace(/[^\p{L}\p{N}]+/gu, '-').replace(/^-|-$/g, '');
+      const detail = await this.toProductResponse({
+        ...product,
+        id: variation.id!,
+        name,
+        slug: slugSuffix ? (product.slug || '') + '-' + slugSuffix : product.slug,
+        productType: 'simple',
+        sku: variation.sku ?? null,
+        status: product.status.toLowerCase() === 'inactive' ? 'inactive' : (variation.status ?? 'active'),
+        regularPrice: variation.regular_price ?? '0',
+        salePrice: variation.sale_price ?? null,
+        payload: {
+          ...variation,
+          attributes: [],
+          tax_status: parent.tax_status,
+          tax_class: parent.tax_class,
+          virtual: parent.virtual,
+          images: variation.image ? [variation.image] : [],
+        },
+      });
+      const { is_variant, is_combo, in_stock, is_veg, ...fields } = detail;
+      return {
+        ...fields,
+        parent_id: product.id,
+        categories: parent.categories,
+        tags: parent.tags,
+        _links: { self: [], collection: parent._links.self },
+        selected_attributes: variation.attributes ?? [],
+      };
+    }));
+    const activeVariations = variationDetails.filter(variation => variation.status === 'active');
+    const prices = activeVariations.map(variation => variation.price)
+      .filter(price => /^\d+(?:\.\d+)?$/.test(price))
+      .sort((left, right) => Number(left) - Number(right));
+    const price = prices[0] ?? parent.price;
+    const highest = prices.at(-1);
+    const stockStatus = product.payload.stock_status ?? (
+      activeVariations.some(variation => variation.stock_status === 'instock') ? 'instock'
+        : activeVariations.some(variation => variation.stock_status === 'onbackorder') ? 'onbackorder' : 'outofstock'
+    );
+    return orderProductResponse({
+      ...parent,
+      price,
+      price_html: price === '' ? '' : '<span class="woocommerce-Price-amount amount">' + price
+        + (highest && Number(highest) !== Number(price) ? ' &ndash; ' + highest : '') + '</span>',
+      on_sale: parent.on_sale || activeVariations.some(variation => variation.on_sale),
+      purchasable: parent.status === 'active' && price !== '',
+      stock_status: stockStatus,
+      in_stock: stockStatus === 'outofstock' ? 'No' : 'Yes',
+      variation_details: variationDetails.map(variation => orderProductResponse(variation)),
+    });
   }
 
   private async toProductResponse(product: ProductEntity) {
     const dto: UpdateProductDto = product.payload;
     const storeId = product.storeId;
-    const taxonomy = dto.categories?.length || dto.tags?.length
-      ? await this.productRepository.getCatalogTaxonomies(storeId)
-      : { categories: [], tags: [] };
+    const taxonomy = dto.categories?.length || dto.tags?.length || dto.attributes?.length
+      ? await this.productRepository.getCatalogTaxonomies(storeId, dto)
+      : { categories: [], tags: [], attributes: [] };
     const withTaxonomyDetails = (terms: Record<string, unknown>[] = [], saved: Record<string, unknown>[]) => {
-      const byId = new Map(saved.map(term => [String(term.id), term]));
+      const byId = new Map(saved.map(term => [String(term.id).toLowerCase(), term]));
       return terms.map(term => {
-        const match = byId.get(String(term.id));
+        const match = term.id == null ? undefined : byId.get(String(term.id).toLowerCase());
         return { id: term.id, name: match?.name ?? term.name ?? '', slug: match?.slug ?? term.slug ?? '' };
       });
     };
@@ -54,12 +146,26 @@ export class ProductService {
     const backorders = dto.backorders ?? 'no';
     const manageStock = dto.manage_stock ?? false;
     const stockQuantity = manageStock ? (dto.stock_quantity ?? null) : null;
-    const attributes = (dto.attributes ?? []).map(attribute => ({
-      id: 0, slug: '', position: 0, visible: true, variation: false, options: [], ...attribute,
+    const stockStatus = dto.stock_status ?? (dto.in_stock === 'No' ? 'outofstock' : 'instock');
+    const attributeDetails = withTaxonomyDetails(dto.attributes, taxonomy.attributes);
+    const attributes = (dto.attributes ?? []).map((attribute, index) => ({
+      id: 0, position: 0, visible: true, variation: false, options: [], ...attribute,
+      name: attributeDetails[index].name,
+      slug: attributeDetails[index].slug,
     }));
 
     return {
       id: product.id,
+      is_variant: product.productType === 'variable' ? 'Yes' : 'No',
+      ...(['simple', 'variable'].includes(product.productType) ? {
+        is_combo: dto.is_combo ?? 'No',
+        in_stock: stockStatus === 'outofstock' ? 'No' : 'Yes',
+        is_veg: dto.is_veg ?? null,
+        low_stock_amount: dto.low_stock_amount ?? null,
+        customs_commodity_code: dto.customs_commodity_code ?? null,
+        customs_country_of_origin: dto.customs_country_of_origin ?? null,
+        customs_description: dto.customs_description ?? null,
+      } : {}),
       name: product.name,
       created_by: product.createdBy ?? null,
       updated_by: product.updatedBy ?? null,
@@ -98,7 +204,7 @@ export class ProductService {
       tax_class: dto.tax_class ?? '',
       manage_stock: manageStock,
       stock_quantity: stockQuantity,
-      stock_status: dto.stock_status ?? 'instock',
+      stock_status: stockStatus,
       backorders,
       backorders_allowed: backorders !== 'no',
       backordered: backorders !== 'no' && stockQuantity !== null && stockQuantity < 1,
@@ -169,9 +275,9 @@ export class ProductService {
     dto: UpdateProductDto,
     updatedBy: string,
   ) {
-    const product = await this.productRepository.update(storeId, productId, dto, updatedBy);
+    const product = await this.productRepository.update(storeId, productId, dto, updatedBy, item => this.toProductResponse(item));
     if (!product) throw new NotFoundException('Product not found');
-    return this.toProductResponse(product);
+    return this.formatProductResponse(product);
   }
 
   async removeVariation(storeId: string, productId: string, variationId: string, merchantId?: string) {

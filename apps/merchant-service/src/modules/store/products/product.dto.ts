@@ -5,6 +5,7 @@ import {
   IsIn,
   IsBoolean,
   IsInt,
+  Min,
   IsDateString,
   IsObject,
   IsOptional,
@@ -61,6 +62,30 @@ export class CreateProductVariationDto {
 }
 
 class ProductFieldsDto {
+  @IsOptional() @IsIn(['Yes', 'No'])
+  is_variant?: 'Yes' | 'No';
+
+  @IsOptional() @IsIn(['Yes', 'No'])
+  is_combo?: 'Yes' | 'No';
+
+  @IsOptional() @IsIn(['Yes', 'No'])
+  in_stock?: 'Yes' | 'No';
+
+  @ValidateIf((_, value) => value !== undefined) @IsBoolean()
+  is_veg?: boolean;
+
+  @IsOptional() @IsInt() @Min(0)
+  low_stock_amount?: number | null;
+
+  @IsOptional() @IsString()
+  customs_commodity_code?: string | null;
+
+  @IsOptional() @IsString()
+  customs_country_of_origin?: string | null;
+
+  @IsOptional() @IsString()
+  customs_description?: string | null;
+
   @IsOptional() @IsIn(['simple', 'grouped', 'external', 'variable'])
   type?: string;
 

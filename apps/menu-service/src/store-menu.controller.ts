@@ -1,4 +1,4 @@
-import { Body, Controller, Delete, Get, Headers, Inject, Param, ParseUUIDPipe, Post, Put } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Headers, Inject, Param, ParseUUIDPipe, Post, Put, Query } from '@nestjs/common';
 import { ModifierActor, StoreModifiersService } from './store-modifiers/store-modifiers.service';
 import { MenuBuilderService } from './menu-builder.service';
 
@@ -14,8 +14,13 @@ export class StoreMenuController {
   }
 
   @Get()
-  async list(@Param('storeId', ParseUUIDPipe) storeId: string, @Headers('authorization') authorization?: string) {
-    return this.menus.list(storeId, await this.actor(authorization));
+  async list(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Query('platform') platform: string | undefined,
+    @Query('include_all') includeAll: string | undefined,
+    @Headers('authorization') authorization?: string,
+  ) {
+    return this.menus.list(storeId, await this.actor(authorization), { platform, includeAll: includeAll === 'true' });
   }
 
   @Post()
@@ -39,6 +44,11 @@ export class StoreMenuController {
   @Post(':menuId/publish')
   async publish(@Param('storeId', ParseUUIDPipe) storeId: string, @Param('menuId', ParseUUIDPipe) menuId: string, @Headers('authorization') authorization?: string) {
     return this.menus.publishOrderOut(storeId, menuId, await this.actor(authorization));
+  }
+
+  @Post(':menuId/reactivate')
+  async reactivate(@Param('storeId', ParseUUIDPipe) storeId: string, @Param('menuId', ParseUUIDPipe) menuId: string, @Headers('authorization') authorization?: string) {
+    return this.menus.reactivate(storeId, menuId, await this.actor(authorization));
   }
 
   @Delete(':menuId')

@@ -1,4 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import {
   CreateProductTagDto,
@@ -21,13 +22,34 @@ export class ProductTagRepository {
 
   async create(storeId: string, dto: CreateProductTagDto) {
     const tag = this.repository.create({
+      id: randomUUID(),
       storeId,
       tagName: dto.tagName,
       slug: dto.slug ?? null,
-      payload: { ...dto },
     });
+    const response = this.toCatalogResponse(tag, dto);
+    const { id, name, ...payload } = response;
+    tag.payload = payload;
+    await this.repository.save(tag);
+    return response;
+  }
 
-    return this.repository.save(tag);
+  private toCatalogResponse(tag: ProductTagEntity, data: { description?: string; count?: number }) {
+    const collection = '/connector/api/v1/stores/' + tag.storeId + '/product-tags';
+    return {
+      id: tag.id,
+      name: tag.tagName,
+      slug: tag.slug ?? '',
+      description: data.description ?? '',
+      count: data.count ?? 0,
+      _links: {
+        self: [{
+          href: collection + '/' + tag.id,
+          targetHints: { allow: ['GET', 'PUT', 'DELETE'] },
+        }],
+        collection: [{ href: collection }],
+      },
+    };
   }
 
   async findAll(
@@ -76,7 +98,7 @@ export class ProductTagRepository {
     return this.repository
       .createQueryBuilder('tag')
       .where('tag.store_id = :storeId', { storeId })
-      .andWhere('LOWER(tag.tag_name) = LOWER(:tagName)', {
+      .andWhere('LOWER(tag.name) = LOWER(:tagName)', {
         tagName,
       })
       .andWhere('tag.is_deleted = false')
@@ -96,10 +118,8 @@ export class ProductTagRepository {
     }
 
     // Preserve existing payload properties not supplied in the update.
-    tag.payload = {
-      ...(tag.payload ?? {}),
-      ...dto,
-    };
+    const { id, name, ...payload } = this.toCatalogResponse(tag, { ...tag.payload, ...dto });
+    tag.payload = payload;
 
     return this.repository.save(tag);
   }

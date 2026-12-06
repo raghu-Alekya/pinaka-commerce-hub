@@ -1013,6 +1013,8 @@ export class MerchantRepository implements OnModuleInit {
     // dies with "tables can have at most 1600 columns".
       await StoreVendorPaymentEntity.prepareSchema(this.dataSource);
       const createdTables = await createMissingTables(this.dataSource);
+      await ProductCategoryEntity.renameLegacyColumns(this.dataSource);
+      await ProductTagEntity.renameLegacyColumns(this.dataSource);
       await this.dataSource.query(
         'ALTER TABLE public.merchants ADD COLUMN IF NOT EXISTS actual_password varchar(255) NULL',
       );

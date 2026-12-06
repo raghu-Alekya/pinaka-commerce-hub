@@ -5,6 +5,8 @@ import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductEntity } from '../../../entities/product.entity';
 import { CreateProductDto, UpdateProductDto } from './product.dto';
 
+type ProductSnapshot = (product: ProductEntity) => Promise<Record<string, unknown>>;
+
 @Injectable()
 export class ProductRepository {
   constructor(
@@ -18,7 +20,7 @@ export class ProductRepository {
       .getRepository(ProductEntity);
   }
 
-  async create(storeId: string, dto: CreateProductDto, createdBy: string) {
+  async create(storeId: string, dto: CreateProductDto, createdBy: string, snapshot?: ProductSnapshot) {
     if (dto.variations?.length && dto.type !== 'variable') {
       throw new BadRequestException('variations requires type variable');
     }
@@ -44,10 +46,16 @@ export class ProductRepository {
       salePrice: dto.sale_price || null,
       payload: {
         ...dto,
+        is_variant: dto.type === 'variable' ? 'Yes' : 'No',
         ...(dto.sku !== undefined ? { sku: sku ?? '' } : {}),
         ...(variations ? { variations } : {}),
       },
     });
+    if (product.productType === 'simple' && snapshot) {
+      product.id = randomUUID();
+      product.createdAt = product.updatedAt = new Date();
+      product.payload = await snapshot(product);
+    }
     return this.saveProduct(repository, product);
   }
 
@@ -73,8 +81,30 @@ export class ProductRepository {
     }
   }
 
-  getCatalogTaxonomies(storeId: string) {
-    return this.merchantRepository.getStoreCatalogTaxonomiesByStoreId(storeId);
+  async getCatalogTaxonomies(storeId: string, selections: Pick<UpdateProductDto, 'categories' | 'tags' | 'attributes'>) {
+    const db = this.merchantRepository.getDataSource();
+    const groups = [
+      ['categories', 'store_product_categories'],
+      ['tags', 'store_product_tags'],
+      ['attributes', 'store_product_attributes'],
+    ] as const;
+    const local = await Promise.all(groups.map(async ([key, table]) => {
+      const ids = [...new Set((selections[key] ?? []).flatMap(term =>
+        typeof term.id === 'string' || typeof term.id === 'number' ? [String(term.id).toLowerCase()] : [],
+      ))];
+      const rows: Record<string, unknown>[] = ids.length ? await db.query(
+        `SELECT id, name, slug FROM public.${table}
+         WHERE store_id = $1::uuid AND id::text = ANY($2::text[])
+         ${key === 'attributes' ? '' : 'AND COALESCE(is_deleted, false) = false'}`,
+        [storeId, ids],
+      ) : [];
+      const found = new Set(rows.map(row => String(row.id)));
+      return { key, rows, needsSync: ids.some(id => !found.has(id)) };
+    }));
+    const synced = local.some(group => group.needsSync)
+      ? await this.merchantRepository.getStoreCatalogTaxonomiesByStoreId(storeId)
+      : undefined;
+    return Object.fromEntries(local.map(({ key, rows }) => [key, [...(synced?.[key] ?? []), ...rows]]));
   }
 
   async findAll(storeId: string, page: number, limit: number) {
@@ -117,6 +147,7 @@ export class ProductRepository {
     productId: string,
     dto: UpdateProductDto,
     updatedBy: string,
+    snapshot?: ProductSnapshot,
   ) {
     return this.merchantRepository.getDataSource().transaction(async manager => {
       const repository = manager.getRepository(ProductEntity);
@@ -165,7 +196,15 @@ export class ProductRepository {
       product.updatedBy = updatedBy;
       if (dto.regular_price !== undefined) product.regularPrice = dto.regular_price || '0';
       if (dto.sale_price !== undefined) product.salePrice = dto.sale_price || null;
+      if (dto.in_stock !== undefined && dto.stock_status === undefined) {
+        payload.stock_status = dto.in_stock === 'No' ? 'outofstock' : 'instock';
+      }
+      payload.is_variant = type === 'variable' ? 'Yes' : 'No';
       product.payload = payload;
+      if (product.productType === 'simple' && snapshot) {
+        product.updatedAt = new Date();
+        product.payload = await snapshot(product);
+      }
       return this.saveProduct(repository, product);
     });
   }

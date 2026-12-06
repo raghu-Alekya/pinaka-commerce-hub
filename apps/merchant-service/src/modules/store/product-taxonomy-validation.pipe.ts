@@ -1,7 +1,8 @@
-import { ArgumentMetadata, BadRequestException, CallHandler, ExecutionContext, NestInterceptor, ValidationPipe } from '@nestjs/common';
+import { ArgumentMetadata, BadRequestException, CallHandler, ExecutionContext, NestInterceptor, ValidationPipe, ValidationPipeOptions } from '@nestjs/common';
 import { map } from 'rxjs/operators';
 
 const requestFields = {
+  parent: 'parentCategoryId',
   category_name: 'categoryName',
   parent_category_id: 'parentCategoryId',
   tax_class: 'taxClass',
@@ -13,13 +14,17 @@ const requestFields = {
 } as const;
 
 export class ProductTaxonomyValidationPipe extends ValidationPipe {
+  constructor(options: ValidationPipeOptions, private readonly nameField: 'categoryName' | 'tagName' = 'categoryName') {
+    super(options);
+  }
+
   override async transform(value: unknown, metadata: ArgumentMetadata) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) {
       throw new BadRequestException('Provide a JSON object');
     }
 
     const body = { ...value } as Record<string, unknown>;
-    for (const [publicName, internalName] of Object.entries(requestFields)) {
+    for (const [publicName, internalName] of Object.entries({ name: this.nameField, ...requestFields })) {
       if (!Object.hasOwn(body, publicName)) continue;
       if (Object.hasOwn(body, internalName)) {
         throw new BadRequestException(`Send only one value for ${publicName}`);
@@ -28,12 +33,14 @@ export class ProductTaxonomyValidationPipe extends ValidationPipe {
       delete body[publicName];
     }
 
+    if (body.parentCategoryId === 0) body.parentCategoryId = null;
+
     const validated = await super.transform(body, metadata);
     return Object.fromEntries(Object.entries(validated).filter(([, field]) => field !== undefined));
   }
 }
 
-function toSnakeCase(value: unknown): unknown {
+export function toSnakeCase(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(toSnakeCase);
   if (!value || typeof value !== 'object' || value instanceof Date) return value;
 
