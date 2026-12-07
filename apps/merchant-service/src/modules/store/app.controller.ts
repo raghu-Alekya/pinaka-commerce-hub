@@ -48,6 +48,24 @@ export class AppController {
     return this.merchantRepository.acknowledgeProductDataChanges(body?.device_id ?? body?.deviceCode ?? body?.device_code, body?.last_sync_version, body?.merchant_id, body?.store_id, request.user);
   }
 
+  private async syncOrderOutStore(merchant_id: string, store_id: string): Promise<void> {
+    const port = process.env.CONNECTOR_SERVICE_PORT || '3001';
+    const url = `http://127.0.0.1:${port}/connectors/api/v1/orderout/merchants/${encodeURIComponent(merchant_id)}/stores/${encodeURIComponent(store_id)}/restaurant`;
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        console.error(`[OrderOut store sync] store ${store_id} failed ${response.status}: ${body}`);
+      }
+    } catch (error) {
+      console.error(`[OrderOut store sync] store ${store_id} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private toBusinessType(value?: string): BusinessType {
     return value?.toUpperCase() === 'RESTAURANT' ? BusinessType.RESTAURANT : BusinessType.RETAIL;
   }
@@ -1393,6 +1411,7 @@ export class AppController {
     const store = await this.merchantRepository.createStore(ownerId, fields);
     await this.merchantRepository.saveStoreFeaturesAndRolePermissions(store, body.features || [], body.role_permissions || []);
     const employees = await this.attachStoreEmployees(ownerId, store.id, body.employees);
+    await this.syncOrderOutStore(ownerId, store.id);
     return { success: true, store: this.toStoreResponse(store), ...(employees ? { employees, count: employees.length } : {}) };
   }
 
@@ -1469,6 +1488,7 @@ export class AppController {
       body.stores.map(s => ({ ...this.storeCreationFields(s, merchant.country), createdBy: request.user?.id ?? null })));
     for (const [index, store] of stores.entries()) {
       await this.attachStoreEmployees(merchantId, store.id, body.stores[index].employees);
+      await this.syncOrderOutStore(merchantId, store.id);
     }
     return { success: true, count: stores.length, stores };
   }
@@ -1679,6 +1699,7 @@ export class AppController {
       body.role_permissions,
     );
     const employees = await this.attachStoreEmployees(body.merchantId || merchantId, store.id, body.employees);
+    await this.syncOrderOutStore(store.merchantId, store.id);
     const setup = store.onboardingSetup || {};
     let rolePermissions: Array<Record<string, unknown>> = body.role_permissions ??
       (Array.isArray(setup.role_permissions) ? setup.role_permissions : []);
