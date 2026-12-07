@@ -71,8 +71,8 @@ class ProductFieldsDto {
   @IsOptional() @IsIn(['Yes', 'No'])
   in_stock?: 'Yes' | 'No';
 
-  @ValidateIf((_, value) => value !== undefined) @IsBoolean()
-  is_veg?: boolean;
+  @IsOptional() @IsBoolean()
+  is_veg?: boolean | null;
 
   @IsOptional() @IsInt() @Min(0)
   low_stock_amount?: number | null;

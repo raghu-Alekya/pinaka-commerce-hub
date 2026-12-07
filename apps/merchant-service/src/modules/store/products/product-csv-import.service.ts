@@ -14,6 +14,7 @@ import { CsvRowError, mapCsvProduct, WooProductCsvAssembler } from './product-cs
 import { streamProductCsv } from './product-csv-parser';
 import { PRODUCT_CSV_MAX_BYTES } from './product-csv-upload';
 import { CreateProductDto } from './product.dto';
+import { readPosConfigDocument } from '../../store-pos-configuration/store-pos-config-document';
 
 const MAX_RETURNED_ERRORS = 100;
 
@@ -54,6 +55,13 @@ export class ProductCsvImportService {
       if (!fileStat.isFile() || fileStat.size === 0) throw new BadRequestException('CSV file is empty');
       if (fileStat.size > PRODUCT_CSV_MAX_BYTES) throw new BadRequestException('CSV file must be 100 MB or smaller');
 
+      const taxConfig = await readPosConfigDocument(this.merchants.requireDataSource(), storeId, 'currency_taxes');
+      const taxClasses = new Map<string, string>(
+        (Array.isArray(taxConfig?.taxClasses) ? taxConfig.taxClasses : [])
+          .filter((item: { name?: unknown }) => typeof item?.name === 'string' && item.name.trim())
+          .map((item: { name: string }) => [item.name.trim().toLowerCase(), item.name.trim()]),
+      );
+
       const assembler = new WooProductCsvAssembler();
       const errors: CsvRowError[] = [];
       const warnings: CsvRowError[] = [];
@@ -71,6 +79,15 @@ export class ProductCsvImportService {
           return;
         }
         warnings.push(...mapped.warnings);
+        const requestedTaxClass = mapped.dto.tax_class?.trim();
+        if (requestedTaxClass) {
+          const configuredTaxClass = taxClasses.get(requestedTaxClass.toLowerCase());
+          if (configuredTaxClass) mapped.dto.tax_class = configuredTaxClass;
+          else {
+            delete mapped.dto.tax_class;
+            warnings.push({ row: product.row, sku: product.record.SKU, field: 'Tax class', message: `Tax class '${requestedTaxClass}' is not configured for this store; it was not assigned` });
+          }
+        }
         try {
           if (existing) {
             await this.products.update(storeId, existing.id, mapped.dto, createdBy);

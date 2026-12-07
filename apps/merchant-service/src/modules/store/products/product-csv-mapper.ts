@@ -18,13 +18,19 @@ export type AssembledCsvProduct = {
 
 const PRODUCT_TYPES = new Set(['simple', 'grouped', 'external', 'variable']);
 
+function parseProductType(value: string | undefined) {
+  const parts = (value ?? '').split(',').map(part => part.trim().toLowerCase()).filter(Boolean);
+  const [type = '', ...modifiers] = parts;
+  return { type, modifiers, valid: (!type || PRODUCT_TYPES.has(type)) && modifiers.every(part => part === 'virtual' || part === 'downloadable') };
+}
+
 export class WooProductCsvAssembler {
   private open: AssembledCsvProduct | null = null;
   private readonly pending = new Map<string, Array<{ row: number; record: CsvRecord }>>();
   readonly errors: CsvRowError[] = [];
 
   push(row: number, record: CsvRecord): AssembledCsvProduct | null {
-    const type = (record.Type ?? '').trim().toLowerCase();
+    const type = parseProductType(record.Type).type;
     if (type === 'variation') {
       this.holdVariation(row, record);
       return null;
@@ -85,12 +91,12 @@ export async function mapCsvProduct(product: AssembledCsvProduct, partial = fals
   const warnings: CsvRowError[] = [];
   const record = product.record;
   const sku = (record.SKU ?? '').trim();
-  const rawType = (record.Type ?? '').trim().toLowerCase();
-  const type = rawType || (partial ? '' : 'simple');
+  const parsedType = parseProductType(record.Type);
+  const type = parsedType.type || (partial ? '' : 'simple');
   const name = (record.Name ?? '').trim();
 
-  if (type && !PRODUCT_TYPES.has(type)) {
-    errors.push({ row: product.row, sku, field: 'Type', message: 'Type must be simple, grouped, external, or variable' });
+  if (!parsedType.valid) {
+    errors.push({ row: product.row, sku, field: 'Type', message: `Unsupported Type '${record.Type}'; use simple, grouped, external, or variable, optionally followed by virtual or downloadable` });
   }
   if (!name && !partial) {
     errors.push({ row: product.row, sku, field: 'Name', message: 'Name is required' });
@@ -105,11 +111,17 @@ export async function mapCsvProduct(product: AssembledCsvProduct, partial = fals
     return mapped ? [mapped] : [];
   });
   const images = text(record.Images) ? imageList(record.Images, product.row, sku, warnings) : [];
+  const tagNames = commaTerms(record.Tags).map(tag => tag.name.toLowerCase());
+  const vegetarian = tagNames.some(name => name === 'veg' || name === 'vegetarian');
+  const nonVegetarian = tagNames.some(name => ['non-veg', 'non veg', 'nonvegetarian', 'non-vegetarian'].includes(name));
+  if (vegetarian && nonVegetarian) errors.push({ row: product.row, sku, field: 'Tags', message: 'Choose either a Veg or Non-veg tag, not both' });
 
   if (errors.length > 0) return { errors };
 
   const dto = plainToInstance(partial ? UpdateProductDto : CreateProductDto, {
     ...(type ? { type } : {}),
+    ...(parsedType.modifiers.includes('virtual') ? { virtual: true } : {}),
+    ...(parsedType.modifiers.includes('downloadable') ? { downloadable: true } : {}),
     ...(name ? { name } : {}),
     sku: sku || undefined,
     status,
@@ -135,6 +147,7 @@ export async function mapCsvProduct(product: AssembledCsvProduct, partial = fals
     button_text: text(record['Button text']),
     ...(text(record.Categories) ? { categories: categoryTerms(record.Categories) } : {}),
     ...(text(record.Tags) ? { tags: commaTerms(record.Tags) } : {}),
+    is_veg: vegetarian ? true : nonVegetarian ? false : null,
     ...(images.length ? { images } : {}),
     ...(attributeList(record, false).length ? { attributes: attributeList(record, false) } : {}),
     ...(type === 'variable' && (!partial || variations.length > 0) ? { variations } : {}),
@@ -273,7 +286,7 @@ function attributeList(record: CsvRecord, variation: boolean) {
     if (!name || (variation && !values)) continue;
     attributes.push(variation
       ? { name, option: values }
-      : { name, options: values ? values.split('|').map((option) => option.trim()).filter(Boolean) : [], visible: true, variation: true, position: index - 1 });
+      : { name, options: values ? [...new Map(values.split(/[|,]/).map((option) => option.trim()).filter(Boolean).map((option) => [option.toLowerCase(), option])).values()] : [], visible: true, variation: true, position: index - 1 });
   }
   return attributes;
 }
