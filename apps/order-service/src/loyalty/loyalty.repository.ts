@@ -19,6 +19,8 @@ export interface CustomerRow {
   username: string;
   customer_role: string;
   created_at: Date;
+  created_by?: string | null;
+  updated_by?: string | null;
 }
 
 export interface OrderRow {
@@ -227,12 +229,21 @@ export class LoyaltyRepository {
     }
     const rows = await this.query(manager,
       `INSERT INTO public.store_customers
-         (merchant_id, store_id, name, email, mobile, username, customer_role)
-       VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'customer')
+         (merchant_id, store_id, name, email, mobile, username, customer_role, created_by, updated_by)
+       VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, 'customer', $7::uuid, $7::uuid)
        RETURNING *`,
-      [scope.merchantId, scope.storeId, input.name, input.email, input.mobile, username],
+      [scope.merchantId, scope.storeId, input.name, input.email, input.mobile, username, uuidOrNull(scope.actorId)],
     );
     return rows[0] as CustomerRow;
+  }
+
+  async markCustomerUpdated(scope: LoyaltyScope, customerId: string, manager: Queryable): Promise<void> {
+    await manager.query(
+      `UPDATE public.store_customers
+          SET updated_by = COALESCE($2::uuid, updated_by), updated_at = now()
+        WHERE id = $1::uuid AND merchant_id = $3::uuid AND store_id = $4::uuid`,
+      [customerId, uuidOrNull(scope.actorId), scope.merchantId, scope.storeId],
+    );
   }
 
   async readMeta(customerId: string, manager?: Queryable): Promise<Record<string, unknown>> {

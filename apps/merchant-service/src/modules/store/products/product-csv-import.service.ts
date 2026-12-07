@@ -1,0 +1,132 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  HttpException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { stat, unlink } from 'node:fs/promises';
+import { MerchantRepository } from '../../merchant/merchant.repository';
+import { ProductRepository } from './product.repository';
+import { CsvRowError, mapCsvProduct, WooProductCsvAssembler } from './product-csv-mapper';
+import { streamProductCsv } from './product-csv-parser';
+import { PRODUCT_CSV_MAX_BYTES } from './product-csv-upload';
+import { CreateProductDto } from './product.dto';
+
+const MAX_RETURNED_ERRORS = 100;
+
+export type ReceivedProductCsv = {
+  message: string;
+  summary: {
+    total_rows: number;
+    success_count: number;
+    failed_count: number;
+    warning_count: number;
+    skipped_count: number;
+    errors_truncated: boolean;
+  };
+  errors: CsvRowError[];
+  warnings: CsvRowError[];
+};
+
+@Injectable()
+export class ProductCsvImportService {
+  constructor(
+    @Inject(MerchantRepository)
+    private readonly merchants: MerchantRepository,
+    @Inject(ProductRepository)
+    private readonly products: ProductRepository,
+  ) {}
+
+  async receiveUploadedCsv(
+    storeId: string,
+    merchantId: string | undefined,
+    file: Express.Multer.File | undefined,
+    createdBy: string,
+  ): Promise<ReceivedProductCsv> {
+    try {
+      await this.assertStore(storeId, merchantId);
+      if (!file?.path) throw new BadRequestException('CSV file is required');
+      if (file.buffer?.length) throw new BadRequestException('CSV upload must be stored on disk');
+      const fileStat = await stat(file.path);
+      if (!fileStat.isFile() || fileStat.size === 0) throw new BadRequestException('CSV file is empty');
+      if (fileStat.size > PRODUCT_CSV_MAX_BYTES) throw new BadRequestException('CSV file must be 100 MB or smaller');
+
+      const assembler = new WooProductCsvAssembler();
+      const errors: CsvRowError[] = [];
+      const warnings: CsvRowError[] = [];
+      let totalRows = 0;
+      let successCount = 0;
+      let rowNumber = 1;
+
+      const importAssembled = async (product: { row: number; record: { SKU?: string }; variations: unknown[] } | null) => {
+        if (!product) return;
+        const sku = product.record.SKU?.trim();
+        const existing = sku ? await this.products.findOneBySku(storeId, sku) : null;
+        const mapped = await mapCsvProduct(product as never, Boolean(existing));
+        if ('errors' in mapped) {
+          errors.push(...mapped.errors);
+          return;
+        }
+        warnings.push(...mapped.warnings);
+        try {
+          if (existing) {
+            await this.products.update(storeId, existing.id, mapped.dto, createdBy);
+          } else {
+            await this.products.create(storeId, mapped.dto as CreateProductDto, createdBy);
+          }
+          successCount += 1;
+        } catch (error) {
+          errors.push({
+            row: product.row,
+            sku: product.record.SKU,
+            field: error instanceof ConflictException ? 'SKU' : undefined,
+            message: error instanceof HttpException ? error.message : 'Product insert failed',
+          });
+        }
+      };
+
+      try {
+        const parsed = await streamProductCsv(file.path, async (batch) => {
+          for (const record of batch) {
+            rowNumber += 1;
+            await importAssembled(assembler.push(rowNumber, record));
+          }
+        });
+        totalRows = parsed.totalRows;
+        await importAssembled(assembler.finish());
+        errors.push(...assembler.errors);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Invalid CSV file';
+        throw new BadRequestException(message);
+      }
+
+      return {
+        message: 'Product CSV import completed',
+        summary: {
+          total_rows: totalRows,
+          success_count: successCount,
+          failed_count: errors.length,
+          warning_count: warnings.length,
+          skipped_count: 0,
+          errors_truncated: errors.length > MAX_RETURNED_ERRORS,
+        },
+        errors: errors.slice(0, MAX_RETURNED_ERRORS),
+        warnings: warnings.slice(0, MAX_RETURNED_ERRORS),
+      };
+    } finally {
+      if (file?.path) await unlink(file.path).catch(() => undefined);
+    }
+  }
+
+  private async assertStore(storeId: string, merchantId?: string) {
+    const store = await this.merchants.getStoreById(storeId);
+    if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
+    if (merchantId && store.merchantId !== merchantId) {
+      throw new ForbiddenException('Store does not belong to the authenticated merchant');
+    }
+    return store;
+  }
+}

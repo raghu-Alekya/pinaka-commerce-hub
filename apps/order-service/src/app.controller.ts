@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException, ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { OrderRepository } from './order.repository';
 import { OrderStatus, OrderType, PaymentMethod, PaymentStatus } from './entities/order.entity';
 import { storedOrderRequest, type StoreOrderCalculationInput } from './calculations/store-order.calculations';
@@ -7,6 +7,9 @@ import { OrderListPresenter } from './responses/order-list.presenter';
 import { OrderResponsePresenter } from './responses/order-response.presenter';
 import { OrderWebsiteSyncService } from './website-sync/order-website-sync.service';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
+import { cardTransactionId } from './responses/order-payment-transactions';
+import { timingSafeEqual } from 'node:crypto';
+
 
 @Controller(['api/v1/orders', 'connector/api/v1/orders'])
 export class AppController {
@@ -64,11 +67,30 @@ export class AppController {
     @Headers('x-merchant-id') merchantHeader?: string,
     @Headers('x-device-id') deviceHeader?: string,
   ) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const token = verifyAccessToken(extractBearerToken(authorization));
     const normalized = this.normalizeCreateOrder(body, storeHeader, merchantHeader, deviceHeader);
-    if (!normalized.storeId || !normalized.items.length) {
-      throw new BadRequestException('storeId and at least 1 item are required to create an order');
+    if (!normalized.storeId) {
+      throw new BadRequestException('storeId is required to create an order');
     }
+    const tokenStoreId = String(token.storeId || '').trim();
+    const tokenMerchantId = String(token.merchantId || '').trim();
+    if (!tokenStoreId) {
+      throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+    }
+    normalized.storeId = this.storeId(normalized.storeId);
+    const requestedStoreIds = [storeHeader, body?.storeId, body?.store_id]
+      .map((value) => String(value || '').trim())
+      .filter(Boolean);
+    if (requestedStoreIds.some((storeId) => storeId.toLowerCase() !== tokenStoreId.toLowerCase())) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    const requestedMerchantId = String(normalized.merchantId || '').trim();
+    if (tokenMerchantId && requestedMerchantId && tokenMerchantId.toLowerCase() !== requestedMerchantId.toLowerCase()) {
+      throw new ForbiddenException('Requested merchant does not match the bearer token');
+    }
+    normalized.merchantId = tokenMerchantId || requestedMerchantId || undefined;
+    normalized.authorizedStoreId = tokenStoreId || undefined;
+    normalized.authorizedMerchantId = tokenMerchantId || undefined;
     if (normalized.shiftId) {
       console.log(`[shift-debug] request ${JSON.stringify({
         action: 'POST /orders',
@@ -124,16 +146,123 @@ export class AppController {
     return this.responses.present(this.responses.profileFor(request), { result, request });
   }
 
+  @Post('orderout')
+  async createOrderOutOrder(
+    @Body() body: { pos_order?: Record<string, unknown>; orderout_order_payload?: Record<string, unknown> },
+    @Headers('x-orderout-ingest') ingest?: string,
+  ) {
+    this.assertOrderOutIngest(ingest);
+    const posOrder = body?.pos_order;
+    const original = body?.orderout_order_payload;
+    if (!posOrder || typeof posOrder !== 'object' || Array.isArray(posOrder)) {
+      throw new BadRequestException('pos_order is required');
+    }
+    if (!original || typeof original !== 'object' || Array.isArray(original)) {
+      throw new BadRequestException('orderout_order_payload is required');
+    }
+
+    const normalized = this.normalizeCreateOrder(
+      posOrder,
+      String(posOrder.store_id || ''),
+      String(posOrder.merchant_id || ''),
+    );
+    normalized.storeId = this.storeId(normalized.storeId);
+    normalized.merchantId = String(posOrder.merchant_id || '').trim() || undefined;
+    const clientOrderId = String(normalized.clientOrderId || '').trim();
+    if (String(posOrder.status || '').trim().toLowerCase() === 'cancelled') {
+      if (!clientOrderId) throw new BadRequestException('OrderOut webhook is missing source.externalReferenceId');
+      const existing = await this.orderRepository.findStoreOrderByClientOrderId(normalized.storeId, clientOrderId);
+      if (!existing) throw new NotFoundException(`OrderOut order '${clientOrderId}' was not found`);
+      const alreadyCancelled = String(existing.orderStatus || '').trim().toUpperCase() === OrderStatus.CANCELLED;
+      if (!alreadyCancelled) {
+        const updated = await this.orderRepository.updateOrderStatus(
+          existing.orderId,
+          OrderStatus.CANCELLED,
+          'OrderOut',
+          'OrderOut cancelled the order',
+        );
+        if (!updated) throw new ServiceUnavailableException('The existing order could not be cancelled');
+      }
+      await this.orderRepository.saveOrderOutPayload(existing.orderId, original, true);
+      return {
+        success: true,
+        duplicate: alreadyCancelled,
+        cancelled: true,
+        order_id: existing.orderId,
+        order_number: existing.orderNumber,
+        store_id: existing.storeId,
+        merchant_id: existing.merchantId,
+        client_order_id: existing.clientOrderId,
+      };
+    }
+    let result: Awaited<ReturnType<OrderRepository['createOrder']>>;
+    try {
+      result = await this.orderRepository.createOrder(normalized);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const existing = await this.orderRepository.findStoreOrderByClientOrderId(
+        normalized.storeId,
+        String(normalized.clientOrderId || '').trim(),
+      );
+      if (!existing) throw error;
+      await this.orderRepository.saveOrderOutPayload(existing.orderId, original);
+      return {
+        success: true,
+        duplicate: true,
+        order_id: existing.orderId,
+        order_number: existing.orderNumber,
+        store_id: existing.storeId,
+        merchant_id: existing.merchantId,
+        client_order_id: existing.clientOrderId,
+      };
+    }
+
+    await this.orderRepository.saveOrderOutPayload(result.order.id, original);
+    const request = storedOrderRequest(result.order.requestPayload || posOrder, result.storeOrder);
+    await this.websiteSync.syncCreatedOrder({
+      orderId: result.order.id,
+      storeId: result.order.storeId,
+      clientOrderId: result.order.clientOrderId,
+      customerName: result.order.customerName,
+      customerPhone: result.order.customerPhone,
+      request,
+    });
+    return {
+      success: true,
+      duplicate: false,
+      order_id: result.order.id,
+      order_number: result.order.orderNumber,
+      store_id: result.order.storeId,
+      merchant_id: result.order.merchantId,
+      client_order_id: result.order.clientOrderId,
+    };
+  }
+
+  private assertOrderOutIngest(header?: string): void {
+    const expected = process.env.ORDEROUT_API_KEY?.trim() || '';
+    const received = String(header || '').trim();
+    const expectedBuffer = Buffer.from(expected);
+    const receivedBuffer = Buffer.from(received);
+    const matches = expected.length > 0
+      && expectedBuffer.length === receivedBuffer.length
+      && timingSafeEqual(expectedBuffer, receivedBuffer);
+    if (!matches) throw new UnauthorizedException('OrderOut ingest key was rejected');
+  }
+
   // --- 2. Get All Orders for Store ---
   @Get()
   async getOrders(@Query('storeId') storeId: string) {
     const targetStore = storeId || 'STR-5001';
     const orders = await this.orderRepository.getOrdersByStore(targetStore);
+    const transactions = await this.orderRepository.getOrderPaymentTransactions(orders.map((order) => order.id));
     return {
       success: true,
       storeId: targetStore,
       count: orders.length,
-      orders,
+      orders: orders.map((order) => ({
+        ...order,
+        transaction_id: cardTransactionId(transactions.get(order.id)),
+      })),
     };
   }
 
@@ -171,7 +300,17 @@ export class AppController {
     await this.hydrateCouponLines(listed.orders);
     const storeIds = [...new Set(listed.orders.map((row) => row.order.storeId).filter(Boolean))];
     const redemptionSettings = await this.orderRepository.loyaltyRedemptionSettings(storeIds);
-    return this.orderLists.present(criteria.page, criteria.perPage, listed.total, listed.orders, redemptionSettings);
+    const paymentTransactions = await this.orderRepository.getOrderPaymentTransactions(
+      listed.orders.map((row) => row.order.id),
+    );
+    return this.orderLists.present(
+      criteria.page,
+      criteria.perPage,
+      listed.total,
+      listed.orders,
+      redemptionSettings,
+      paymentTransactions,
+    );
   }
 
   @Get('website-sync')
@@ -335,6 +474,9 @@ export class AppController {
       throw new NotFoundException(`Order '${id}' not found`);
     }
     const response = this.orderDetails.present(data);
+    const transactions = await this.orderRepository.getOrderPaymentTransactions([data.order.id]);
+    const transactionId = cardTransactionId(transactions.get(data.order.id));
+    response.transaction_id = transactionId || response.transaction_id || '';
     if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return response;
     const refunds = await this.orderRepository.getOrderRefunds(data.order.id);
     return { ...response, refunds };
@@ -359,7 +501,20 @@ export class AppController {
   }
 
   private normalizeCreateOrder(body: any, storeHeader?: string, merchantHeader?: string, deviceHeader?: string) {
-    const metadata = Array.isArray(body?.meta_data) ? body.meta_data : [];
+    const metadata = Array.isArray(body?.meta_data) ? [...body.meta_data] : [];
+    const metadataValue = (...keys: string[]) => metadata.find((entry: any) => keys.includes(String(entry?.key || '')))?.value;
+    const payLaterUserId = body?.pay_later_user_id ?? body?.payLaterUserId
+      ?? metadataValue('_pay_later_user_id', '_Pay_later_user_id');
+    const payLaterFlag = body?.pay_later ?? body?.payLater ?? body?.is_pay_later
+      ?? metadataValue('_pay_later');
+    if (payLaterFlag !== undefined && payLaterFlag !== null
+      && !metadata.some((entry: any) => entry?.key === '_pay_later')) {
+      metadata.push({ key: '_pay_later', value: payLaterFlag });
+    }
+    if (payLaterUserId !== undefined && payLaterUserId !== null && String(payLaterUserId).trim()
+      && !metadata.some((entry: any) => entry?.key === '_pay_later_user_id')) {
+      metadata.push({ key: '_pay_later_user_id', value: String(payLaterUserId).trim() });
+    }
     const metaValue = (key: string) => metadata.find((entry: any) => entry?.key === key)?.value;
     const sourceItems = Array.isArray(body?.line_items) ? body.line_items : body?.items;
     const items = Array.isArray(sourceItems) ? sourceItems.map((item: any) => {
@@ -400,9 +555,11 @@ export class AppController {
     // completed create request is persisted as completed and can trigger the
     // loyalty completion hook.
     const status = String(normalizedStatus || '').trim().toLowerCase().replace(/^wc-/, '').replace(/-/g, '_');
-    const requestPayload = completedFinancialMovement && paymentsCompleted
-      ? { ...body, status: normalizedStatus }
-      : body;
+    const requestPayload = {
+      ...body,
+      ...(completedFinancialMovement && paymentsCompleted ? { status: normalizedStatus } : {}),
+      ...(metadata.length ? { meta_data: metadata } : {}),
+    };
     const method = String(body?.payment_method || body?.paymentMethod || 'CASH').toUpperCase();
     return {
       ...body,
@@ -426,8 +583,8 @@ export class AppController {
       discountAmount: Number(body?.discountAmount ?? 0),
       tipAmount: Number(body?.tipAmount ?? 0),
       totalAmount: body?.total !== undefined ? Number(body.total) : undefined,
-      customerName: body?.customerName || 'Walk-in Customer',
-      customerPhone: body?.customerPhone || '',
+      customerName: body?.customer_name || body?.customerName || 'Walk-in Customer',
+      customerPhone: body?.customer_phone || body?.customerPhone || '',
       orderType: body?.orderType || OrderType.IN_STORE_POS,
       paymentMethod: method.includes('CARD') ? PaymentMethod.CARD
         : method.includes('UPI') ? PaymentMethod.UPI

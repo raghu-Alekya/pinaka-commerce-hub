@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 /**
  * Disk layout for merchant files.
@@ -118,6 +119,48 @@ export class FileStorageService implements OnModuleInit {
   private imageFileName(filename: string): string | null {
     const file = String(filename ?? '');
     return /^[0-9a-f-]{36}\.(png|jpe?g|webp)$/i.test(file) ? file : null;
+  }
+
+  async saveStoreModuleImage(
+    merchantLabel: string,
+    storeName: string,
+    imageFor: string,
+    originalExtension: string,
+    contents: Buffer,
+  ): Promise<string> {
+    const allowedPurposes = [
+      'product',
+      'category',
+      'brand',
+      'tag',
+      'fastkey',
+      'other',
+    ];
+
+    if (!allowedPurposes.includes(imageFor)) {
+      throw new BadRequestException('Invalid image purpose');
+    }
+
+    const extension = originalExtension.toLowerCase();
+
+    if (!['.png', '.jpg', '.jpeg', '.webp'].includes(extension)) {
+      throw new BadRequestException('Unsupported image format');
+    }
+
+    const filename = `${randomUUID()}${extension}`;
+
+    // uploads/{merchantName}/{storeName}/images/{imageFor}
+    const storeImagesFolder = await this.ensureStoreImagesFolder(
+      merchantLabel,
+      storeName,
+    );
+
+    const directory = join(storeImagesFolder, `${imageFor}s`);
+
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, filename), contents);
+
+    return `/uploads/${encodePathSegment(this.folderName(merchantLabel))}/${encodePathSegment(this.folderName(storeName))}/images/${imageFor}s/${encodePathSegment(filename)}`;
   }
 }
 

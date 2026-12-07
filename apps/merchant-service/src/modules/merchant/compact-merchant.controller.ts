@@ -116,6 +116,24 @@ export class CompactMerchantController {
     @Inject(FileStorageService) private readonly files: FileStorageService,
   ) {}
 
+  private async syncOrderOutAccount(merchant_id: string): Promise<void> {
+    const port = process.env.CONNECTOR_SERVICE_PORT || '3001';
+    const url = `http://127.0.0.1:${port}/connectors/api/v1/orderout/merchants/${encodeURIComponent(merchant_id)}/account`;
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        console.error(`[OrderOut account sync] merchant ${merchant_id} failed ${response.status}: ${body}`);
+      }
+    } catch (error) {
+      console.error(`[OrderOut account sync] merchant ${merchant_id} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private async hashMerchantPassword(value: unknown): Promise<string> {
     const salt = randomBytes(16);
     const digest = await promisify(scrypt)(value as string, salt, 64) as Buffer;
@@ -726,6 +744,8 @@ export class CompactMerchantController {
           'merchant',
       ),
     );
+
+    await this.syncOrderOutAccount(savedId);
     return { success: true, ...(await this.getRecord(savedId)) };
   }
 
@@ -1259,6 +1279,7 @@ export class CompactMerchantController {
         throw new ConflictException('Merchant email already exists');
       throw error;
     }
+    await this.syncOrderOutAccount(id);
     return { success: true, ...(await this.getRecord(id)) };
   }
 

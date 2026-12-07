@@ -116,6 +116,9 @@ export class StoreOrderEntity {
   @Column({ name: 'tax_lines', type: 'jsonb', default: () => "'[]'" })
   taxLines!: unknown[];
 
+  @Column({ name: 'orderout_order_payload', type: 'jsonb', nullable: true })
+  orderoutOrderPayload?: Record<string, unknown> | null;
+
   @Column({ type: 'jsonb', default: () => "'[]'" })
   payments!: unknown[];
 

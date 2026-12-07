@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Injectable, OnApplicationShutdown, OnModuleInit, ServiceUnavailableException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Injectable, OnApplicationShutdown, OnModuleInit, ServiceUnavailableException, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager, In, QueryFailedError, Repository } from 'typeorm';
 import Redis from 'ioredis';
@@ -36,6 +36,11 @@ import {
   sumLineTotals,
   taxUnitsForMinor,
 } from './calculations/store-order.calculations';
+import {
+  groupOrderPaymentTransactions,
+  type CardPaymentTransactionRow,
+  type OrderPaymentTransaction,
+} from './responses/order-payment-transactions';
 
 const CARD_PAYMENT_METHODS = new Set(['card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card']);
 const EBT_PAYMENT_METHODS = new Set(['ebt', 'pos-ebt', 'ebt-card']);
@@ -241,7 +246,19 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       if (!stores.length) {
         throw new BadRequestException(`Store '${orderData.storeId}' was not found`);
       }
-      orderData.merchantId = orderData.merchantId || stores[0].merchant_id;
+      const storeMerchantId = String(stores[0].merchant_id || '');
+      if (orderData.authorizedStoreId
+        && String(orderData.authorizedStoreId).toLowerCase() !== String(stores[0].id).toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      if (orderData.authorizedMerchantId
+        && String(orderData.authorizedMerchantId).toLowerCase() !== storeMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      if (orderData.merchantId && String(orderData.merchantId).toLowerCase() !== storeMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Merchant does not own the requested store');
+      }
+      orderData.merchantId = storeMerchantId;
       orderData.currency = stores[0].currency || 'USD';
       orderData.timezone = stores[0].timezone || 'UTC';
     }
@@ -437,6 +454,23 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
+  async findStoreOrderByClientOrderId(storeId: string, clientOrderId: string): Promise<StoreOrderEntity | null> {
+    if (!this.isDbConnected || !this.storeOrderRepo || !clientOrderId) return null;
+    return this.storeOrderRepo.findOne({ where: { storeId, clientOrderId } });
+  }
+
+  async saveOrderOutPayload(orderId: string, payload: Record<string, unknown>, keepExisting = false): Promise<void> {
+    if (!this.isDbConnected || !this.dataSource) {
+      throw new ServiceUnavailableException('Order database is unavailable; the OrderOut payload was not saved');
+    }
+    await this.dataSource.query(
+      `UPDATE public.store_orders
+          SET orderout_order_payload = ${keepExisting ? 'COALESCE(orderout_order_payload, $2::jsonb)' : '$2::jsonb'}
+        WHERE order_id = $1::uuid`,
+      [orderId, JSON.stringify(payload)],
+    );
+  }
+
   private async findDuplicateClientOrder(
     storeId: string,
     clientOrderId: string,
@@ -493,7 +527,8 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     const discountTotal = orderData.saleCalculated
       ? Number(orderData.discountAmount || 0)
       : calculateDiscountTotal(lineItems, couponLines, feeLines);
-    const payLaterUserId = metaText('_pay_later_user_id');
+    const payLaterUserId = metaText('_pay_later_user_id', '_Pay_later_user_id');
+    const payLaterValue = metadata.find((entry: any) => entry?.key === '_pay_later')?.value;
     return {
       id: randomUUID(),
       orderId,
@@ -521,7 +556,8 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       paymentMethodTitle: sourcePayload?.payment_method_title || undefined,
       setPaid: Boolean(sourcePayload?.set_paid),
       status: String(sourcePayload?.status || orderData.orderStatus || 'processing').toLowerCase(),
-      payLater: Boolean(metadata.find((entry: any) => entry?.key === '_pay_later')?.value),
+      payLater: payLaterValue === true || payLaterValue === 1
+        || ['true', '1'].includes(String(payLaterValue ?? '').trim().toLowerCase()),
       payLaterUserId,
       subtotal: sumLineSubtotals(lineItems),
       discountTotal,
@@ -898,7 +934,9 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
           })();
     const payments = submittedPayments.length
       ? submittedPayments
-      : [{
+      : storeOrder.payLater
+        ? []
+        : [{
           method: sourcePayload?.payment_method || orderData?.paymentMethod || order.paymentMethod,
           method_title: sourcePayload?.payment_method_title || orderData?.paymentMethodTitle,
           amount: sourcePayload?.amount_paid ?? sourcePayload?.total ?? orderData?.totalAmount ?? order.totalAmount,
@@ -1644,6 +1682,10 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     await this.dataSource.query(`
       ALTER TABLE public.store_orders
         ADD COLUMN IF NOT EXISTS meta_data jsonb NOT NULL DEFAULT '[]'::jsonb;
+    `);
+    await this.dataSource.query(`
+      ALTER TABLE public.store_orders
+        ADD COLUMN IF NOT EXISTS orderout_order_payload jsonb
     `);
     await this.consolidateDuplicateTables();
     await this.dataSource.query(`
@@ -2850,6 +2892,420 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
+  private payLaterDateRange(filters: { quickFilter?: string; fromDate?: string; toDate?: string }): [string?, string?] {
+    const quick = String(filters.quickFilter || '').trim().toLowerCase();
+    const from = String(filters.fromDate || '').trim();
+    const to = String(filters.toDate || '').trim();
+    if (quick && !['select', 'all', 'today', 'daily', 'weekly', 'monthly'].includes(quick)) {
+      throw new BadRequestException('quickFilter must be all, today, daily, weekly, or monthly');
+    }
+    if (quick && !['select', 'all'].includes(quick) && (from || to)) {
+      throw new BadRequestException('Choose a quick filter or a date range, not both');
+    }
+    const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(Date.parse(`${value}T00:00:00Z`));
+    if (from && !validDate(from)) throw new BadRequestException('fromDate must use YYYY-MM-DD');
+    if (to && !validDate(to)) throw new BadRequestException('toDate must use YYYY-MM-DD');
+    let start = from || undefined;
+    let end = to || undefined;
+    const today = new Date().toISOString().slice(0, 10);
+    if (quick === 'today' || quick === 'daily') start = end = today;
+    if (quick === 'weekly') {
+      const date = new Date(`${today}T00:00:00Z`);
+      const offset = (date.getUTCDay() + 6) % 7;
+      date.setUTCDate(date.getUTCDate() - offset);
+      start = date.toISOString().slice(0, 10);
+      end = today;
+    }
+    if (quick === 'monthly') {
+      start = `${today.slice(0, 7)}-01`;
+      end = today;
+    }
+    if (start && end && start > end) throw new BadRequestException('fromDate must not be after toDate');
+    return [start, end];
+  }
+
+  private payLaterDateSql(start: string | undefined, end: string | undefined, startParam: number): { sql: string; params: string[] } {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (start) {
+      clauses.push(`sale.created_at >= $${startParam + params.length}::date`);
+      params.push(start);
+    }
+    if (end) {
+      clauses.push(`sale.created_at < ($${startParam + params.length}::date + interval '1 day')`);
+      params.push(end);
+    }
+    return { sql: clauses.length ? ` AND ${clauses.join(' AND ')}` : '', params };
+  }
+
+  async listPayLaterCustomers(storeId: string) {
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    const rows = await this.dataSource.query(
+      `SELECT sale.pay_later_user_id AS id,
+              COALESCE(MAX(NULLIF(sale.customer_name, '')), 'Customer ' || sale.pay_later_user_id) AS name,
+              MAX(NULLIF(sale.customer_phone, '')) AS phone,
+              MAX(NULLIF(COALESCE(sale.request_payload->'billing'->>'email', sale.request_payload->'billing_address'->>'email'), '')) AS email,
+              COUNT(*)::int AS total_orders,
+              ROUND(SUM(COALESCE(NULLIF(sale.grand_total, 0), sale.total)), 2)::text AS order_total,
+              ROUND(SUM(COALESCE(paid.total_paid, 0)), 2)::text AS total_paid,
+              ROUND(SUM(GREATEST(0, COALESCE(NULLIF(sale.grand_total, 0), sale.total) - COALESCE(paid.total_paid, 0))), 2)::text AS balance_amount
+         FROM public.store_orders AS sale
+         LEFT JOIN LATERAL (
+           SELECT SUM(payment.amount) AS total_paid
+             FROM public.store_pos_payments AS payment
+            WHERE payment.order_id = sale.order_id
+              AND payment.entry_type = 'payment'
+              AND payment.is_void = false
+              AND payment.deleted_at IS NULL
+              AND lower(COALESCE(payment.status, 'completed')) NOT IN ('failed', 'cancelled', 'migrated')
+         ) AS paid ON true
+        WHERE sale.store_id = $1::uuid
+          AND sale.pay_later = true
+          AND NULLIF(btrim(sale.pay_later_user_id), '') IS NOT NULL
+        GROUP BY sale.pay_later_user_id
+        ORDER BY MAX(NULLIF(sale.customer_name, '')) ASC NULLS LAST, sale.pay_later_user_id ASC`,
+      [storeId],
+    );
+    for (const row of rows) row.customer_type = 'paylater';
+    const taggedCustomers = await this.dataSource.query(
+      `SELECT customer.id, customer.name, customer.mobile AS phone, customer.email
+         FROM public.store_customers AS customer
+         JOIN public.store_customer_meta_data AS tag
+           ON tag.customer_id = customer.id
+          AND tag.meta_key = 'paylater'
+          AND tag.meta_value #>> '{}' = '1'
+        WHERE customer.store_id = $1::uuid
+          AND customer.customer_role = 'paylater_user'
+        ORDER BY customer.name ASC, customer.id ASC`,
+      [storeId],
+    );
+    const listedIds = new Set(rows.map((row: { id: string }) => String(row.id)));
+    const listedEmails = new Set(rows.map((row: { email?: string | null }) => String(row.email || '').trim().toLowerCase()).filter(Boolean));
+    const listedPhones = new Set(rows.map((row: { phone?: string | null }) => String(row.phone || '').replace(/\D/g, '')).filter(Boolean));
+    for (const customer of taggedCustomers) {
+      const email = String(customer.email || '').trim().toLowerCase();
+      const phone = String(customer.phone || '').replace(/\D/g, '');
+      if (listedIds.has(String(customer.id)) || (email && listedEmails.has(email)) || (phone && listedPhones.has(phone))) continue;
+      rows.push({
+        id: customer.id,
+        customer_type: 'paylater',
+        name: customer.name,
+        phone: customer.phone,
+        email: customer.email,
+        total_orders: 0,
+        order_total: '0.00',
+        total_paid: '0.00',
+        balance_amount: '0.00',
+      });
+      if (email) listedEmails.add(email);
+      if (phone) listedPhones.add(phone);
+    }
+    return rows;
+  }
+
+  async assertPayLaterStoreAccess(storeId: string, merchantId?: string, scopedStoreId?: string): Promise<void> {
+    if (scopedStoreId && scopedStoreId !== storeId) throw new ForbiddenException('This token is not scoped to the requested store');
+    if (!merchantId) return;
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    const rows = await this.dataSource.query(
+      `SELECT id FROM public.stores WHERE id = $1::uuid AND merchant_id = $2::uuid LIMIT 1`,
+      [storeId, merchantId],
+    );
+    if (!rows.length) throw new ForbiddenException('This token cannot access the requested store');
+  }
+
+  async getPayLaterCustomerSummary(
+    storeId: string,
+    customerId: string,
+    filters: { quickFilter?: string; fromDate?: string; toDate?: string },
+  ) {
+    const [start, end] = this.payLaterDateRange(filters);
+    const orders: Array<Record<string, any>> = await this.listPayLaterCustomerOrders(storeId, customerId, start, end);
+    const customerOrders: Array<Record<string, any>> = orders.length
+      ? orders
+      : await this.listPayLaterCustomerOrders(storeId, customerId);
+    if (!customerOrders.length) throw new NotFoundException('Pay-later customer not found for this store');
+    const first = customerOrders[0];
+    const orderTotal = orders.reduce((sum, row) => sum + Number(row.total || 0), 0);
+    const totalPaid = orders.reduce((sum, row) => sum + Number(row.total_paid || 0), 0);
+    return {
+      success: true,
+      customer: { id: customerId, name: first.customer_name, phone: first.customer_phone, email: first.email },
+      summary: {
+        total_orders: orders.length,
+        order_total: orderTotal,
+        total_paid: totalPaid,
+        balance_amount: Math.max(0, orderTotal - totalPaid),
+      },
+      orders,
+    };
+  }
+
+  private async listPayLaterCustomerOrders(storeId: string, customerId: string, start?: string, end?: string) {
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    const date = this.payLaterDateSql(start, end, 3);
+    return this.dataSource.query(
+      `SELECT sale.order_id AS id,
+              sale.order_number,
+              sale.pay_later_user_id AS customer_id,
+              sale.customer_name,
+              sale.customer_phone,
+              COALESCE(sale.request_payload->'billing'->>'email', sale.request_payload->'billing_address'->>'email') AS email,
+              sale.created_at,
+              CASE WHEN upper(COALESCE(sale.payment_status, '')) = 'PAID' THEN sale.status ELSE 'pending payment' END AS status,
+              COALESCE(NULLIF(sale.grand_total, 0), sale.total)::text AS total,
+              COALESCE(paid.total_paid, 0)::text AS total_paid,
+              GREATEST(0, COALESCE(NULLIF(sale.grand_total, 0), sale.total) - COALESCE(paid.total_paid, 0))::text AS balance_amount,
+              sale.currency
+         FROM public.store_orders AS sale
+         LEFT JOIN LATERAL (
+           SELECT SUM(payment.amount) AS total_paid
+             FROM public.store_pos_payments AS payment
+            WHERE payment.order_id = sale.order_id
+              AND payment.entry_type = 'payment'
+              AND payment.is_void = false
+              AND payment.deleted_at IS NULL
+              AND lower(COALESCE(payment.status, 'completed')) NOT IN ('failed', 'cancelled', 'migrated')
+         ) AS paid ON true
+        WHERE sale.store_id = $1::uuid
+          AND sale.pay_later = true
+          AND sale.pay_later_user_id = $2
+          ${date.sql}
+        ORDER BY sale.created_at DESC, sale.order_number DESC`,
+      [storeId, customerId, ...date.params],
+    );
+  }
+
+  async getPayLaterOrderDetails(storeId: string, customerId: string, orderId: string) {
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    const rows = await this.dataSource.query(
+      `SELECT sale.order_id AS id, sale.order_number, sale.store_id, sale.merchant_id,
+              sale.pay_later_user_id AS customer_id, sale.customer_name, sale.customer_phone,
+              COALESCE(sale.request_payload->'billing'->>'email', sale.request_payload->'billing_address'->>'email') AS email,
+              sale.status, sale.payment_status, sale.order_status, sale.created_at, sale.currency,
+              COALESCE(NULLIF(sale.grand_total, 0), sale.total)::text AS total,
+              COALESCE(sale.line_items, '[]'::jsonb) AS items,
+              COALESCE(paid.total_paid, 0)::text AS total_paid,
+              GREATEST(0, COALESCE(NULLIF(sale.grand_total, 0), sale.total) - COALESCE(paid.total_paid, 0))::text AS balance_amount
+         FROM public.store_orders AS sale
+         LEFT JOIN LATERAL (
+           SELECT SUM(payment.amount) AS total_paid
+             FROM public.store_pos_payments AS payment
+            WHERE payment.order_id = sale.order_id
+              AND payment.entry_type = 'payment'
+              AND payment.is_void = false
+              AND payment.deleted_at IS NULL
+              AND lower(COALESCE(payment.status, 'completed')) NOT IN ('failed', 'cancelled', 'migrated')
+         ) AS paid ON true
+        WHERE sale.store_id = $1::uuid AND sale.order_id = $2::uuid
+          AND sale.pay_later = true AND sale.pay_later_user_id = $3
+        LIMIT 1`,
+      [storeId, orderId, customerId],
+    );
+    const order = rows[0];
+    if (!order) throw new NotFoundException('Pay-later order not found for this customer and store');
+    const paymentHistory = await this.dataSource.query(
+      `SELECT payment.id AS payment_id, payment.payment_at, payment.payment_method,
+              COALESCE(NULLIF(payment.payment_method_title, ''), payment.payment_method) AS method,
+              payment.amount::text AS amount, payment.status, payment.is_void,
+              payment.user_id AS received_by, payment.metadata,
+              (payment.metadata->>'source' = 'pay_later_tickets') AS can_void
+         FROM public.store_pos_payments AS payment
+        WHERE payment.order_id = $1::uuid AND payment.entry_type = 'payment'
+          AND payment.deleted_at IS NULL
+        ORDER BY payment.payment_at ASC, payment.created_at ASC`,
+      [orderId],
+    );
+    return {
+      success: true,
+      order,
+      items: Array.isArray(order.items) ? order.items : [],
+      payment_summary: {
+        order_total: Number(order.total),
+        total_paid: Number(order.total_paid),
+        balance: Number(order.balance_amount),
+      },
+      payment_history: paymentHistory,
+    };
+  }
+
+  async receivePayLaterPayment(storeId: string, orderId: string, amount: number, method: string, actor: string) {
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    const normalizedMethod = method.replace(/\s+/g, '_');
+    const methodTitle = method === 'bank_transfer' ? 'Bank Transfer' : method.charAt(0).toUpperCase() + method.slice(1);
+    const paymentId = await this.dataSource.transaction(async (manager) => {
+      const orders = await manager.query(
+        `SELECT sale.order_id, sale.merchant_id, sale.store_id, sale.pay_later_user_id,
+                COALESCE(NULLIF(sale.grand_total, 0), sale.total)::numeric AS payable,
+                sale.currency, sale.order_status, sale.status, sale.payment_status
+           FROM public.store_orders AS sale
+          WHERE sale.store_id = $1::uuid AND sale.order_id = $2::uuid AND sale.pay_later = true
+          FOR UPDATE`,
+        [storeId, orderId],
+      );
+      const order = orders[0];
+      if (!order) throw new NotFoundException('Pay-later order not found for this store');
+      if (String(order.order_status).toUpperCase() === 'CANCELLED') throw new ConflictException('Cancelled orders cannot receive payments');
+      const totals = await manager.query(
+        `SELECT COALESCE(SUM(payment.amount), 0)::numeric AS total_paid
+           FROM public.store_pos_payments AS payment
+          WHERE payment.order_id = $1::uuid AND payment.entry_type = 'payment'
+            AND payment.is_void = false AND payment.deleted_at IS NULL
+            AND lower(COALESCE(payment.status, 'completed')) NOT IN ('failed', 'cancelled', 'migrated')`,
+        [orderId],
+      );
+      const paid = Number(totals[0]?.total_paid || 0);
+      const payable = Number(order.payable || 0);
+      const balance = Math.max(0, payable - paid);
+      const roundedAmount = Math.round((amount + Number.EPSILON) * 100) / 100;
+      if (roundedAmount - balance > 0.005) throw new BadRequestException(`Payment exceeds the remaining balance of ${balance.toFixed(2)}`);
+      const remaining = Math.max(0, Math.round((balance - roundedAmount + Number.EPSILON) * 100) / 100);
+      const metadata = JSON.stringify({
+        source: 'pay_later_tickets',
+        payment_category: 'paylater_payment',
+        is_pay_later_payment: true,
+        received_by: actor,
+      });
+      const inserted = await manager.query(
+        `INSERT INTO public.store_pos_payments (
+           order_id, merchant_id, store_id, local_id, client_order_id, device_id,
+           shift_id, user_id, payment_type, payment_method, payment_method_title,
+           amount, order_total, remaining, refundable_remaining, change_amount, refund_amount,
+           currency, status, entry_type, is_void, payment_at, metadata
+         )
+         SELECT $1::uuid, $2::uuid, $3::uuid, 'tickets:' || gen_random_uuid()::text, sale.client_order_id,
+                sale.device_id, sale.shift_id, $4, 'pos_payment'::public.store_pos_payment_type,
+                $5, $6, $7::numeric, $8::numeric, $9::numeric, $7::numeric, 0, 0,
+                sale.currency, 'completed', 'payment', false, now(), $10::jsonb
+           FROM public.store_orders AS sale
+          WHERE sale.order_id = $1::uuid
+         RETURNING id::text AS id`,
+        [orderId, order.merchant_id, storeId, actor.slice(0, 150), normalizedMethod, methodTitle,
+          roundedAmount, payable, remaining, metadata],
+      );
+      const savedPaymentId = inserted[0]?.id;
+      if (!savedPaymentId) throw new ServiceUnavailableException('Payment record was not saved');
+      const newPaid = paid + roundedAmount;
+      const complete = newPaid + 0.005 >= payable;
+      const nextStatus = complete ? 'completed' : 'pending';
+      const nextPaymentStatus = complete ? 'PAID' : 'PENDING';
+      const nextOrderStatus = complete ? 'COMPLETED' : order.order_status;
+      const history = JSON.stringify([{
+        id: `HST-${randomUUID()}`,
+        orderId,
+        fromStatus: order.order_status || order.status || '',
+        toStatus: nextOrderStatus,
+        changedBy: actor,
+        reason: complete ? 'Pay-later balance paid from Tickets' : 'Partial pay-later payment received from Tickets',
+        createdAt: new Date().toISOString(),
+      }]);
+      await manager.query(
+        `UPDATE public.store_orders
+            SET status = $2::text::varchar,
+                payment_status = $3,
+                set_paid = $4,
+                order_status = $5,
+                request_payload = CASE
+                  WHEN jsonb_typeof(request_payload) = 'object'
+                    THEN jsonb_set(request_payload, '{status}', to_jsonb($2::text), true)
+                  ELSE request_payload
+                END,
+                status_history = CASE WHEN jsonb_typeof(status_history) = 'array' THEN status_history ELSE '[]'::jsonb END || $6::jsonb,
+                updated_at = now()
+          WHERE order_id = $1::uuid`,
+        [orderId, nextStatus, nextPaymentStatus, complete, nextOrderStatus, history],
+      );
+      await manager.query(
+        `UPDATE public.store_pos_payments
+            SET remaining = $2::numeric, updated_at = now()
+          WHERE order_id = $1::uuid AND entry_type = 'payment' AND deleted_at IS NULL AND is_void = false`,
+        [orderId, remaining],
+      );
+      return savedPaymentId;
+    });
+    const customerId = await this.getPayLaterCustomerId(storeId, orderId);
+    const details = await this.getPayLaterOrderDetails(storeId, customerId, orderId);
+    return { ...details, payment_id: paymentId };
+  }
+
+  private async getPayLaterCustomerId(storeId: string, orderId: string): Promise<string> {
+    const rows = await this.dataSource!.query(
+      `SELECT pay_later_user_id FROM public.store_orders WHERE store_id = $1::uuid AND order_id = $2::uuid AND pay_later = true LIMIT 1`,
+      [storeId, orderId],
+    );
+    if (!rows[0]?.pay_later_user_id) throw new NotFoundException('Pay-later order not found for this store');
+    return String(rows[0].pay_later_user_id);
+  }
+
+  async voidPayLaterPayment(storeId: string, orderId: string, paymentId: string, actor: string) {
+    if (!this.isDbConnected || !this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    await this.dataSource.transaction(async (manager) => {
+      const orders = await manager.query(
+        `SELECT order_id, order_status, status FROM public.store_orders
+          WHERE store_id = $1::uuid AND order_id = $2::uuid AND pay_later = true FOR UPDATE`,
+        [storeId, orderId],
+      );
+      const order = orders[0];
+      if (!order) throw new NotFoundException('Pay-later order not found for this store');
+      const result = await manager.query(
+        `UPDATE public.store_pos_payments
+            SET is_void = true, status = 'cancelled', deleted_at = now(), updated_at = now(),
+                metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('voided_by', $3::text, 'voided_at', now())
+          WHERE id = $1::uuid AND order_id = $2::uuid AND entry_type = 'payment'
+            AND is_void = false AND deleted_at IS NULL
+            AND metadata->>'source' = 'pay_later_tickets'
+          RETURNING id`,
+        [paymentId, orderId, actor],
+      );
+      if (!result.length) throw new NotFoundException('Active payment not found for this order');
+      const totals = await manager.query(
+        `SELECT COALESCE(NULLIF(sale.grand_total, 0), sale.total)::numeric AS payable,
+                COALESCE(SUM(payment.amount) FILTER (
+                  WHERE payment.entry_type = 'payment' AND payment.is_void = false AND payment.deleted_at IS NULL
+                    AND lower(COALESCE(payment.status, 'completed')) NOT IN ('failed', 'cancelled', 'migrated')
+                ), 0)::numeric AS total_paid
+           FROM public.store_orders AS sale
+           LEFT JOIN public.store_pos_payments AS payment ON payment.order_id = sale.order_id
+          WHERE sale.order_id = $1::uuid GROUP BY sale.order_id`,
+        [orderId],
+      );
+      const payable = Number(totals[0]?.payable || 0);
+      const paid = Number(totals[0]?.total_paid || 0);
+      const remaining = Math.max(0, Math.round((payable - paid + Number.EPSILON) * 100) / 100);
+      const complete = remaining <= 0.005;
+      const nextStatus = complete ? 'completed' : 'pending';
+      const nextPaymentStatus = complete ? 'PAID' : 'PENDING';
+      const history = JSON.stringify([{
+        id: `HST-${randomUUID()}`,
+        orderId,
+        fromStatus: order.order_status || order.status || '',
+        toStatus: order.order_status || order.status || '',
+        changedBy: actor,
+        reason: 'Pay-later payment voided from Tickets',
+        createdAt: new Date().toISOString(),
+      }]);
+      await manager.query(
+        `UPDATE public.store_orders
+            SET status = $2::text::varchar, payment_status = $3, set_paid = $4,
+                request_payload = CASE
+                  WHEN jsonb_typeof(request_payload) = 'object' THEN jsonb_set(request_payload, '{status}', to_jsonb($2::text), true)
+                  ELSE request_payload END,
+                status_history = CASE WHEN jsonb_typeof(status_history) = 'array' THEN status_history ELSE '[]'::jsonb END || $5::jsonb,
+                updated_at = now()
+          WHERE order_id = $1::uuid`,
+        [orderId, nextStatus, nextPaymentStatus, complete, history],
+      );
+      await manager.query(
+        `UPDATE public.store_pos_payments
+            SET remaining = $2::numeric, updated_at = now()
+          WHERE order_id = $1::uuid AND entry_type = 'payment' AND deleted_at IS NULL AND is_void = false`,
+        [orderId, remaining],
+      );
+    });
+    const customerId = await this.getPayLaterCustomerId(storeId, orderId);
+    return this.getPayLaterOrderDetails(storeId, customerId, orderId);
+  }
+
   async getRefundAmountContext(clientOrderId: string, merchantId: string, storeId: string) {
     if (!this.isDbConnected || !this.dataSource) {
       throw new ServiceUnavailableException('Order database is unavailable');
@@ -3948,5 +4404,40 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         await this.redisClient.set(`stock:${storeId}:${productId}`, String(quantityAvailable), 'EX', 86400);
       } catch {}
     }
+  }
+
+  async getOrderPaymentTransactions(orderIds: string[]): Promise<Map<string, OrderPaymentTransaction[]>> {
+    const ids = [...new Set(orderIds.map((id) => String(id || '').trim()).filter((id) => this.isUuid(id)))];
+    if (!ids.length || !this.isDbConnected || !this.dataSource) return new Map();
+    const rows = await this.dataSource.query(
+      `SELECT payment.id::text AS id,
+              payment.order_id::text AS order_id,
+              payment.provider,
+              payment.provider_transaction_id,
+              payment.payment_method,
+              payment.payment_method_title,
+              payment.amount::text AS amount,
+              payment.currency,
+              payment.status,
+              payment.is_void,
+              payment.refund_amount::text AS refund_amount,
+              payment.refundable_remaining::text AS refundable_remaining,
+              payment.payment_at,
+              payment.metadata->>'voided_amount' AS voided_amount,
+              payment.payment_gateway_response
+        FROM public.store_pos_payments AS payment
+        WHERE payment.order_id = ANY($1::uuid[])
+          AND payment.deleted_at IS NULL
+          AND payment.entry_type = 'payment'
+          AND (
+            lower(replace(replace(payment.payment_method, '_', '-'), ' ', '-'))
+              IN ('card', 'pos-card', 'credit', 'debit', 'credit-card', 'debit-card', 'cardpayment', 'card-payment')
+            OR lower(replace(replace(COALESCE(payment.payment_method_title, ''), '_', '-'), ' ', '-'))
+              IN ('card', 'card-payment', 'cardpayment', 'credit-card', 'debit-card')
+          )
+        ORDER BY payment.payment_at ASC, payment.created_at ASC`,
+      [ids],
+    ) as CardPaymentTransactionRow[];
+    return groupOrderPaymentTransactions(rows);
   }
 }

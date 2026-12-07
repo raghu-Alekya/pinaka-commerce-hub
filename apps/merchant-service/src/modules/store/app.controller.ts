@@ -48,6 +48,24 @@ export class AppController {
     return this.merchantRepository.acknowledgeProductDataChanges(body?.device_id ?? body?.deviceCode ?? body?.device_code, body?.last_sync_version, body?.merchant_id, body?.store_id, request.user);
   }
 
+  private async syncOrderOutStore(merchant_id: string, store_id: string): Promise<void> {
+    const port = process.env.CONNECTOR_SERVICE_PORT || '3001';
+    const url = `http://127.0.0.1:${port}/connectors/api/v1/orderout/merchants/${encodeURIComponent(merchant_id)}/stores/${encodeURIComponent(store_id)}/restaurant`;
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { accept: 'application/json' },
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        console.error(`[OrderOut store sync] store ${store_id} failed ${response.status}: ${body}`);
+      }
+    } catch (error) {
+      console.error(`[OrderOut store sync] store ${store_id} failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
   private toBusinessType(value?: string): BusinessType {
     return value?.toUpperCase() === 'RESTAURANT' ? BusinessType.RESTAURANT : BusinessType.RETAIL;
   }
@@ -1278,6 +1296,76 @@ export class AppController {
     return this.merchantRepository.getStoreProductsByCategoryId(store.id, categoryId);
   }
 
+  private async dynamicPricingStore(storeId: string, request: { user?: { merchantId?: string; storeId?: string; accountType?: string; role?: string } }) {
+    const store = await this.merchantRepository.getStoreById(storeId);
+    if (!store) throw new NotFoundException('Store not found');
+    const actor = request.user;
+    if (!actor) throw new ForbiddenException('Store access denied');
+    if (actor.accountType === 'merchant' || actor.accountType === 'employee' || actor.merchantId) {
+      if (!actor.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+        throw new ForbiddenException('Store access denied');
+      }
+      if (actor.storeId && actor.storeId !== store.id && actor.storeId !== store.storeCode) {
+        throw new ForbiddenException('Store access denied');
+      }
+    } else if (!['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(String(actor.role || '').toUpperCase())) {
+      throw new ForbiddenException('Store access denied');
+    }
+    return store;
+  }
+
+  @Get('store/:storeId/dynamic-pricing')
+  @RequireAuth()
+  async listDynamicPricing(@Param('storeId') storeId: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.listDynamicPricing(storeId);
+  }
+
+  @Get('store/:storeId/dynamic-pricing/products')
+  @RequireAuth()
+  async searchDynamicPricingProducts(@Param('storeId') storeId: string, @Query('search') search: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.searchDynamicPricingProducts(storeId, search ?? '');
+  }
+
+  @Get('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async getDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Req() request: { user?: { merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    const record = await this.merchantRepository.getDynamicPricing(storeId, id);
+    if (!record) throw new NotFoundException('Dynamic pricing setup not found');
+    return record;
+  }
+
+  @Post('store/:storeId/dynamic-pricing')
+  @RequireAuth()
+  async createDynamicPricing(@Param('storeId') storeId: string, @Body() body: { category_id?: string; product_id?: string; json_data?: unknown }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.saveDynamicPricing(storeId, null, body, request.user?.id);
+  }
+
+  @Put('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async updateDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Body() body: { category_id?: string; product_id?: string; json_data?: unknown }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.saveDynamicPricing(storeId, id, body, request.user?.id);
+  }
+
+  @Delete('store/:storeId/dynamic-pricing/:id')
+  @RequireAuth()
+  async removeDynamicPricing(@Param('storeId') storeId: string, @Param('id') id: string, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    return this.merchantRepository.deleteDynamicPricing(storeId, id, request.user?.id);
+  }
+
+  @Patch('store/:storeId/dynamic-pricing/:id/status')
+  @RequireAuth()
+  async setDynamicPricingStatus(@Param('storeId') storeId: string, @Param('id') id: string, @Body() body: { active?: boolean }, @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string } }) {
+    await this.dynamicPricingStore(storeId, request);
+    if (typeof body?.active !== 'boolean') throw new BadRequestException('active must be a boolean');
+    return this.merchantRepository.setDynamicPricingStatus(storeId, id, body.active, request.user?.id);
+  }
+
   @Get('stores/:storeId/configuration')
   async getStoreConfiguration(@Param('storeId') storeId: string) {
     const store = await this.merchantRepository.getStoreById(storeId);
@@ -1323,6 +1411,7 @@ export class AppController {
     const store = await this.merchantRepository.createStore(ownerId, fields);
     await this.merchantRepository.saveStoreFeaturesAndRolePermissions(store, body.features || [], body.role_permissions || []);
     const employees = await this.attachStoreEmployees(ownerId, store.id, body.employees);
+    await this.syncOrderOutStore(ownerId, store.id);
     return { success: true, store: this.toStoreResponse(store), ...(employees ? { employees, count: employees.length } : {}) };
   }
 
@@ -1399,6 +1488,7 @@ export class AppController {
       body.stores.map(s => ({ ...this.storeCreationFields(s, merchant.country), createdBy: request.user?.id ?? null })));
     for (const [index, store] of stores.entries()) {
       await this.attachStoreEmployees(merchantId, store.id, body.stores[index].employees);
+      await this.syncOrderOutStore(merchantId, store.id);
     }
     return { success: true, count: stores.length, stores };
   }
@@ -1609,6 +1699,7 @@ export class AppController {
       body.role_permissions,
     );
     const employees = await this.attachStoreEmployees(body.merchantId || merchantId, store.id, body.employees);
+    await this.syncOrderOutStore(store.merchantId, store.id);
     const setup = store.onboardingSetup || {};
     let rolePermissions: Array<Record<string, unknown>> = body.role_permissions ??
       (Array.isArray(setup.role_permissions) ? setup.role_permissions : []);
