@@ -2166,6 +2166,64 @@ export class MerchantRepository implements OnModuleInit {
     }
   }
 
+  async getStoreRolePermissions(merchantId: string, storeId: string, roleId: string) {
+    const dataSource = this.requireDataSource();
+    const [store] = await dataSource.query(
+      `SELECT store.onboarding_setup->'role_permissions' AS role_permissions,
+              COALESCE(role.source_role_template_id::text, $3) AS role_template_id
+         FROM public.stores store
+         LEFT JOIN public.roles role ON role.id::text = $3
+        WHERE store.merchant_id::text = $1 AND store.id::text = $2`,
+      [merchantId, storeId, roleId],
+    );
+    if (!store) return [];
+
+    if (Array.isArray(store.role_permissions)) {
+      const role = store.role_permissions.find((entry: Record<string, unknown> | null) =>
+        (entry?.role_template_id ?? entry?.roleTemplateId ?? entry?.id) === store.role_template_id,
+      );
+      return role ? [{
+        role_template_id: store.role_template_id,
+        name: role.name ?? role.roleName,
+        permissions: role.permissions ?? {},
+      }] : [];
+    }
+
+
+    const rows: Array<{
+      role_template_id: string;
+      role_name: string;
+      feature_name: string;
+      permission_action: string;
+      allowed: boolean;
+    }> = await dataSource.query(
+      `SELECT permission.role_template_id, permission.role_name, permission.feature_name,
+              permission.permission_action, permission.allowed
+         FROM public.store_roles_permission permission
+        WHERE permission.merchant_id::text = $1
+          AND permission.store_id::text = $2
+          AND permission.role_template_id::text = COALESCE(
+            (SELECT role.source_role_template_id::text FROM public.roles role WHERE role.id::text = $3),
+            $3
+          )
+        ORDER BY permission.feature_name, permission.permission_action`,
+      [merchantId, storeId, roleId],
+    );
+
+    const role = rows[0];
+    if (!role) return [];
+
+    const permissions: Record<string, Record<string, boolean>> = Object.create(null);
+    for (const { feature_name, permission_action, allowed } of rows) {
+      if (!feature_name || permission_action === 'SELECTED') continue;
+      const feature = feature_name.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
+      const action = `_${permission_action.toLowerCase().replace(/^_/, '')}`;
+      (permissions[feature] ??= {})[action] = allowed;
+    }
+
+    return [{ role_template_id: role.role_template_id, name: role.role_name, permissions }];
+  }
+
   async listStoreWizardRolePermissions(
     merchantId: string,
     storeId: string,
