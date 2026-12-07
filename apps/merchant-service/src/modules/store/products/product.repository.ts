@@ -78,6 +78,12 @@ export class ProductRepository {
     const repository = this.merchantRepository.getDataSource().getRepository(ProductCategoryEntity);
     const resolved: Record<string, unknown>[] = [];
     for (const term of terms) {
+      if (term.id != null) {
+        const existing = await repository.findOneBy({ id: String(term.id), storeId, isDeleted: false });
+        if (!existing) throw new BadRequestException(`Category '${term.id}' does not belong to this store`);
+        resolved.push({ ...term, id: existing.id, name: existing.categoryName, slug: existing.slug ?? '' });
+        continue;
+      }
       const name = String(term.name ?? '').trim();
       if (!name) continue;
       const path = Array.isArray(term.path) ? term.path.map(String).map(value => value.trim()).filter(Boolean) : [name];
@@ -109,6 +115,12 @@ export class ProductRepository {
     const repository = this.merchantRepository.getDataSource().getRepository(ProductTagEntity);
     const resolved: Record<string, unknown>[] = [];
     for (const term of terms) {
+      if (term.id != null) {
+        const existing = await repository.findOneBy({ id: String(term.id), storeId, isDeleted: false });
+        if (!existing) throw new BadRequestException(`Tag '${term.id}' does not belong to this store`);
+        resolved.push({ ...term, id: existing.id, name: existing.tagName, slug: existing.slug ?? '' });
+        continue;
+      }
       const name = String(term.name ?? '').trim();
       if (!name) continue;
       const existing = await repository.createQueryBuilder('tag')

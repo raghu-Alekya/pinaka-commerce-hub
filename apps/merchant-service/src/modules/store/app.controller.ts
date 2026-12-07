@@ -1389,7 +1389,7 @@ export class AppController {
     if (merchantId && bodyMerchantId && merchantId !== bodyMerchantId) {
       throw new BadRequestException('Merchant ID in the URL must match the request body');
     }
-    const scoped = isWebConsoleRequest(request) && (request.user?.accountType === 'merchant' || request.user?.accountType === 'employee');
+    const scoped = request.user?.accountType === 'merchant' || request.user?.accountType === 'employee';
     const sessionMerchantId = scoped ? request.user?.merchantId : undefined;
     if (scoped && !sessionMerchantId) throw new ForbiddenException('Merchant scope is required');
     if (scoped && merchantId && (await this.merchantRepository.resolveMerchantUuid(merchantId)) !== sessionMerchantId) {
