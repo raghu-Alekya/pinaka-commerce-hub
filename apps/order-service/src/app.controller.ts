@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
+import { Controller, Get, Post, Put, Patch, Body, Param, Query, Headers, Inject, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException, ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { OrderRepository } from './order.repository';
 import { OrderStatus, OrderType, PaymentMethod, PaymentStatus } from './entities/order.entity';
 import { storedOrderRequest, type StoreOrderCalculationInput } from './calculations/store-order.calculations';
@@ -8,6 +8,8 @@ import { OrderResponsePresenter } from './responses/order-response.presenter';
 import { OrderWebsiteSyncService } from './website-sync/order-website-sync.service';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
 import { cardTransactionId } from './responses/order-payment-transactions';
+import { timingSafeEqual } from 'node:crypto';
+
 
 @Controller(['api/v1/orders', 'connector/api/v1/orders'])
 export class AppController {
@@ -142,6 +144,109 @@ export class AppController {
       });
     }
     return this.responses.present(this.responses.profileFor(request), { result, request });
+  }
+
+  @Post('orderout')
+  async createOrderOutOrder(
+    @Body() body: { pos_order?: Record<string, unknown>; orderout_order_payload?: Record<string, unknown> },
+    @Headers('x-orderout-ingest') ingest?: string,
+  ) {
+    this.assertOrderOutIngest(ingest);
+    const posOrder = body?.pos_order;
+    const original = body?.orderout_order_payload;
+    if (!posOrder || typeof posOrder !== 'object' || Array.isArray(posOrder)) {
+      throw new BadRequestException('pos_order is required');
+    }
+    if (!original || typeof original !== 'object' || Array.isArray(original)) {
+      throw new BadRequestException('orderout_order_payload is required');
+    }
+
+    const normalized = this.normalizeCreateOrder(
+      posOrder,
+      String(posOrder.store_id || ''),
+      String(posOrder.merchant_id || ''),
+    );
+    normalized.storeId = this.storeId(normalized.storeId);
+    normalized.merchantId = String(posOrder.merchant_id || '').trim() || undefined;
+    const clientOrderId = String(normalized.clientOrderId || '').trim();
+    if (String(posOrder.status || '').trim().toLowerCase() === 'cancelled') {
+      if (!clientOrderId) throw new BadRequestException('OrderOut webhook is missing source.externalReferenceId');
+      const existing = await this.orderRepository.findStoreOrderByClientOrderId(normalized.storeId, clientOrderId);
+      if (!existing) throw new NotFoundException(`OrderOut order '${clientOrderId}' was not found`);
+      const alreadyCancelled = String(existing.orderStatus || '').trim().toUpperCase() === OrderStatus.CANCELLED;
+      if (!alreadyCancelled) {
+        const updated = await this.orderRepository.updateOrderStatus(
+          existing.orderId,
+          OrderStatus.CANCELLED,
+          'OrderOut',
+          'OrderOut cancelled the order',
+        );
+        if (!updated) throw new ServiceUnavailableException('The existing order could not be cancelled');
+      }
+      await this.orderRepository.saveOrderOutPayload(existing.orderId, original, true);
+      return {
+        success: true,
+        duplicate: alreadyCancelled,
+        cancelled: true,
+        order_id: existing.orderId,
+        order_number: existing.orderNumber,
+        store_id: existing.storeId,
+        merchant_id: existing.merchantId,
+        client_order_id: existing.clientOrderId,
+      };
+    }
+    let result: Awaited<ReturnType<OrderRepository['createOrder']>>;
+    try {
+      result = await this.orderRepository.createOrder(normalized);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const existing = await this.orderRepository.findStoreOrderByClientOrderId(
+        normalized.storeId,
+        String(normalized.clientOrderId || '').trim(),
+      );
+      if (!existing) throw error;
+      await this.orderRepository.saveOrderOutPayload(existing.orderId, original);
+      return {
+        success: true,
+        duplicate: true,
+        order_id: existing.orderId,
+        order_number: existing.orderNumber,
+        store_id: existing.storeId,
+        merchant_id: existing.merchantId,
+        client_order_id: existing.clientOrderId,
+      };
+    }
+
+    await this.orderRepository.saveOrderOutPayload(result.order.id, original);
+    const request = storedOrderRequest(result.order.requestPayload || posOrder, result.storeOrder);
+    await this.websiteSync.syncCreatedOrder({
+      orderId: result.order.id,
+      storeId: result.order.storeId,
+      clientOrderId: result.order.clientOrderId,
+      customerName: result.order.customerName,
+      customerPhone: result.order.customerPhone,
+      request,
+    });
+    return {
+      success: true,
+      duplicate: false,
+      order_id: result.order.id,
+      order_number: result.order.orderNumber,
+      store_id: result.order.storeId,
+      merchant_id: result.order.merchantId,
+      client_order_id: result.order.clientOrderId,
+    };
+  }
+
+  private assertOrderOutIngest(header?: string): void {
+    const expected = process.env.ORDEROUT_API_KEY?.trim() || '';
+    const received = String(header || '').trim();
+    const expectedBuffer = Buffer.from(expected);
+    const receivedBuffer = Buffer.from(received);
+    const matches = expected.length > 0
+      && expectedBuffer.length === receivedBuffer.length
+      && timingSafeEqual(expectedBuffer, receivedBuffer);
+    if (!matches) throw new UnauthorizedException('OrderOut ingest key was rejected');
   }
 
   // --- 2. Get All Orders for Store ---

@@ -31,6 +31,13 @@ export interface OnboardingStoreRow {
   timezone: string | null;
 }
 
+export interface OrderOutStoreMapping {
+  merchant_id: string;
+  store_id: string;
+  orderout_account_id: string;
+  orderout_restaurant_id: string;
+}
+
 export interface OnboardingMappingRow {
   merchant_id: string;
   store_id: string;
@@ -102,6 +109,43 @@ export class OrderoutOnboardingRepository {
           AND COALESCE(is_deleted, false) = false
         LIMIT 1`,
       [store_id],
+    );
+    return rows[0] ?? null;
+  }
+
+  async findActiveMappingByRestaurantId(orderout_restaurant_id: string): Promise<OrderOutStoreMapping | null> {
+    return this.findActiveMapping('restaurant', orderout_restaurant_id);
+  }
+
+  async findActiveMappingByPosUuid(pos_uuid: string): Promise<OrderOutStoreMapping | null> {
+    return this.findActiveMapping('pos_uuid', pos_uuid);
+  }
+
+  private async findActiveMapping(
+    kind: 'restaurant' | 'pos_uuid',
+    value: string,
+  ): Promise<OrderOutStoreMapping | null> {
+    const dataSource = await this.connection();
+    const match = kind === 'restaurant'
+      ? 'r.orderout_restaurant_id::text = $1'
+      : 'r.pos_uuid = $1::uuid';
+    const rows: OrderOutStoreMapping[] = await dataSource.query(
+      `SELECT r.merchant_id::text AS merchant_id,
+              r.store_id::text AS store_id,
+              r.orderout_account_id::text AS orderout_account_id,
+              r.orderout_restaurant_id::text AS orderout_restaurant_id
+        FROM public.orderout_restaurants r
+        JOIN public.stores s ON s.id = r.store_id
+        JOIN public.merchants m ON m.id = s.merchant_id AND m.id = r.merchant_id
+        WHERE ${match}
+          AND COALESCE(r.is_deleted, false) = false
+          AND r.status = 'ACTIVE'
+          AND COALESCE(s.is_deleted, false) = false
+          AND s.status::text = 'ACTIVE'
+          AND COALESCE(m.is_deleted, false) = false
+          AND m.status::text = 'ACTIVE'
+        LIMIT 1`,
+      [value],
     );
     return rows[0] ?? null;
   }

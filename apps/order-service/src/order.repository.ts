@@ -454,6 +454,23 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     }
   }
 
+  async findStoreOrderByClientOrderId(storeId: string, clientOrderId: string): Promise<StoreOrderEntity | null> {
+    if (!this.isDbConnected || !this.storeOrderRepo || !clientOrderId) return null;
+    return this.storeOrderRepo.findOne({ where: { storeId, clientOrderId } });
+  }
+
+  async saveOrderOutPayload(orderId: string, payload: Record<string, unknown>, keepExisting = false): Promise<void> {
+    if (!this.isDbConnected || !this.dataSource) {
+      throw new ServiceUnavailableException('Order database is unavailable; the OrderOut payload was not saved');
+    }
+    await this.dataSource.query(
+      `UPDATE public.store_orders
+          SET orderout_order_payload = ${keepExisting ? 'COALESCE(orderout_order_payload, $2::jsonb)' : '$2::jsonb'}
+        WHERE order_id = $1::uuid`,
+      [orderId, JSON.stringify(payload)],
+    );
+  }
+
   private async findDuplicateClientOrder(
     storeId: string,
     clientOrderId: string,
@@ -1665,6 +1682,10 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     await this.dataSource.query(`
       ALTER TABLE public.store_orders
         ADD COLUMN IF NOT EXISTS meta_data jsonb NOT NULL DEFAULT '[]'::jsonb;
+    `);
+    await this.dataSource.query(`
+      ALTER TABLE public.store_orders
+        ADD COLUMN IF NOT EXISTS orderout_order_payload jsonb
     `);
     await this.consolidateDuplicateTables();
     await this.dataSource.query(`
