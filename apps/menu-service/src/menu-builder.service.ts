@@ -382,11 +382,24 @@ export function buildNestedMenuData(
   return result;
 }
 
-export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
+export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; categoryProductIds?: Record<string, string[]> | null; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
   const menu: Obj = { menus: [], categories: [], items: [], modifier_groups: [], name: input.menuName, description: input.menuDescription };
   const categoryMap = new Map<string, Obj>();
   const categoryById = new Map(input.categories.map((category) => [String(category.id ?? category.wordpressId ?? category.wordpress_id), category]));
   const categoryIdByName = new Map(input.categories.map((category) => [String(category.name ?? '').toLowerCase(), String(category.id ?? category.wordpressId ?? category.wordpress_id)]));
+  const categoryTitle = (categoryId: string) => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    let currentId = categoryId;
+    while (currentId && currentId !== '0' && !seen.has(currentId)) {
+      seen.add(currentId);
+      const category = categoryById.get(currentId);
+      if (!category) break;
+      names.unshift(String(category.name ?? category.title ?? 'Category'));
+      currentId = String(category.parent ?? category.parentId ?? category.parent_id ?? '0');
+    }
+    return names.join(' / ') || 'Category';
+  };
   const categoryAncestors = (rawIds: unknown[]) => {
     const ids = new Set<string>();
     for (const rawId of rawIds) {
@@ -405,7 +418,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
   const selectedCategoryIds = input.selectedCategoryIds ? new Set(input.selectedCategoryIds.map(String)) : null;
   for (const category of input.categories) {
     const id = String(category.id ?? category.wordpressId ?? category.wordpress_id ?? '');
-    if (selectedCategoryIds?.has(id)) categoryMap.set(id, { id, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+    if (selectedCategoryIds?.has(id)) categoryMap.set(id, { id, title: { translations: { en_us: categoryTitle(id) } }, entities: [] });
   }
   const selectedGroupIds = new Set<string>();
   const emittedModifierIds = new Set<string>();
@@ -415,7 +428,9 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
     const id = String(product.id);
     const rawCategoryIds = [product.categoryId, product.category_id, ...(Array.isArray(product.categories) ? product.categories.map((category: Obj | string) => typeof category === 'object' ? category.id ?? category.name : category) : [])].filter((value) => value != null && value !== '');
     const allCategoryIds = categoryAncestors(rawCategoryIds);
-    const categoryIds = [...allCategoryIds].filter((categoryId) => !selectedCategoryIds || selectedCategoryIds.has(categoryId));
+    const categoryIds = input.categoryProductIds
+      ? Object.entries(input.categoryProductIds).filter(([categoryId, ids]) => ids.includes(id) && (!selectedCategoryIds || selectedCategoryIds.has(categoryId))).map(([categoryId]) => categoryId)
+      : [...allCategoryIds].filter((categoryId) => !selectedCategoryIds || selectedCategoryIds.has(categoryId));
     productCategories.set(id, categoryIds);
     const attached = input.groups.filter((group) => {
       const data = group.jsonData ?? {};
@@ -453,7 +468,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
     for (const categoryId of productCategories.get(id) ?? []) {
       const category = input.categories.find((row) => String(row.id ?? row.wordpressId ?? row.wordpress_id) === categoryId);
       if (!category) continue;
-      if (!categoryMap.has(categoryId)) categoryMap.set(categoryId, { id: categoryId, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+      if (!categoryMap.has(categoryId)) categoryMap.set(categoryId, { id: categoryId, title: { translations: { en_us: categoryTitle(categoryId) } }, entities: [] });
       categoryMap.get(categoryId)!.entities.push({ type: 'ITEM', id });
     }
   }
@@ -633,8 +648,6 @@ export class MenuBuilderService implements OnModuleInit {
       const inherited = parent ? { ...product, categoryId: product.categoryId ?? product.category_id ?? parent.categoryId ?? parent.category_id, categories: Array.isArray(product.categories) && product.categories.length ? product.categories : parent.categories ?? [] } : product;
       if (!categoryProductIds) return inherited;
       const assigned = Object.entries(categoryProductIds).filter(([, ids]) => ids.includes(String(product.id))).map(([id]) => id);
-      const catalogCategories = catalogCategoryIds(inherited);
-      if (assigned.some((id) => !catalogCategories.includes(id))) throw new BadRequestException('Products can only be assigned to their catalog categories');
       return { ...inherited, categoryId: assigned[0] ?? '', category_id: assigned[0] ?? '', categories: assigned.map((id) => ({ id })) };
     }).filter((product) => {
       const ids = catalogCategoryIds(product);
@@ -671,7 +684,7 @@ export class MenuBuilderService implements OnModuleInit {
     for (const key of [...selectedPlatforms].sort((left, right) => Number(left === 'orderout') - Number(right === 'orderout'))) {
       const platform = platforms[key];
       const menuData = key === 'orderout'
-        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts.map(withMenuPrice), categories, selectedCategoryIds: [...selectedCategoryIds], groups: groupData, modifiers: pricedModifiers, hours: metaData.hours, platform: key })
+        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts.map(withMenuPrice), categories, selectedCategoryIds: [...selectedCategoryIds], categoryProductIds, groups: groupData, modifiers: pricedModifiers, hours: metaData.hours, platform: key })
         : buildNestedMenuData(
           categories,
           rawSelectedProducts.map(withMenuPrice).map(completeMenuProduct),

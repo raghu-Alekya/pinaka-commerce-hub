@@ -110,7 +110,8 @@ export class ProductCategoryRepository {
               END
             ) AS assigned_category
             WHERE assigned_category->>'id' = category.id::text
-               OR LOWER(assigned_category->>'name') = LOWER(category.name)
+               OR (NULLIF(assigned_category->>'id', '') IS NULL
+                   AND LOWER(assigned_category->>'name') = LOWER(category.name))
           )
          WHERE category.store_id = $1::uuid
            AND category.id = ANY($2::uuid[])
