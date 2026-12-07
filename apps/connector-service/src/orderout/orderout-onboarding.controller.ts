@@ -1,4 +1,4 @@
-import { Controller, Get, Inject, Param, Post } from '@nestjs/common';
+import { Body, Controller, Get, Inject, Param, Post } from '@nestjs/common';
 import { OrderoutOnboardingResponseDto } from './orderout-onboarding.dto';
 import { OrderoutOnboardingService } from './orderout-onboarding.service';
 
