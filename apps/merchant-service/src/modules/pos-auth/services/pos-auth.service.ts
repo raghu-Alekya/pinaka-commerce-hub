@@ -4,6 +4,7 @@ import { jwtSecret, SessionEntity, verifyAccessToken } from '@pinaka-delivery-hu
 import { IsNull } from 'typeorm';
 import {
   Injectable,
+  Logger,
   UnauthorizedException,
   ForbiddenException,
   NotFoundException,
@@ -792,6 +793,11 @@ export class PosAuthService {
       }
     } catch (saveErr) {}
 
+    const rolePermissions = await this.merchantRepository.getStoreRolePermissions(activeMerchantId, activeStoreId, matchedRoleId).catch(() => {
+      Logger.warn('Unable to load store role permissions during POS login', PosAuthService.name);
+      return [];
+    });
+
     const storeUrl = store?.storeWebsiteUrl ||
       `https://${(store?.storeCode || 'store').toLowerCase()}.${(merchant?.merchantCode || 'merchant').toLowerCase()}.pch.com`;
 
@@ -818,6 +824,7 @@ export class PosAuthService {
         id: matchedRoleId,
         code: matchedRole,
       },
+      role_permissions: rolePermissions,
     };
   }
 

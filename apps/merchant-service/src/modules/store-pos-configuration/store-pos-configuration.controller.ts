@@ -25,7 +25,7 @@ import { UploadedPosIcon } from './pos-configuration-image.service';
 type IconRequest = {
   protocol?: string;
   headers?: Record<string, string | string[] | undefined>;
-  user?: { id?: string };
+  user?: { id?: string; merchantId?: string; storeId?: string; roleId?: string };
   get(name: string): string | undefined;
 };
 
@@ -116,7 +116,7 @@ export class StorePosConfigurationController {
    */
   @Get(':storeId/bootstrap')
   getStoreBootstrap(@Param('storeId') storeId: string, @Req() request: IconRequest) {
-    return this.service.getStoreInfo(storeId, requestOrigin(request));
+    return this.service.getStoreBootstrap(storeId, requestOrigin(request), request.user);
   }
 
   /**

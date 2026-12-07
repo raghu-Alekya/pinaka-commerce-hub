@@ -1,3 +1,4 @@
+import type { StoreEntity } from '../../entities/store.entity';
 import {
   BadRequestException,
   ConflictException,
@@ -277,6 +278,53 @@ export class StorePosConfigurationsService {
   
   
   
+  async getStoreBootstrap(
+    storeId: string,
+    origin?: string,
+    user?: { merchantId?: string; storeId?: string; roleId?: string },
+  ) {
+    const configuration = await this.getStoreInfo(storeId, origin);
+    const store = user?.merchantId && user.storeId === storeId
+      ? await this.merchants.getStoreById(storeId)
+      : null;
+    const rolePermissions = store && store.merchantId === user?.merchantId
+      ? await this.getStoreWizardRolePermissions(store)
+      : [];
+
+    return { ...configuration, role_permissions: snakeCaseKeys(rolePermissions) };
+  }
+
+  private async getStoreWizardRolePermissions(store: Pick<StoreEntity, 'id' | 'merchantId' | 'onboardingSetup'>) {
+    const saved = store.onboardingSetup?.role_permissions;
+    try {
+      const rows = await this.merchants.listStoreWizardRolePermissions(store.merchantId, store.id);
+      if (rows.length) return this.groupWizardRolePermissions(rows);
+    } catch {
+      // Older schemas can still supply the saved onboarding permissions.
+    }
+    return Array.isArray(saved) ? saved : [];
+  }
+
+  private groupWizardRolePermissions(rows: Array<Record<string, unknown>>) {
+    const actions = ['View', 'Create', 'Edit', 'Delete'];
+    const roles = new Map<string, { roleTemplateId: string | null; name: string; permissions: Record<string, Record<string, boolean>> }>();
+    for (const row of rows) {
+      const roleTemplateId = row.roleTemplateId ? String(row.roleTemplateId) : '';
+      const name = String(row.roleName || '');
+      const key = roleTemplateId || name;
+      if (!key) continue;
+      if (!roles.has(key)) roles.set(key, { roleTemplateId: roleTemplateId || null, name, permissions: {} });
+      const action = String(row.permissionAction || '');
+      const featureName = String(row.featureName || '');
+      if (!featureName || !actions.includes(action)) continue;
+      const role = roles.get(key)!;
+      if (!role.permissions[featureName]) role.permissions[featureName] = { View: false, Create: false, Edit: false, Delete: false };
+      const allowed = row.allowed;
+      role.permissions[featureName][action] = allowed === true || allowed === 'true' || allowed === 't';
+    }
+    return [...roles.values()];
+  }
+
   async getStoreInfo(storeId: string, origin?: string): Promise<Record<string, unknown>> {
     const resolvedStoreId = await this.storeUuid(storeId);
     const configurations = await this.repository().find({
@@ -679,4 +727,21 @@ export class StorePosConfigurationsService {
 
 
 
+}
+
+function snakeCaseKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(snakeCaseKeys);
+  if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  const source = value as Record<string, unknown>;
+  const entries = Object.entries(source);
+  const result: Record<string, unknown> = {};
+  // Keep an existing snake_case key if the same field is also present in camelCase.
+  for (const [key, child] of entries) {
+    if (key.includes('_')) result[key] = snakeCaseKeys(child);
+  }
+  for (const [key, child] of entries) {
+    const snakeKey = key.replace(/[A-Z]/g, letter => `_${letter.toLowerCase()}`);
+    if (!(snakeKey in result)) result[snakeKey] = snakeCaseKeys(child);
+  }
+  return result;
 }
