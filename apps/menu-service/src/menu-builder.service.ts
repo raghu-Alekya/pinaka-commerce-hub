@@ -519,8 +519,23 @@ export class MenuBuilderService implements OnModuleInit {
     this.modifiers = this.source.getRepository(StorePosModifierEntity);
   }
 
+  private async currencySettings(storeId: string, fallbackCurrency = 'USD') {
+    const rows: Obj[] = await this.source!.query(
+      `SELECT configuration_value FROM public.store_pos_configurations
+        WHERE store_id = $1::uuid AND configuration_name = 'currency_taxes' LIMIT 1`,
+      [storeId],
+    );
+    const configuration = rows[0]?.configuration_value && typeof rows[0].configuration_value === 'object'
+      ? rows[0].configuration_value as Obj
+      : null;
+    const currency = String(configuration?.currency || fallbackCurrency || 'USD').toUpperCase();
+    const currencySymbol = String(configuration?.currencySymbol || configuration?.currency_symbol || ({ USD: '$', INR: '₹', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$' } as Record<string, string>)[currency] || '$');
+    return { configuration, currency, currency_symbol: currencySymbol };
+  }
+
   async list(storeId: string, actor: ModifierActor, filters: { platform?: string; includeAll?: boolean } = {}) {
     const store = await this.access.storeForActor(storeId, actor);
+    const currencySettings = await this.currencySettings(store.id, store.currency);
     const records = await this.menus.find({ where: { storeId: store.id }, order: { updatedAt: 'DESC' } });
     const normalizeFilter = (value?: string) => value?.trim().toLowerCase();
     const platformFilter = normalizeFilter(filters.platform);
@@ -532,6 +547,8 @@ export class MenuBuilderService implements OnModuleInit {
       merchant_id: record.merchantId,
       store_id: record.storeId,
       platform: record.platform,
+      currency: currencySettings.currency,
+      currency_symbol: currencySettings.currency_symbol,
       menu_name: record.menuName,
       menu_description: record.menuDescription ?? null,
       menu_data: record.menuData,
@@ -565,6 +582,15 @@ export class MenuBuilderService implements OnModuleInit {
     const productIds = Array.isArray(body.product_ids) ? [...new Set(body.product_ids.map(String))] : [];
     if (productIds.some((id) => !/^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id))) throw new BadRequestException('product_ids must contain catalog product IDs');
     const menuId = routeMenuId ?? (typeof body.menu_id === 'string' ? body.menu_id : undefined);
+    const currencySettings = await this.currencySettings(store.id, store.currency);
+    const taxConfiguration = currencySettings.configuration;
+    const hasConfiguredTaxes = taxConfiguration
+      && taxConfiguration.taxEnabled === true
+      && Boolean(taxConfiguration.currency)
+      && (taxConfiguration.defaultTaxRate != null || Array.isArray(taxConfiguration.taxClasses));
+    if (!menuId && !hasConfiguredTaxes) {
+      throw new BadRequestException('Configure Currency & Taxes for this store before creating a menu.');
+    }
     for (const key of selectedPlatforms) {
       const duplicate = await this.menus.createQueryBuilder('menu')
         .where('menu.storeId = :storeId', { storeId: store.id })
@@ -674,8 +700,28 @@ export class MenuBuilderService implements OnModuleInit {
     const availableModifiers = modifierData.filter((modifier) => modifier.jsonData?.is_available !== false && asList(modifier.jsonData?.modifier_group_ids).map(String).some((id) => availableGroupIds.has(id)));
     const selectedProductIdSet = new Set(selectedProducts.map((item) => String(item.id)));
     const rawSelectedProducts = products.filter((item) => selectedProductIdSet.has(String(item.id)));
-    const withMenuPrice = (product: Obj): Obj => productPrices[String(product.id)] === undefined ? product
-      : { ...product, price: productPrices[String(product.id)], effective_price: productPrices[String(product.id)] };
+    const taxClasses = Array.isArray(taxConfiguration?.taxClasses) ? taxConfiguration.taxClasses as Obj[] : [];
+    const withMenuPrice = (product: Obj): Obj => {
+      const taxClass = String(product.tax_class ?? product.taxClass ?? '').trim();
+      const configuredClass = taxClass && !['default', 'standard', 'use store default rate'].includes(taxClass.toLowerCase())
+        ? taxClasses.find((entry) => String(entry.name ?? '').trim().toLowerCase() === taxClass.toLowerCase())
+        : null;
+      if (taxClass && !['default', 'standard', 'use store default rate'].includes(taxClass.toLowerCase()) && !configuredClass) {
+        throw new BadRequestException(`Tax class "${taxClass}" is not configured for this store`);
+      }
+      const taxRate = String(product.tax_status ?? product.taxStatus ?? 'taxable').toLowerCase() === 'none'
+        ? 0 : Number(configuredClass?.rate ?? taxConfiguration?.defaultTaxRate ?? 0);
+      return {
+      ...product,
+      currency: currencySettings.currency,
+      currency_symbol: currencySettings.currency_symbol,
+      currencySymbol: currencySettings.currency_symbol,
+      tax_rate: taxRate,
+      ...(productPrices[String(product.id)] === undefined ? {} : {
+        price: productPrices[String(product.id)], effective_price: productPrices[String(product.id)],
+      }),
+      };
+    };
     const categoryNames = new Map<string, string>(categories.map((category) => [String(category.id), String(category.name ?? '')]));
     const productSnapshots = rawSelectedProducts.map((product) => menuProductSnapshot(withMenuPrice(product), categoryNames, tagNames));
     const nestedAssignments = categoryProductIds ?? Object.fromEntries([...selectedCategoryIds].map((categoryId) => [categoryId, selectedProducts.filter((item) => catalogCategoryIds(item).includes(categoryId)).map((item) => String(item.id))]));
