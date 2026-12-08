@@ -13,6 +13,7 @@ import { SaveStoreEmployeesDto, AssignStoreEmployeeLoginPinDto, StoreEmployeeAss
 import { WebsiteConnectionEntity } from '../../entities/website-connection.entity';
 import { ProductOptionsService } from './product-options.service';
 import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
+import { MediaLibraryRepository } from './media-library.repository';
 import { requireRestaurantStore, storeLayoutScope, type StoreLayoutRequest } from './store-layout-access';
 
 type ProductImageUpload = { buffer: Buffer; mimetype: string };
@@ -34,6 +35,7 @@ export class AppController {
   constructor(
     @Inject(MerchantRepository) private readonly merchantRepository: MerchantRepository,
     @Inject(ProductOptionsService) private readonly productOptionsService: ProductOptionsService,
+    @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
   ) {}
 
   @Get('data-sync/get-data-changes')
@@ -152,7 +154,15 @@ export class AppController {
   private async attachStoreEmployees(merchantId: string, storeId: string, employees?: StoreEmployeeAssignmentDto[]) {
     if (!employees?.length) return null;
     await this.merchantRepository.saveStoreEmployees(merchantId, storeId, employees);
-    return this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    const saved = await this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    await this.syncStoreEmployeePhotos(saved);
+    return saved;
+  }
+
+  private async syncStoreEmployeePhotos(employees: Array<Record<string, unknown>>) {
+    await Promise.all(employees.map(employee => this.mediaLibrary.registerEmployeeProfilePhoto(
+      String(employee.storeId || ''), String(employee.employeeId || ''),
+    )));
   }
 
 
@@ -1581,6 +1591,7 @@ export class AppController {
   ) {
     await this.merchantRepository.saveStoreEmployees(merchantId, storeId, body.employees || []);
     const employees = await this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    await this.syncStoreEmployeePhotos(employees);
     return { success: true, count: employees.length, employees };
   }
 
@@ -1593,6 +1604,7 @@ export class AppController {
     @Body(new ValidationPipe({ transform: true, whitelist: true, expectedType: AssignStoreEmployeeLoginPinDto })) body: AssignStoreEmployeeLoginPinDto,
   ) {
     const employee = await this.merchantRepository.assignStoreEmployeeLoginPin(merchantId, storeId, employeeId, body.loginPin);
+    await this.syncStoreEmployeePhotos(await this.merchantRepository.listStoreEmployees(merchantId, storeId));
     return { success: true, message: 'Employee login PIN assigned', employee };
   }
 
@@ -1611,6 +1623,7 @@ export class AppController {
       employeeId,
       body,
     );
+    await this.syncStoreEmployeePhotos(await this.merchantRepository.listStoreEmployees(merchantId, storeId));
     return { success: true, message: 'Employee store assignment updated', employee };
   }
 
