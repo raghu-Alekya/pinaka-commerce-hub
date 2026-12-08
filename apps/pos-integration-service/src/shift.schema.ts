@@ -35,6 +35,9 @@ const LEGACY_SHIFT_COLUMNS = [
 
 export async function ensureShiftSplitSchema(dataSource: DataSource): Promise<void> {
   await dataSource.query(`
+    ALTER TABLE public.pos_shifts ALTER COLUMN updated_at DROP NOT NULL;
+    ALTER TABLE public.pos_shifts ADD COLUMN IF NOT EXISTS shift_emp JSONB;
+    ALTER TABLE public.pos_shifts ADD COLUMN IF NOT EXISTS shift_absent_emp JSONB;
     ALTER TABLE public.pos_shifts ADD COLUMN IF NOT EXISTS created_by VARCHAR(100);
     ALTER TABLE public.pos_shifts ADD COLUMN IF NOT EXISTS updated_by VARCHAR(100);
     ALTER TABLE public.pos_shifts ADD COLUMN IF NOT EXISTS closed_by VARCHAR(100);

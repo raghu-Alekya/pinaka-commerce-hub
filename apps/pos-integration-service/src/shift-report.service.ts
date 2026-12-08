@@ -54,6 +54,60 @@ type QueryError = { code?: string; driverError?: { code?: string } };
 export class ShiftReportService {
   constructor(@Inject(PosRepository) private readonly shifts: PosRepository) {}
 
+  async getCurrentShift(merchantId: string, storeId: string) {
+    const db = this.shifts.requireDataSource();
+    const [selected]: Array<{
+      id: string; timezone: string | null; is_restaurant: boolean; shift_emp: string[] | null; shift_absent_emp: string[] | null;
+    }> = await db.query(
+      `SELECT shift.id, store.timezone, shift.shift_emp, shift.shift_absent_emp,
+              lower(btrim(store_type.name)) = 'restaurant' AS is_restaurant
+         FROM public.stores store
+         JOIN public.merchants merchant ON merchant.id = store.merchant_id
+         LEFT JOIN public.store_types store_type ON store_type.id = store.store_type_id
+         JOIN public.pos_shifts shift
+           ON shift.store_id IN (store.id::text, store.store_code)
+          AND shift.merchant_id IN (merchant.id::text, merchant.merchant_code)
+        WHERE store.id::text = $1 AND merchant.id::text = $2
+        ORDER BY shift.created_at DESC NULLS LAST, shift.opened_at DESC NULLS LAST, shift.id DESC
+        LIMIT 1`,
+      [storeId, merchantId],
+    );
+    if (!selected) throw new NotFoundException('No shift found for this store');
+
+    const { shift, report, meta } = await this.assembleShiftReport(selected.id);
+    const formatter = new Intl.DateTimeFormat('sv-SE', {
+      timeZone: selected.timezone || 'UTC',
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    });
+    const startTime = shift.opened_at ? formatter.format(new Date(shift.opened_at)) : '';
+    const endTime = shift.closed_at ? formatter.format(new Date(shift.closed_at)) : '';
+    const timing = meta.get('shift_timing') as
+      { shift_num?: number; name?: string; start?: string; end?: string } | undefined;
+
+    const response = { ...report };
+    if (selected.is_restaurant) {
+      delete response.till_amount;
+      delete response.opening_balance;
+    }
+
+    return {
+      ...response,
+      shift_date: this.metaText(meta, 'shift_date') || startTime.slice(0, 10),
+      start_time: startTime,
+      end_time: endTime,
+      shift_status: shift.status?.toLowerCase() || 'open',
+      shift_emp: selected.shift_emp ?? [],
+      shift_absent_emp: selected.shift_absent_emp ?? [],
+      shift_timings: timing ? {
+        id: timing.shift_num,
+        name: timing.name,
+        start_time: timing.start,
+        end_time: timing.end,
+      } : [],
+    };
+  }
+
   async getShiftById(shiftId: string | undefined, employeeId?: string): Promise<Record<string, unknown>> {
     const { db, shift, report, tillAmount } = await this.assembleShiftReport(shiftId, employeeId);
     if (tillAmount > 0) {
@@ -153,6 +207,7 @@ export class ShiftReportService {
     db: DataSource;
     shift: ShiftRow;
     report: Record<string, unknown>;
+    meta: Map<string, unknown>;
     tillAmount: number;
     orders: ReportOrder[];
     payments: ReportPayment[];
@@ -205,7 +260,7 @@ export class ShiftReportService {
       cashbackSettings: settings,
       drawerTransactions,
     });
-    return { db, shift, report, tillAmount, orders, payments };
+    return { db, shift, report, meta, tillAmount, orders, payments };
   }
 
   private async loadShift(db: DataSource, shiftId: string): Promise<ShiftRow | null> {

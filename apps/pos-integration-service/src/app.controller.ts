@@ -1,5 +1,5 @@
 import { StoreVendorPaymentEntity } from '../../merchant-service/src/entities/store-vendor-payment.entity';
-import { Inject, Controller, Get, Post, Put, Delete, Body, Param, Query, Headers, NotFoundException, BadRequestException } from '@nestjs/common';
+import { Inject, Controller, Get, Post, Put, Delete, Body, Param, Query, Headers, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PosRepository } from './pos.repository';
 import { PosConfigRepository } from './pos-config.repository';
 import { FastkeyItem } from './pos-config.entity';
@@ -7,7 +7,7 @@ import { MovementType } from './entities/cash-movement.entity';
 import { describeUnmappedShiftKeys, normalizeShiftClose, normalizeShiftCreate, normalizeShiftUpdate } from './shift-request';
 import { ShiftReportService } from './shift-report.service';
 import { shiftDebug, shiftErrorDetails, summarizeShiftWrite } from './shift-debug.log';
-import { withStoreShiftFields } from './shift.types';
+import { type ShiftView, withStoreShiftFields } from './shift.types';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
 
 const SHIFT_REQUEST_ALIASES = [
@@ -153,32 +153,32 @@ export class AppController {
 
   @Post(['shifts', 'shifts/open'])
   async openShift(@Body() request: Record<string, unknown>, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const actor = verifyAccessToken(extractBearerToken(authorization));
     return this.traceShift('POST /shifts', request, async () => {
       const write = normalizeShiftCreate(request);
       shiftDebug('normalized', { action: 'POST /shifts', save: summarizeShiftWrite(write) });
-      const shift = await this.posRepository.createShift(write);
+      const shift = await this.posRepository.createShift(write, actor);
       return {
         success: true,
         message: 'Shift created and opened successfully',
 
-        shift,
+        shift: this.shiftWriteResponse(shift),
       };
     });
   }
 
   @Post('shifts/update')
-  async updateShift(@Body() request: Record<string, unknown>) {
+  async updateShift(@Body() request: Record<string, unknown>, @Headers('authorization') authorization?: string) {
     return this.traceShift('POST /shifts/update', request, async () => {
       const write = normalizeShiftUpdate(request);
       shiftDebug('normalized', { action: 'POST /shifts/update', save: summarizeShiftWrite(write) });
-      const shift = await this.posRepository.updateShift(write.shiftId, write);
+      const shift = await this.posRepository.updateShift(write.shiftId, write, undefined, () => verifyAccessToken(extractBearerToken(authorization)));
       if (!shift) throw new NotFoundException(`Shift '${write.shiftId}' not found`);
       return {
         success: true,
         message: 'Shift updated successfully',
         shift_id: shift.id,
-        shift,
+        shift: this.shiftWriteResponse(shift),
       };
     });
   }
@@ -187,17 +187,18 @@ export class AppController {
   async updateShiftById(
     @Param('shift_id') shiftId: string,
     @Body() request: Record<string, unknown>,
+    @Headers('authorization') authorization?: string,
   ) {
     return this.traceShift('PUT /shifts/:shift_id', { shift_id: shiftId, ...(request ?? {}) }, async () => {
       const write = normalizeShiftUpdate(request ?? {}, shiftId);
       shiftDebug('normalized', { action: 'PUT /shifts/:shift_id', save: summarizeShiftWrite(write) });
-      const shift = await this.posRepository.updateShift(write.shiftId, write);
+      const shift = await this.posRepository.updateShift(write.shiftId, write, undefined, () => verifyAccessToken(extractBearerToken(authorization)));
       if (!shift) throw new NotFoundException(`Shift '${write.shiftId}' not found`);
       return {
         success: true,
         message: 'Shift updated successfully',
         shift_id: shift.id,
-        shift,
+        shift: this.shiftWriteResponse(shift),
       };
     });
   }
@@ -231,10 +232,11 @@ export class AppController {
 
   @Post('shifts/close')
   async closeShift(@Body() request: Record<string, unknown>, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const actor = verifyAccessToken(extractBearerToken(authorization));
     return this.traceShift('POST /shifts/close', request, async () => {
       const write = normalizeShiftClose(request);
       const shift = await this.posRepository.updateShift(write.shiftId, write, async () => {
+        if (!write.fields.includes('closing_balance')) return;
         const preview = await this.shiftReport.previewClose(write.shiftId, Number(write.master.closing_balance));
         const declared = write.master.declared_cash;
         write.master.over_short = preview.overShort;
@@ -245,13 +247,13 @@ export class AppController {
           if (!write.fields.includes(field)) write.fields.push(field);
         }
         shiftDebug('normalized', { action: 'POST /shifts/close', save: summarizeShiftWrite(write), database_updated: true });
-      });
+      }, () => actor);
       if (!shift) throw new NotFoundException(`Shift '${write.shiftId}' not found`);
       return {
         success: true,
         message: 'Shift closed successfully! Z-Report generated for thermal printing.',
         shift_id: shift.id,
-        shift,
+        shift: this.shiftWriteResponse(shift),
         reportType: 'Z_REPORT',
       };
     });
@@ -268,6 +270,18 @@ export class AppController {
     verifyAccessToken(extractBearerToken(authorization));
     const query = { shiftId, shift_id, employeeId, employee_id };
     return this.traceShift('GET /shifts/get-shift-by-id', query, () => this.shiftReport.getShiftById(shiftId || shift_id, employeeId || employee_id));
+  }
+
+  @Get('shifts/current-shift')
+  getCurrentShift(
+    @Query('store_id') storeId: string | undefined,
+    @Headers('authorization') authorization?: string,
+  ) {
+    const actor = verifyAccessToken(extractBearerToken(authorization));
+    if (!actor.merchantId || !actor.storeId || (storeId && storeId !== actor.storeId)) {
+      throw new ForbiddenException('A POS token for the requested store is required');
+    }
+    return this.shiftReport.getCurrentShift(actor.merchantId, actor.storeId);
   }
 
   @Get('shifts/active')
@@ -334,6 +348,14 @@ export class AppController {
       if (!shift) throw new NotFoundException('POS shift not found');
       return { success: true, shift: withStoreShiftFields(shift) };
     });
+  }
+
+  private shiftWriteResponse(shift: ShiftView) {
+    if (shift.shift_emp == null) return shift;
+    const response: Partial<ShiftView> = { ...shift };
+    delete response.opening_balance;
+    delete response.expected_cash_in_drawer;
+    return response;
   }
 
   private async traceShift<T>(action: string, request: unknown, work: () => Promise<T>): Promise<T> {

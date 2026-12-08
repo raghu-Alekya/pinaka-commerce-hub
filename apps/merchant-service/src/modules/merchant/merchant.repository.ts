@@ -2337,6 +2337,56 @@ export class MerchantRepository implements OnModuleInit {
     return rows;
   }
 
+  async listStoreAttendance(store: StoreEntity, requestedDate?: string) {
+    const timeZone = store.timezone || 'UTC';
+    const date = requestedDate ?? new Intl.DateTimeFormat('sv-SE', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+    }).format(new Date());
+    const parsed = new Date(`${date}T00:00:00Z`);
+    if (!/^[1-9]\d{3}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(parsed.getTime()) ||
+        parsed.toISOString().slice(0, 10) !== date) {
+      throw new BadRequestException('date must be a valid YYYY-MM-DD date');
+    }
+
+    const employees = await this.listStoreEmployees(store.merchantId, store.id);
+    const shifts: Array<{ shift_emp: string[] | null; shift_absent_emp: string[] | null; shift_name: string | null }> =
+      await this.requireDataSource().query(
+        `SELECT s.shift_emp, s.shift_absent_emp, timing.meta_value->>'name' AS shift_name
+           FROM public.pos_shifts s
+           JOIN public.merchants m ON m.id = $3::uuid
+           LEFT JOIN public.pos_shift_meta timing ON timing.shift_id = s.id
+             AND timing.meta_name = 'shift_timing' AND timing.status = 'ACTIVE'
+          WHERE s.store_id IN ($1, $2) AND s.merchant_id IN (m.id::text, m.merchant_code)
+            AND s.opened_at >= ($4::date::timestamp AT TIME ZONE $5)
+            AND s.opened_at < (($4::date + 1)::timestamp AT TIME ZONE $5)
+          ORDER BY s.opened_at, s.id`,
+        [store.id, store.storeCode, store.merchantId, date, timeZone],
+      );
+
+    const present = new Map<string, string>();
+    const absent = new Map<string, string>();
+    for (const shift of shifts) {
+      const label = shift.shift_name || '-';
+      for (const id of shift.shift_emp ?? []) present.set(id, label);
+      for (const id of shift.shift_absent_emp ?? []) absent.set(id, label);
+    }
+    return {
+      success: true,
+      date,
+      employees: employees.map(employee => {
+        const id = String(employee.employeeId);
+        return {
+          user_id: id,
+          name: [employee.firstName, employee.lastName].filter(Boolean).join(' '),
+          phone: employee.phone ?? '',
+          designation: employee.roleName ?? 'Employee',
+          attendance_status: present.has(id) ? 'Present' : absent.has(id) ? 'Absent' : '-',
+          shift_timing: present.get(id) ?? absent.get(id) ?? '-',
+        };
+      }),
+    };
+  }
+
   async saveStoreEmployees(
     merchantId: string,
     storeId: string,
