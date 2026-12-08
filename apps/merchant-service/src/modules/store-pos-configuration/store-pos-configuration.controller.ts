@@ -168,6 +168,25 @@ export class StorePosConfigurationController {
     );
   }
 
+  @Post(':storeId/manage_shifts')
+  @HttpCode(200)
+  updateManageShifts(
+    @Param('storeId') storeId: string,
+    @Body() dto: UpdateStorePosConfigurationDto,
+    @Req() request: IconRequest,
+  ) {
+    if (!dto?.configurationValue) {
+      throw new BadRequestException('configurationValue is required');
+    }
+    return this.service.update(
+      storeId,
+      'manage_shifts',
+      { configurationValue: dto.configurationValue },
+      request.user?.id,
+      requestOrigin(request),
+    );
+  }
+
   /**
    * Update a specific POS configuration.
    *
