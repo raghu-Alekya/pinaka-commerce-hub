@@ -674,7 +674,7 @@ async function ensureLegacyQueryColumns(dataSource: DataSource): Promise<void> {
     CREATE SEQUENCE IF NOT EXISTS public.merchant_code_seq AS integer START WITH 1 INCREMENT BY 1;
     CREATE OR REPLACE FUNCTION public.sync_merchants_legacy_cols() RETURNS trigger AS $fn$
     BEGIN
-      IF NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
+      IF TG_OP = 'INSERT' OR NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
         NEW.merchant_code := 'MCH-' || lpad(nextval('public.merchant_code_seq')::text, 4, '0');
       END IF;
       RETURN NEW;
@@ -1255,7 +1255,7 @@ async function assignSequentialMerchantCodes(dataSource: DataSource): Promise<vo
   await dataSource.query(`
     CREATE OR REPLACE FUNCTION public.sync_merchants_legacy_cols() RETURNS trigger AS $fn$
     BEGIN
-      IF NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
+      IF TG_OP = 'INSERT' OR NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
         NEW.merchant_code := 'MCH-' || lpad(nextval('public.merchant_code_seq')::text, 4, '0');
       END IF;
       RETURN NEW;
