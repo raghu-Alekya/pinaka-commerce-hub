@@ -1153,7 +1153,6 @@ export class MerchantRepository implements OnModuleInit {
     },
   ): Promise<MerchantEntity> {
     const rowId = crypto.randomUUID();
-    const merchantId = data.merchantId && /^MCH-[0-9]{4,}$/.test(data.merchantId) ? data.merchantId : undefined;
     const owner = data.ownerName || data.firstName || 'Owner';
     const [firstName, ...rest] = owner.split(' ');
     const saved = await this.merchantRepo.save(
@@ -1162,7 +1161,6 @@ export class MerchantRepository implements OnModuleInit {
         createdBy: data.createdBy ?? null,
         updatedBy: null,
         updatedAt: null as unknown as Date,
-        merchantId,
         businessDisplayName:
           data.businessDisplayName ||
           data.businessName ||

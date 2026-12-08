@@ -14,6 +14,7 @@ import { WebsiteConnectionEntity } from '../../entities/website-connection.entit
 import { ProductOptionsService } from './product-options.service';
 import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
 import { MediaLibraryRepository } from './media-library.repository';
+import { requireRestaurantStore, storeLayoutScope, type StoreLayoutRequest } from './store-layout-access';
 
 type ProductImageUpload = { buffer: Buffer; mimetype: string };
 type ConnectorRequest = {
@@ -1432,6 +1433,7 @@ export class AppController {
       ...store,
       store_code: store.storeCode,
       store_name: store.storeName,
+      name: store.storeName,
       store_email: email,
       email,
       storeEmail: email,
@@ -1553,6 +1555,23 @@ export class AppController {
   async listStoreEmployees(@Param('merchantId') merchantId: string, @Param('storeId') storeId: string) {
     const employees = await this.merchantRepository.listStoreEmployees(merchantId, storeId);
     return { success: true, count: employees.length, employees };
+  }
+
+  @Get('merchants/:merchantId/stores/:storeId/attendance-all')
+  @RequireAuth()
+  async getStoreAttendance(
+    @Param('merchantId') merchantId: string,
+    @Param('storeId') storeId: string,
+    @Query('date') date: string | undefined,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (!uuid.test(merchantId) || !uuid.test(storeId)) {
+      throw new BadRequestException('merchantId and storeId must be UUIDs');
+    }
+    const scope = storeLayoutScope(request, { merchantId, storeId });
+    const store = await requireRestaurantStore(this.merchantRepository.requireDataSource(), scope.storeId, scope.merchantId);
+    return this.merchantRepository.listStoreAttendance(store, date);
   }
 
   @Get('merchants/:merchantId/stores/:storeId/employees/assignment-screen')
