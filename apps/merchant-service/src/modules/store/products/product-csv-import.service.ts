@@ -15,6 +15,8 @@ import { streamProductCsv } from './product-csv-parser';
 import { PRODUCT_CSV_MAX_BYTES } from './product-csv-upload';
 import { CreateProductDto } from './product.dto';
 import { readPosConfigDocument } from '../../store-pos-configuration/store-pos-config-document';
+import { FileStorageService } from '../../file-storage/file-storage.service';
+import { MediaLibraryRepository } from '../media-library.repository';
 
 const MAX_RETURNED_ERRORS = 100;
 
@@ -39,6 +41,10 @@ export class ProductCsvImportService {
     private readonly merchants: MerchantRepository,
     @Inject(ProductRepository)
     private readonly products: ProductRepository,
+    @Inject(FileStorageService)
+    private readonly fileStorage: FileStorageService,
+    @Inject(MediaLibraryRepository)
+    private readonly mediaLibrary: MediaLibraryRepository,
   ) {}
 
   async receiveUploadedCsv(
@@ -54,6 +60,23 @@ export class ProductCsvImportService {
       const fileStat = await stat(file.path);
       if (!fileStat.isFile() || fileStat.size === 0) throw new BadRequestException('CSV file is empty');
       if (fileStat.size > PRODUCT_CSV_MAX_BYTES) throw new BadRequestException('CSV file must be 100 MB or smaller');
+
+      const location = await this.merchants.storeFileLocation(storeId);
+      if (!location) throw new NotFoundException(`Store '${storeId}' not found`);
+      const mediaUrl = await this.fileStorage.copyStoreMediaFile(
+        location.merchantLabel, location.storeName, file.originalname || 'product-import.csv', file.path,
+      );
+      await this.mediaLibrary.create({
+        storeId,
+        uploadedBy: createdBy,
+        fileName: file.originalname || 'product-import.csv',
+        title: `Product import - ${file.originalname || 'product-import.csv'}`,
+        caption: 'Product CSV import',
+        url: mediaUrl,
+        mimeType: file.mimetype || 'text/csv',
+        fileSize: fileStat.size,
+        mediaType: 'document',
+      });
 
       const taxConfig = await readPosConfigDocument(this.merchants.requireDataSource(), storeId, 'currency_taxes');
       const taxClasses = new Map<string, string>(

@@ -9,13 +9,15 @@ import {
   UseInterceptors,
   Body,
   Inject,
-  NotFoundException
+  NotFoundException,
+  Req,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { extname } from 'node:path';
-import { randomUUID } from 'node:crypto';
 import { FileStorageService } from '../file-storage/file-storage.service';
 import { MerchantRepository } from '../merchant/merchant.repository';
+import { MediaLibraryRepository } from './media-library.repository';
+import type { RelationshipRequest } from '../shared/relationships.controller';
 
 const IMAGE_PURPOSES = [
   'product',
@@ -45,6 +47,8 @@ export class StoreUploadImageController {
     private readonly merchants: MerchantRepository,
     @Inject(FileStorageService)
     private readonly fileStorageService: FileStorageService,
+    @Inject(MediaLibraryRepository)
+    private readonly mediaLibrary: MediaLibraryRepository,
   ) {}
 
   @Post()
@@ -59,6 +63,7 @@ export class StoreUploadImageController {
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Body('image_for') imageFor: string,
     @UploadedFile() file?: Express.Multer.File,
+    @Req() request?: RelationshipRequest,
   ) {
     if (!file) {
       throw new BadRequestException('Image file is required');
@@ -92,10 +97,21 @@ export class StoreUploadImageController {
       extension,
       file.buffer,
     );
+    const media = await this.mediaLibrary.create({
+      storeId,
+      uploadedBy: request?.user?.id,
+      fileName: file.originalname,
+      title: file.originalname,
+      caption: imageFor,
+      url: imageUrl,
+      mimeType: file.mimetype,
+      fileSize: file.size,
+      mediaType: 'image',
+    });
     return {
       success: true,
       image: {
-        id: randomUUID(),
+        id: media.id,
         image_for: imageFor,
         url: imageUrl,
         name: file.originalname,
