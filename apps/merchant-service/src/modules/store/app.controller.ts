@@ -1422,6 +1422,7 @@ export class AppController {
       ...store,
       store_code: store.storeCode,
       store_name: store.storeName,
+      name: store.storeName,
       store_email: email,
       email,
       storeEmail: email,
