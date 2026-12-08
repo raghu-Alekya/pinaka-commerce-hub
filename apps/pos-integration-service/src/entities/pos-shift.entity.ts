@@ -57,6 +57,12 @@ export class PosShiftEntity {
   @Column({ type: 'decimal', precision: 12, scale: 2, nullable: true, transformer: money })
   discrepancy?: number | null;
 
+  @Column({ type: 'jsonb', nullable: true })
+  shift_emp?: string[] | null;
+
+  @Column({ type: 'jsonb', nullable: true })
+  shift_absent_emp?: string[] | null;
+
   @Column({ type: 'timestamptz' })
   opened_at!: Date;
 
@@ -66,6 +72,6 @@ export class PosShiftEntity {
   @CreateDateColumn({ type: 'timestamptz' })
   created_at!: Date;
 
-  @UpdateDateColumn({ type: 'timestamptz' })
-  updated_at!: Date;
+  @UpdateDateColumn({ type: 'timestamptz', nullable: true })
+  updated_at!: Date | null;
 }

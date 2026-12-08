@@ -43,8 +43,11 @@ const META_FIELDS: Array<{ name: string; aliases: string[]; kind: 'text' | 'mone
   { name: 'opening_safe_cash', aliases: ['opening_safe_cash', 'openig_safe_cash'], kind: 'integer' },
 ];
 
+const RESTAURANT_OPEN_FIELDS = ['title', 'shift_date', 'start_time', 'end_time', 'shift_start_notes'];
+
 const SHIFT_REQUEST_KEYS = new Set<string>([
-  'meta', 'shift_meta', 'transactions', 'shift_transactions', 'shift_id', 'shiftId', 'id',
+  ...RESTAURANT_OPEN_FIELDS,
+  'meta', 'shift_meta', 'transactions', 'shift_transactions', 'shift_id', 'shiftId', 'id', 'shift_emp', 'shift_absent_emp',
 ]);
 for (const aliases of Object.values(MASTER_ALIASES)) {
   for (const alias of aliases) SHIFT_REQUEST_KEYS.add(alias);
@@ -421,7 +424,13 @@ function parse(body: Record<string, unknown>, mode: 'create' | 'update'): ShiftW
     if (!fields.includes('status')) master.status = ShiftStatus.OPEN;
   }
 
-  return { shiftId, master, meta: deduped, transactions, fields };
+  const attendance = Object.hasOwn(body, 'shift_emp') || Object.hasOwn(body, 'shift_absent_emp')
+    ? { shift_emp: body.shift_emp, shift_absent_emp: body.shift_absent_emp }
+    : undefined;
+  const restaurantDetails = mode === 'create'
+    ? Object.fromEntries(RESTAURANT_OPEN_FIELDS.filter(field => Object.hasOwn(body, field)).map(field => [field, body[field]]))
+    : undefined;
+  return { shiftId, master, meta: deduped, transactions, fields, attendance, restaurantDetails };
 }
 
 export function normalizeShiftCreate(body: unknown): ShiftWrite {
@@ -440,18 +449,32 @@ export function normalizeShiftUpdate(body: unknown, pathShiftId?: string): Shift
   }
   const write = parse(record, 'update');
   if (!write.shiftId) throw new BadRequestException('shift_id is required');
-  if (!write.fields.length && !write.meta.length && !write.transactions.length) {
+  if (!write.fields.length && !write.meta.length && !write.transactions.length && !write.attendance) {
     throw new BadRequestException('No shift fields, meta, or transactions to update');
   }
   return { ...write, shiftId: write.shiftId };
 }
 
 export function normalizeShiftClose(body: unknown): ShiftWrite & { shiftId: string } {
-  const write = normalizeShiftUpdate(body);
-  if (!write.fields.includes('closing_balance')) {
-    throw new BadRequestException('shift_id and closing_balance (or closing_cash_actual) are required');
+  const record = asRecord(body);
+  const write = parse(record, 'update');
+  if (!write.shiftId) throw new BadRequestException('shift_id is required');
+  if (Object.hasOwn(record, 'end_time')) {
+    const endTime = record.end_time;
+    if (typeof endTime !== 'string' ||
+        !/^[1-9]\d{3}-\d{2}-\d{2} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(endTime)) {
+      throw new BadRequestException('end_time must use YYYY-MM-DD HH:mm:ss in the store time zone');
+    }
+    const date = new Date(endTime.replace(' ', 'T') + 'Z');
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== endTime.slice(0, 10)) {
+      throw new BadRequestException('end_time must be a valid date and time');
+    }
+    write.closeEndTime = endTime;
+  }
+  if (!write.fields.includes('closing_balance') && !write.closeEndTime) {
+    throw new BadRequestException('closing_balance or Restaurant end_time is required');
   }
   write.master.status = ShiftStatus.CLOSED;
   if (!write.fields.includes('status')) write.fields.push('status');
-  return write;
+  return { ...write, shiftId: write.shiftId };
 }
