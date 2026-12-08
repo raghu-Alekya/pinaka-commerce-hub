@@ -2,9 +2,11 @@
 import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
+  ArrayMaxSize,
   IsIn,
   IsBoolean,
   IsInt,
+  IsNumber,
   Min,
   IsDateString,
   IsObject,
@@ -259,4 +261,34 @@ export class UpdateProductDto extends ProductFieldsDto {
   @IsOptional() @IsArray() @IsObject({ each: true })
   @ValidateNested({ each: true }) @Type(() => UpdateProductVariationDto)
   variations?: UpdateProductVariationDto[];
+}
+
+export class BulkUpdateProductsDto {
+  @IsArray() @ArrayMaxSize(500) @IsUUID(undefined, { each: true })
+  productIds!: string[];
+
+  @IsOptional() @IsIn(['increase-amount', 'increase-percent', 'decrease-amount', 'decrease-percent'])
+  priceAction?: string;
+  @IsOptional() @IsNumber() @Min(0)
+  priceAmount?: number;
+  @IsOptional() @IsString() @Matches(/^(?:[0-9]{1,10}(?:\.[0-9]{1,2})?)?$/)
+  salePrice?: string;
+  @IsOptional() @IsIn(['increase', 'decrease'])
+  quantityAction?: string;
+  @IsOptional() @IsInt() @Min(0)
+  quantityAmount?: number;
+  @IsOptional() @IsArray() @IsUUID(undefined, { each: true })
+  categoryIds?: string[];
+  @IsOptional() @IsArray() @IsUUID(undefined, { each: true })
+  tagIds?: string[];
+  @IsOptional() @IsString()
+  brand?: string;
+  @IsOptional() @IsIn(['taxable', 'shipping', 'none'])
+  taxStatus?: string;
+  @IsOptional() @IsString()
+  taxClass?: string;
+  @IsOptional() @IsBoolean()
+  inStock?: boolean;
+  @IsOptional() @IsBoolean()
+  manageStock?: boolean;
 }

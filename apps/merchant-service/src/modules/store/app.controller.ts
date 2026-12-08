@@ -1534,7 +1534,7 @@ export class AppController {
     // Listing deliberately excludes activation PINs and channel credentials.
     const rows = stores.map(s => ({
       ...this.toStoreResponse(s),
-      id: s.id, storeCode: s.storeCode || s.id, merchantId: s.merchantId, merchantName: names.get(s.merchantId) || s.merchantId,
+      id: s.id, storeCode: s.storeCode, merchantId: s.merchantId, merchantName: names.get(s.merchantId) || s.merchantId,
       storeName: s.storeName, storeType: s.storeTypeId,
       address: [s.addressLine1, s.addressLine2, s.city, s.state, s.postalCode, s.country].filter(Boolean).join(', '),
       city: s.city, state: s.state,

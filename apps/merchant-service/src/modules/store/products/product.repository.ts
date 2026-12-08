@@ -1,11 +1,12 @@
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { Not, Raw, Repository } from 'typeorm';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductEntity } from '../../../entities/product.entity';
 import { ProductCategoryEntity } from '../../../entities/product-category.entity';
 import { ProductTagEntity } from '../../../entities/product-tag.entity';
-import { CreateProductDto, UpdateProductDto } from './product.dto';
+import { BulkUpdateProductsDto, CreateProductDto, UpdateProductDto } from './product.dto';
+import { readPosConfigDocument } from '../../store-pos-configuration/store-pos-config-document';
 
 type ProductSnapshot = (product: ProductEntity) => Promise<Record<string, unknown>>;
 
@@ -331,6 +332,87 @@ export class ProductRepository {
         storeId,
         isDeleted: false,
       },
+    });
+  }
+
+  async bulkUpdate(storeId: string, dto: BulkUpdateProductsDto, updatedBy: string) {
+    const ids = [...new Set(dto.productIds || [])].sort();
+    if (!ids.length) throw new BadRequestException('Select at least one product');
+    if ((dto.priceAction && dto.priceAmount === undefined) || (!dto.priceAction && dto.priceAmount !== undefined))
+      throw new BadRequestException('Price action and amount must be provided together');
+    if ((dto.quantityAction && dto.quantityAmount === undefined) || (!dto.quantityAction && dto.quantityAmount !== undefined))
+      throw new BadRequestException('Stock action and quantity must be provided together');
+    if (!Object.entries(dto).some(([key, value]) => key !== 'productIds' && value !== undefined && (!Array.isArray(value) || value.length)))
+      throw new BadRequestException('Provide at least one field to update');
+    if (dto.taxClass) {
+      const config = await readPosConfigDocument(this.merchantRepository.getDataSource(), storeId, 'currency_taxes');
+      const configured = Array.isArray(config?.taxClasses) && config.taxClasses.some(
+        (taxClass: { name?: string }) => String(taxClass.name || '').toLowerCase() === dto.taxClass!.toLowerCase(),
+      );
+      if (!configured) throw new BadRequestException(`Tax class "${dto.taxClass}" is not configured for this store`);
+    }
+
+    return this.merchantRepository.getDataSource().transaction(async manager => {
+      const repository = manager.getRepository(ProductEntity);
+      const products = await repository.createQueryBuilder('product')
+        .where('product.store_id = :storeId', { storeId })
+        .andWhere('product.id IN (:...ids)', { ids })
+        .andWhere('product.is_deleted = false')
+        .orderBy('product.id', 'ASC')
+        .setLock('pessimistic_write')
+        .getMany();
+      if (products.length !== ids.length) throw new NotFoundException('One or more selected products were not found in this store');
+
+      const readTerms = async (table: string, termIds: string[]) => {
+        if (!termIds.length) return [];
+        const rows: Array<{ id: string; name: string; slug: string }> = await manager.query(
+          `SELECT id::text id, name, slug FROM public.${table} WHERE store_id=$1::uuid AND id::text = ANY($2::text[]) AND COALESCE(is_deleted,false)=false`,
+          [storeId, termIds],
+        );
+        if (rows.length !== new Set(termIds).size) throw new BadRequestException(`One or more ${table === 'store_product_categories' ? 'categories' : 'tags'} do not belong to this store`);
+        return rows;
+      };
+      const [categories, tags] = await Promise.all([
+        readTerms('store_product_categories', dto.categoryIds || []),
+        readTerms('store_product_tags', dto.tagIds || []),
+      ]);
+      for (const product of products) {
+        const payload = { ...(product.payload || {}) };
+        if (dto.priceAction) {
+          const current = Number(product.regularPrice || 0);
+          const delta = dto.priceAction.endsWith('percent') ? current * dto.priceAmount! / 100 : dto.priceAmount!;
+          const next = Math.max(0, dto.priceAction.startsWith('increase') ? current + delta : current - delta).toFixed(2);
+          product.regularPrice = next;
+          payload.regular_price = next;
+          payload.price = next;
+        }
+        if (dto.salePrice !== undefined) {
+          product.salePrice = dto.salePrice || null;
+          payload.sale_price = dto.salePrice;
+        }
+        if (dto.quantityAction) {
+          const current = Number(payload.stock_quantity || 0);
+          payload.stock_quantity = Math.max(0, dto.quantityAction === 'increase' ? current + dto.quantityAmount! : current - dto.quantityAmount!);
+        }
+        if (dto.brand !== undefined) payload.brand = dto.brand;
+        if (dto.taxStatus !== undefined) payload.tax_status = dto.taxStatus;
+        if (dto.taxClass !== undefined) payload.tax_class = dto.taxClass;
+        if (dto.manageStock !== undefined) payload.manage_stock = dto.manageStock;
+        if (dto.inStock !== undefined) {
+          payload.in_stock = dto.inStock ? 'Yes' : 'No';
+          payload.stock_status = dto.inStock ? 'instock' : 'outofstock';
+        }
+        const appendTerms = (existing: unknown, additions: Array<{ id: string; name: string; slug: string }>) => {
+          const previous = Array.isArray(existing) ? existing : [];
+          return [...new Map([...previous, ...additions].map((term: any) => [String(term?.id ?? term), term])).values()];
+        };
+        if (categories.length) payload.categories = appendTerms(payload.categories, categories);
+        if (tags.length) payload.tags = appendTerms(payload.tags, tags);
+        product.payload = payload;
+        product.updatedBy = updatedBy;
+        await repository.save(product);
+      }
+      return { success: true, updated: products.length, productIds: ids };
     });
   }
 

@@ -8,6 +8,7 @@ import {
 import { ProductEntity } from '../../../entities/product.entity';
 import { ProductRepository } from './product.repository';
 import {
+  BulkUpdateProductsDto,
   CreateProductDto,
   UpdateProductDto,
 } from './product.dto';
@@ -266,6 +267,11 @@ export class ProductService {
     }
 
     return product;
+  }
+
+  // Update product
+  async bulkUpdate(storeId: string, dto: BulkUpdateProductsDto, updatedBy: string) {
+    return this.productRepository.bulkUpdate(storeId, dto, updatedBy);
   }
 
   // Update product

@@ -1273,20 +1273,24 @@ async function assignSequentialMerchantCodes(dataSource: DataSource): Promise<vo
 async function assignSequentialStoreCodes(dataSource: DataSource): Promise<void> {
   if (!(await columnExists(dataSource, 'stores', 'store_code'))) return;
   await dataSource.query(`CREATE SEQUENCE IF NOT EXISTS public.store_code_seq AS integer START WITH 1 INCREMENT BY 1`);
-  const [{ is_called: sequenceUsed }] = await dataSource.query(
-    'SELECT is_called FROM public.store_code_seq',
-  );
-  if (!sequenceUsed) {
+  // Align once with the STR-000xx series, then let the insert trigger advance it.
+  // A marker prevents subsequent service starts from resetting the sequence.
+  const [{ aligned: storeCodeSequenceAligned }] = await dataSource.query(`
+    SELECT COALESCE(obj_description('public.store_code_seq'::regclass, 'pg_class'), '')
+      = 'pinaka-store-code-str-000-aligned' AS aligned
+  `);
+  if (!storeCodeSequenceAligned) {
     await dataSource.query(`
-      SELECT setval(
-        'public.store_code_seq',
-        GREATEST(COALESCE((
-          SELECT MAX(substring(store_code FROM 5)::bigint)
-            FROM public.stores
-           WHERE store_code ~ '^STR-[0-9]{5,}$'
-        ), 1), 1),
-        EXISTS (SELECT 1 FROM public.stores WHERE store_code ~ '^STR-[0-9]{5,}$')
-      )
+      DO $align_store_code_seq$
+      DECLARE highest_code bigint;
+      BEGIN
+        SELECT COALESCE(MAX(substring(store_code FROM 5)::bigint), 0)
+          INTO highest_code FROM public.stores
+         WHERE store_code ~ '^STR-000[0-9]{2}$';
+        PERFORM setval('public.store_code_seq', GREATEST(highest_code, 1), highest_code > 0);
+      END;
+      $align_store_code_seq$;
+      COMMENT ON SEQUENCE public.store_code_seq IS 'pinaka-store-code-str-000-aligned'
     `);
   }
   await dataSource.query(`
@@ -1306,6 +1310,27 @@ async function assignSequentialStoreCodes(dataSource: DataSource): Promise<void>
     DROP TRIGGER IF EXISTS stores_assign_store_code ON public.stores;
     CREATE TRIGGER stores_assign_store_code BEFORE INSERT ON public.stores
       FOR EACH ROW EXECUTE PROCEDURE public.assign_store_code()
+  `);
+  await dataSource.query(`
+    DO $backfill_store_codes$
+    DECLARE store_row record; next_code bigint; assigned_code text;
+    BEGIN
+      FOR store_row IN
+        SELECT id FROM public.stores
+         WHERE store_code IS NULL OR btrim(store_code) = ''
+         ORDER BY created_at NULLS LAST, id
+         FOR UPDATE
+      LOOP
+        LOOP
+          next_code := nextval('public.store_code_seq');
+          assigned_code := 'STR-' || lpad(next_code::text, GREATEST(5, length(next_code::text)), '0');
+          EXIT WHEN NOT EXISTS (SELECT 1 FROM public.stores WHERE store_code = assigned_code);
+        END LOOP;
+        UPDATE public.stores SET store_code = assigned_code WHERE id = store_row.id;
+      END LOOP;
+    END;
+    $backfill_store_codes$;
+    ALTER TABLE public.stores ALTER COLUMN store_code SET NOT NULL
   `);
 }
 
