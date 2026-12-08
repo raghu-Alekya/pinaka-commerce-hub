@@ -22,9 +22,10 @@ import { PaymentGatewayClient } from './payments/payment-gateway.client';
 import { PayLaterConnectorController, PayLaterController } from './pay-later.controller';
 import { VoidPaymentController } from './payments/void-payment.controller';
 import { VoidPaymentService } from './payments/void-payment.service';
+import { FnbModule } from './fnb/fnb.module';
 
 @Module({
-  imports: [OrderPersistenceModule, OrderUpdatesModule, LoyaltyModule],
+  imports: [OrderPersistenceModule, OrderUpdatesModule, LoyaltyModule, FnbModule],
   // Register fixed order paths before AppController's dynamic GET /:id route.
   controllers: [CompletedOrdersController, RefundValidUserController, RefundAmountController, FullOrderRefundController, PartialOrderRefundController, CreatePaymentController, VoidPaymentController, AppController, StorePosPaymentsController, PayLaterController, PayLaterConnectorController],
   providers: [OrderResponsePresenter, OrderListPresenter, CompletedOrderPresenter, RefundAmountService, FullOrderRefundService, PartialOrderRefundService, OrderWebsiteSyncService, CreatePaymentService, VoidPaymentService, PaymentGatewayClient],
