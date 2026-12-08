@@ -84,7 +84,7 @@ export class StorePosConfigurationsService {
     const configuration = this.repository().create({
       storeId,
       configurationName: dto.configurationName,
-      configurationValue: await this.normalizeIcons(storeId, dto.configurationName, dto.configurationValue),
+      configurationValue: await this.prepareConfigurationValue(storeId, dto.configurationName, dto.configurationValue),
       createdBy: actor,
       updatedBy: actor,
     });
@@ -206,7 +206,7 @@ export class StorePosConfigurationsService {
 
     if (dto.configurationValue !== undefined) {
       const name = dto.configurationName || configuration.configurationName;
-      configuration.configurationValue = await this.normalizeIcons(
+      configuration.configurationValue = await this.prepareConfigurationValue(
         configuration.storeId,
         name,
         this.mergeConfigurationValue(name, configuration.configurationValue, dto.configurationValue),
@@ -239,7 +239,7 @@ export class StorePosConfigurationsService {
     const actor = dto.createdBy || actorId || null;
 
     if (existing) {
-      existing.configurationValue = await this.normalizeIcons(
+      existing.configurationValue = await this.prepareConfigurationValue(
         storeId,
         existing.configurationName,
         this.mergeConfigurationValue(existing.configurationName, existing.configurationValue, dto.configurationValue),
@@ -252,7 +252,7 @@ export class StorePosConfigurationsService {
     const configuration = this.repository().create({
       storeId,
       configurationName: dto.configurationName,
-      configurationValue: await this.normalizeIcons(storeId, dto.configurationName, dto.configurationValue),
+      configurationValue: await this.prepareConfigurationValue(storeId, dto.configurationName, dto.configurationValue),
       createdBy: actor,
       updatedBy: actor,
     });
@@ -684,11 +684,73 @@ export class StorePosConfigurationsService {
     return text.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || null;
   }
 
-  private async normalizeIcons(
+  private async prepareConfigurationValue(
     storeId: string,
     configurationName: string,
     value: Record<string, unknown>,
   ): Promise<Record<string, unknown>> {
+    if (configurationName === 'manage_shifts') {
+      const { shift_count, total_hours, manage_shifts } = value;
+      const hours = typeof total_hours === 'string' && total_hours.trim() ? Number(total_hours) : total_hours;
+      if (typeof shift_count !== 'number' || !Number.isInteger(shift_count) || shift_count < 1 || shift_count > 24) {
+        throw new BadRequestException('shift_count must be an integer from 1 to 24');
+      }
+      if (typeof hours !== 'number' || !Number.isFinite(hours) || hours < 1 || hours > 24) {
+        throw new BadRequestException('total_hours must be a number from 1 to 24');
+      }
+      if (!Array.isArray(manage_shifts) || manage_shifts.length !== shift_count) {
+        throw new BadRequestException('manage_shifts must contain exactly shift_count entries');
+      }
+
+      const shiftNumbers = new Set<number>();
+      const toMinutes = (time: unknown): number | null => {
+        if (typeof time !== 'string') return null;
+        const twelveHour = /^(0?[1-9]|1[0-2]):([0-5][0-9])\s+(AM|PM)$/i.exec(time.trim());
+        if (twelveHour) {
+          const hour = Number(twelveHour[1]) % 12 + (twelveHour[3].toUpperCase() === 'PM' ? 12 : 0);
+          return hour * 60 + Number(twelveHour[2]);
+        }
+        if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(time)) return null;
+        return Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+      };
+      const formatTime = (minutes: number) => {
+        const hour = Math.floor(minutes / 60);
+        const minute = String(minutes % 60).padStart(2, '0');
+        return `${String(hour % 12 || 12).padStart(2, '0')}:${minute} ${hour < 12 ? 'AM' : 'PM'}`;
+      };
+      const entries = manage_shifts.map((entry, index) => {
+        const { shift_num, name, start, end } = this.asObject(entry) ?? {};
+        const from = toMinutes(start);
+        const to = toMinutes(end);
+        if (!Number.isInteger(shift_num) || shift_num < 1 || shiftNumbers.has(shift_num) ||
+            typeof name !== 'string' || from === null || to === null) {
+          throw new BadRequestException(`Invalid shift at position ${index + 1}`);
+        }
+        shiftNumbers.add(shift_num);
+        return { shift_num, name, from, to };
+      });
+      const coverageError = `Shifts must exactly cover ${hours} hours with no overlaps.`;
+      const minutesPerDay = 24 * 60;
+      const covered = new Uint8Array(minutesPerDay);
+      let totalMinutes = 0;
+
+      for (const { from, to } of entries) {
+        const duration = to > from ? to - from : to + minutesPerDay - from;
+        for (let offset = 0; offset < duration; offset++) {
+          const minute = (from + offset) % minutesPerDay;
+          if (covered[minute]) throw new BadRequestException(coverageError);
+          covered[minute] = 1;
+        }
+        totalMinutes += duration;
+      }
+
+      if (totalMinutes !== Math.round(hours * 60)) {
+        throw new BadRequestException(coverageError);
+      }
+
+      return { shift_count, total_hours: hours, manage_shifts: entries.map(({ shift_num, name, from, to }) => ({ shift_num, name, start: formatTime(from), end: formatTime(to) })) };
+    }
+
     if (!this.images.handles(configurationName)) return value;
     return (await this.images.materialize(storeId, configurationName, value, true)).value;
   }
