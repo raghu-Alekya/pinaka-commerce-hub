@@ -8,18 +8,10 @@ import {
   IssuingCouponResponse,
   catalogLookupIds,
   periodStart,
-  positiveId,
+  uuidId,
   roundMoney,
   selectIssuingCoupons,
 } from './issuing-coupons';
-
-const PRODUCT_ARRAY = `
-  CASE
-    WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-    WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-    ELSE '[]'::jsonb
-  END
-`;
 
 const COMPLETED_ORDER = `
   (
@@ -72,7 +64,6 @@ export class IssuingCouponService implements OnModuleInit {
       const rows: Record<string, unknown>[] = await this.database().query(
         `SELECT id::text AS id,
                 store_id::text AS store_id,
-                woocommerce_coupon_id::text AS woo_id,
                 code,
                 discount_type,
                 amount,
@@ -88,7 +79,6 @@ export class IssuingCouponService implements OnModuleInit {
                 woocommerce_payload
            FROM public.store_coupons
           WHERE deleted_at IS NULL
-            AND sync_status <> 'DELETED'
             AND ($1::uuid IS NULL OR store_id = $1::uuid)
             AND EXISTS (
               SELECT 1
@@ -101,7 +91,7 @@ export class IssuingCouponService implements OnModuleInit {
                WHERE meta->>'key' = '_pinaka_enable_generate_coupon'
                  AND lower(COALESCE(meta->>'value', '')) IN ('yes', 'true', '1')
             )
-          ORDER BY woocommerce_coupon_id NULLS LAST, lower(code)`,
+          ORDER BY lower(code)`,
         [storeId],
       );
       return rows.map((row) => this.toCoupon(row));
@@ -126,29 +116,33 @@ export class IssuingCouponService implements OnModuleInit {
     }));
   }
 
-  private async findProducts(ids: number[], storeId: string | null): Promise<CatalogProduct[]> {
+  private async findProducts(ids: string[], storeId: string | null): Promise<CatalogProduct[]> {
     if (ids.length === 0) return [];
     try {
       const rows: Record<string, unknown>[] = await this.database().query(
-        `SELECT catalog.store_id::text AS store_id,
-                product->>'id' AS id,
-                product->>'parent_id' AS parent_id,
-                product->>'type' AS type,
-                product->'categories' AS categories
-           FROM public.store_products AS catalog
-           CROSS JOIN LATERAL jsonb_array_elements(${PRODUCT_ARRAY}) AS product
-          WHERE COALESCE(catalog.is_deleted, false) = false
-            AND ($1::uuid IS NULL OR catalog.store_id = $1::uuid)
-            AND product->>'id' = ANY($2::text[])`,
-        [storeId, ids.map(String)],
+        `SELECT catalog.store_id::text AS store_id,catalog.id::text AS id,NULL::text AS parent_id,
+                catalog.product_type AS type,catalog.payload->'categories' AS categories
+           FROM public.store_product_items AS catalog
+          WHERE COALESCE(catalog.is_deleted,false)=false
+            AND ($1::uuid IS NULL OR catalog.store_id=$1::uuid)
+            AND catalog.id::text=ANY($2::text[])
+         UNION ALL
+         SELECT catalog.store_id::text AS store_id,variation->>'id' AS id,catalog.id::text AS parent_id,
+                'variation'::text AS type,catalog.payload->'categories' AS categories
+           FROM public.store_product_items AS catalog
+           CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+          WHERE COALESCE(catalog.is_deleted,false)=false
+            AND ($1::uuid IS NULL OR catalog.store_id=$1::uuid)
+            AND variation->>'id'=ANY($2::text[])`,
+        [storeId, ids],
       );
       return rows.flatMap((row) => {
-        const id = positiveId(row.id);
+        const id = uuidId(row.id);
         if (!id) return [];
         return [{
           id,
           storeId: String(row.store_id),
-          parentId: positiveId(row.parent_id),
+          parentId: uuidId(row.parent_id),
           type: String(row.type || ''),
           categoryIds: this.categoryIds(row.categories),
         }];
@@ -246,9 +240,8 @@ export class IssuingCouponService implements OnModuleInit {
     const payload = row.woocommerce_payload && typeof row.woocommerce_payload === 'object'
       ? row.woocommerce_payload as Record<string, unknown>
       : {};
-    const wooId = row.woo_id === null || row.woo_id === undefined || row.woo_id === '' ? '' : String(row.woo_id);
     return {
-      id: wooId || String(row.id),
+      id: String(row.id),
       storeId: String(row.store_id),
       code: String(row.code || ''),
       discountType: String(row.discount_type || ''),
@@ -315,7 +308,7 @@ export class IssuingCouponService implements OnModuleInit {
     return match ? match[1] : null;
   }
 
-  private categoryIds(value: unknown): number[] {
+  private categoryIds(value: unknown): string[] {
     const entries = Array.isArray(value) ? value : [];
     return this.idList(entries.map((entry) => {
       if (entry && typeof entry === 'object') {
@@ -326,9 +319,9 @@ export class IssuingCouponService implements OnModuleInit {
     }));
   }
 
-  private idList(value: unknown): number[] {
+  private idList(value: unknown): string[] {
     const entries = Array.isArray(value) ? value : [];
-    return [...new Set(entries.map((entry) => positiveId(entry)).filter((id): id is number => id !== null))];
+    return [...new Set(entries.map((entry) => uuidId(entry)).filter((id): id is string => id !== null))];
   }
 
   private missingRelation(error: unknown): boolean {

@@ -1,7 +1,7 @@
 export interface DiscountRule {
   ruleId: string;
   ruleType: 'auto' | 'mixmatch' | 'multipack';
-  productIds: number[];
+  productIds: string[];
   bundlePrice: number;
   requiredQty: number;
   bundlePriceType: 'price' | 'percentage';
@@ -10,7 +10,7 @@ export interface DiscountRule {
   endDate?: string;
   minimumAmount?: string | number;
   maximumAmount?: string | number;
-  requiredProductIds?: number;
+  requiredProductIds?: string;
 }
 
 export function mapDiscountRules(payload: unknown, productId?: string): DiscountRule[] {
@@ -20,8 +20,8 @@ export function mapDiscountRules(payload: unknown, productId?: string): Discount
     ...asList(source.mix_match).map(mapMixMatchRule),
     ...asList(source.multipack).map((record, index) => mapMultipackRule(record, index)),
   ];
-  const filter = Number(productId);
-  if (!productId || !Number.isInteger(filter) || filter <= 0) return rules;
+  const filter = uuid(productId);
+  if (!filter) return rules;
   return rules.filter(rule =>
     rule.productIds.includes(filter) || rule.requiredProductIds === filter,
   );
@@ -37,8 +37,8 @@ function mapAutoRule(record: Record<string, unknown>): DiscountRule {
     bundlePriceType: record.discount_type === 'fixed_cart' || record.discount_type === 'price' ? 'price' : 'percentage',
     startDate: text(record.start_date ?? record.startDate ?? record.date_starts),
     endDate: text(record.expiry_date ?? record.end_date ?? record.endDate ?? record.date_expires),
-    minimumAmount: record.minimum_amount ?? record.minimumAmount ?? '',
-    maximumAmount: record.maximum_amount ?? record.maximumAmount ?? '',
+    minimumAmount: text(record.minimum_amount ?? record.minimumAmount),
+    maximumAmount: text(record.maximum_amount ?? record.maximumAmount),
     active: record.active !== false,
   };
 }
@@ -79,13 +79,18 @@ function ruleKey(record: Record<string, unknown>): string | number {
   return typeof id === 'string' || typeof id === 'number' ? id : '';
 }
 
-function productIds(value: unknown): number[] {
+function productIds(value: unknown): string[] {
   const values = Array.isArray(value) ? value : value === undefined || value === null || value === '' ? [] : [value];
-  return values.map(item => Number(item)).filter(item => Number.isInteger(item) && item > 0);
+  return [...new Set(values.map(item => uuid(item)).filter((item): item is string => item !== null))];
 }
 
-function firstId(value: unknown): number {
-  return productIds(value)[0] ?? 0;
+function firstId(value: unknown): string | undefined {
+  return productIds(value)[0];
+}
+
+function uuid(value: unknown): string | null {
+  const id = String(value ?? '').trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
 }
 
 function amount(value: unknown): number {

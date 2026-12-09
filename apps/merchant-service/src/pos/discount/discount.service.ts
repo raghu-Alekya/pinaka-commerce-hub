@@ -1,11 +1,10 @@
 import { DataSource, EntityManager } from 'typeorm';
 import { createMissingTables } from '@pinaka-delivery-hub/database';
 import { StoreDiscountEntity } from '../../entities/store-discount.entity';
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, InternalServerErrorException, NotFoundException, OnModuleInit } from '@nestjs/common';
-import { createDecipheriv, createHash } from 'node:crypto';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { randomUUID } from 'node:crypto';
 import { MerchantRepository } from '../../modules/merchant/merchant.repository';
 import { mapDiscountRules } from './discount-rule.model';
-import { WordPressResponseException } from './wordpress-response.exception';
 
 @Injectable()
 export class DiscountService implements OnModuleInit {
@@ -46,21 +45,20 @@ export class DiscountService implements OnModuleInit {
   }
 
   async sync(storeId: string, role?: string) {
-    // Keep WooCommerce imports explicit: this is invoked by the sync POST only.
-    const connection = await this.requireWordPressConnection(storeId, role);
-    const result = await this.syncStoreDiscountsFromWordPress(connection);
-    return { success: true, storeId: connection.storeId, ...result };
+    const store = await this.requireDiscountStore(storeId, role);
+    const { data } = await this.listStoredDiscounts(store.id, {}, undefined);
+    return { success: true, storeId: store.id, localOnly: true,
+      discountCount: data.auto.length + data.mix_match.length + data.multipack.length,
+      skippedCount: 0, usageSyncPendingCount: 0 };
   }
 
   async list(storeId: string, role?: string, query: Record<string, string> = {}) {
-    await this.requireWordPressConnection(storeId, role);
-    // Page refreshes must never import remote changes; only sync() refreshes this snapshot.
-    return this.listStoredDiscounts(storeId, query, query.type);
+    const store = await this.requireDiscountStore(storeId, role);
+    return this.listStoredDiscounts(store.id, query, query.type);
   }
 
   async listForMerchant(storeId: string, actor: { id?: string; merchantId?: string; storeId?: string } | undefined, query: Record<string, string> = {}) {
     const store = await this.resolveMerchantStore(storeId, actor);
-    await this.resolveWordPressConnection(store.id);
     return this.listStoredDiscounts(store.id, query, query.type);
   }
 
@@ -105,69 +103,47 @@ export class DiscountService implements OnModuleInit {
   }
 
   async applyToOrder(storeId: string, orderId: string, body: Record<string, unknown>, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
-    return this.wordpressRequest(connection, `custom-discount/apply/${encodeURIComponent(orderId)}`, 'POST', body);
+    await this.requireDiscountStore(storeId, role);
+    throw new BadRequestException('Apply discounts through the local order API');
   }
 
   async removeFromOrder(storeId: string, orderId: string, body: Record<string, unknown>, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
-    return this.wordpressRequest(connection, `custom-discount/remove/${encodeURIComponent(orderId)}`, 'POST', body);
+    await this.requireDiscountStore(storeId, role);
+    throw new BadRequestException('Remove discounts through the local order API');
   }
 
   async productsByIds(storeId: string, body: Record<string, unknown>, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
-    return this.wordpressRequest(connection, 'custom-discount/by-ids', 'POST', body);
+    const store = await this.requireDiscountStore(storeId, role);
+    const ids = this.requestedProductIds(body);
+    if (!ids.length) return { success: true, data: [] };
+    const rows = await this.merchants.requireDataSource().query(
+      `SELECT id::text AS id,name,sku,product_type AS type,regular_price::text AS regular_price,
+              sale_price::text AS sale_price,COALESCE(sale_price,regular_price)::text AS price,payload
+         FROM public.store_product_items
+        WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false AND id::text=ANY($2::text[])
+        ORDER BY name,id`, [store.id, ids]);
+    return { success: true, data: rows };
   }
 
   async create(storeId: string, input: Record<string, any>, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
+    const store = await this.requireDiscountStore(storeId, role);
     const group = this.discountGroup(input.type);
     this.validateCreateInput(group, input);
+    await this.validateDiscountProductReferences(store.id, input);
     await this.validateDiscountPrice(storeId, group, input);
-    await this.assertDiscountIsUnique(connection, group, input);
-    if (group === 'multipack') await this.assertMultipackRuleIsUnique(connection, input);
-    const body = this.toWordPressPayload({ ...input, type: group });
-    let previousMultipackIds: Set<string> | undefined;
-    if (group === 'multipack') {
-      try {
-        const before = await this.wordpressRequest(connection, 'custom-discount/get-all-discounts-for-admin', 'GET', undefined, { page: '1', per_page: '100' });
-        previousMultipackIds = new Set((before?.data?.multipack ?? []).map((item: any) => String(item.id)));
-      } catch (error: any) {
-        console.warn(`[Discount sync] Could not snapshot Multipack IDs for store ${connection.storeId}: ${error?.message ?? 'unknown error'}`);
-      }
-    }
-    const response = await this.wordpressRequest(connection, 'custom-discount/create-discount', 'POST', body);
-    let wordpressId = response.discount_id ?? response.id;
-    // The original Multipack create response has no ID. Resolve it from the existing list API
-    // and add the ID to PCH's response as well as retaining the local mapping.
-    if (wordpressId === undefined && group === 'multipack' && previousMultipackIds) {
-      try {
-        const after = await this.wordpressRequest(connection, 'custom-discount/get-all-discounts-for-admin', 'GET', undefined, { page: '1', per_page: '100' });
-        wordpressId = (after?.data?.multipack ?? []).find((item: any) => !previousMultipackIds!.has(String(item.id)))?.id;
-      } catch (error: any) {
-        console.warn(`[Discount sync] Could not resolve new Multipack ID for store ${connection.storeId}: ${error?.message ?? 'unknown error'}`);
-      }
-    }
-    if (wordpressId !== undefined && wordpressId !== null) {
-      const sourceRecord = await this.fetchWordPressDiscount(connection, group, wordpressId);
-      const record = this.canonicalizeRequestRecord({
-        ...(sourceRecord ? this.canonicalizeWordPressRecord(sourceRecord) : {}),
-        ...input,
-        ...body,
-      });
-      Object.assign(record, { id: wordpressId });
-      await this.saveDiscount(connection.storeId, group, record);
-    }
-    return group === 'multipack' && wordpressId !== undefined && wordpressId !== null
-      ? { ...response, id: wordpressId }
-      : response;
+    await this.assertDiscountIsUnique(store.id, group, input);
+    if (group === 'multipack') await this.assertMultipackRuleIsUnique(store.id, input);
+    const body = this.toDiscountRecord({ ...input, type: group });
+    const id = randomUUID();
+    const record = this.canonicalizeRequestRecord({ ...input, ...body, id, type: group });
+    await this.saveDiscount(store.id, group, record);
+    return { success: true, message: group === 'multipack' ? 'Multipack discount saved successfully.' : 'Discount created successfully.', id, discount_id: id };
   }
 
   async update(storeId: string, type: string, id: string, input: Record<string, any>, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
+    const store = await this.requireDiscountStore(storeId, role);
     const group = this.discountGroup(type);
-    const previous = await this.findStoredDiscount(connection.storeId, group, id);
-    const wordpressId = previous.wordpressId ?? previous.id;
+    const previous = await this.findStoredDiscount(store.id, group, id);
     const merged = { ...previous, ...input, type: group };
     if (input.product_id !== undefined && input.main_product_id === undefined) merged.main_product_id = input.product_id;
     if (input.main_product_id !== undefined && input.product_id === undefined) merged.product_id = input.main_product_id;
@@ -190,36 +166,22 @@ export class DiscountService implements OnModuleInit {
     if (input.quantity !== undefined && input.qty === undefined) merged.qty = input.quantity;
     if (input.required_quantity !== undefined && input.qty === undefined && input.quantity === undefined) merged.qty = input.required_quantity;
     this.validateCreateInput(group, merged);
+    await this.validateDiscountProductReferences(store.id, merged);
     await this.validateDiscountPrice(storeId, group, merged);
-    await this.assertDiscountIsUnique(connection, group, merged, [id, String(wordpressId)]);
-    if (group === 'multipack') await this.assertMultipackRuleIsUnique(connection, merged, [id, String(wordpressId)]);
-    const body = { ...this.toWordPressPayload(merged), discount_id: Number(wordpressId) };
-    const response = await this.wordpressRequest(connection, 'custom-discount/update-discount', 'POST', body);
-    const sourceRecord = await this.fetchWordPressDiscount(connection, group, wordpressId);
-    const baseRecord = sourceRecord
-      ? this.canonicalizeWordPressRecord(sourceRecord)
-      : previous;
-    const record = this.canonicalizeRequestRecord({ ...baseRecord, ...merged, ...this.toWordPressPayload(merged) });
-    Object.assign(record, {
-      id: wordpressId,
-    });
-    // saveDiscount writes the store_discounts snapshot in one transaction.
-    // Surface a local write failure instead of reporting a complete update.
-    await this.saveDiscount(connection.storeId, group, record, id);
-    return response;
+    await this.assertDiscountIsUnique(store.id, group, merged, [id]);
+    if (group === 'multipack') await this.assertMultipackRuleIsUnique(store.id, merged, [id]);
+    const body = this.toDiscountRecord(merged);
+    const record = this.canonicalizeRequestRecord({ ...previous, ...merged, ...body, id, type: group });
+    await this.saveDiscount(store.id, group, record, id);
+    return { success: true, message: group === 'multipack' ? 'Multipack discount updated successfully.' : 'Discount updated successfully.', id, discount_id: id };
   }
 
   async remove(storeId: string, type: string, id: string, role?: string) {
-    const connection = await this.requireWordPressConnection(storeId, role);
+    const store = await this.requireDiscountStore(storeId, role);
     const group = this.discountGroup(type);
-    const previous = await this.findStoredDiscount(connection.storeId, group, id);
-    const response = await this.wordpressRequest(connection, 'custom-discount/delete-discount', 'POST', {
-      id: Number(previous.wordpressId ?? previous.id), type: group,
-    });
-    if (response.success === true) {
-      await this.persistWithoutChangingResponse(() => this.removeDiscount(connection.storeId, group, id), connection.storeId);
-    }
-    return response;
+    await this.findStoredDiscount(store.id, group, id);
+    await this.removeDiscount(store.id, group, id);
+    return { success: true, message: 'Discount deleted successfully', id, type: group };
   }
 
   private discountGroup(type: string): 'auto' | 'mix_match' | 'multipack' {
@@ -247,7 +209,7 @@ export class DiscountService implements OnModuleInit {
     if (group === 'multipack') {
       const productId = input.product_id ?? input.main_product_id;
       const quantity = input.qty ?? input.quantity ?? input.required_quantity;
-      if (!this.isPositiveInteger(productId)) throw new BadRequestException('product_id must be a positive integer for multipack discounts');
+      if (!this.isUuid(productId)) throw new BadRequestException('product_id must be a store_product_items UUID for multipack discounts');
       if (!this.isPositiveInteger(quantity)) throw new BadRequestException('qty must be a positive integer for multipack discounts');
     }
   }
@@ -257,7 +219,41 @@ export class DiscountService implements OnModuleInit {
     return value !== undefined && value !== null && String(value).trim() !== '' && Number.isInteger(number) && number > 0;
   }
 
-  /** Validate fixed-price offers against the saved product catalog before forwarding them to WordPress. */
+  private isUuid(value: unknown): value is string {
+    return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.trim());
+  }
+
+  private requestedProductIds(body: Record<string, unknown>): string[] {
+    const raw = body.ids ?? body.product_ids ?? body.productIds ?? body.products ?? [];
+    const values = Array.isArray(raw) ? raw : [raw];
+    return [...new Set(values.map(value => String(value ?? '').trim()).filter(value => this.isUuid(value)))];
+  }
+
+  private async validateDiscountProductReferences(storeId: string, input: Record<string, any>) {
+    const values = [
+      input.product_id, input.main_product_id, input.productId,
+      ...(Array.isArray(input.product_ids) ? input.product_ids : []),
+      ...(Array.isArray(input.discount_product_ids) ? input.discount_product_ids : []),
+      ...(Array.isArray(input.required_product_ids) ? input.required_product_ids : []),
+      ...(Array.isArray(input.required_products) ? input.required_products : []),
+      input.required_product_id,
+    ].filter(value => value !== undefined && value !== null && String(value).trim() !== '');
+    const ids = [...new Set(values.map(value => String(value).trim()))];
+    if (ids.some(id => !this.isUuid(id))) throw new BadRequestException('Discount product IDs must be store_product_items UUIDs');
+    if (!ids.length) return;
+    const rows = await this.merchants.requireDataSource().query(
+      `SELECT id::text AS id FROM public.store_product_items
+        WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false AND id::text=ANY($2::text[])
+       UNION
+       SELECT variation->>'id' AS id FROM public.store_product_items catalog
+       CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+        WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND variation->>'id'=ANY($2::text[])`, [storeId, ids]);
+    const found = new Set(rows.map((row: { id: string }) => row.id));
+    const missing = ids.filter(id => !found.has(id));
+    if (missing.length) throw new BadRequestException(`Discount products are not present in store_product_items: ${missing.join(', ')}`);
+  }
+
+  /** Validate fixed-price offers against the store_product_items catalog. */
   private async validateDiscountPrice(storeId: string, group: 'auto' | 'mix_match' | 'multipack', input: Record<string, any>) {
     const discountType = String(input.discount_type ?? '').toLowerCase();
     // Multipack percentages are percentages off the qualifying pack subtotal;
@@ -273,33 +269,34 @@ export class DiscountService implements OnModuleInit {
     const amount = Number(input.amount);
     if (!Number.isFinite(amount) || amount < 0) throw new BadRequestException('amount must be a valid discount price');
 
-    let ids: number[];
-    if (group === 'mix_match') ids = this.discountProductIds(input) ?? [];
-    else ids = [Number(input.product_id ?? input.main_product_id)].filter(id => Number.isSafeInteger(id) && id > 0);
+    let ids: string[];
+    if (group === 'mix_match') ids = (this.discountProductIds(input) ?? []).map(String);
+    else ids = [String(input.product_id ?? input.main_product_id ?? '')].filter(id => this.isUuid(id));
     if (!ids.length) throw new BadRequestException('A product is required to validate the discount price');
 
-    const [table] = await this.merchants.requireDataSource().query("SELECT to_regclass('public.store_products') AS name");
-    if (!table?.name) throw new BadRequestException('Sync products for this store before creating or updating fixed-price discounts');
     const rows = await this.merchants.requireDataSource().query(
-      `SELECT product->>'id' AS id,
-              COALESCE(NULLIF(product->>'price',''), NULLIF(product->>'sale_price',''), NULLIF(product->>'regular_price','')) AS price
-         FROM public.store_products AS catalog
-         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) AS product
-        WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false
-          AND product->>'id' ~ '^[0-9]+$' AND (product->>'id')::bigint = ANY($2::bigint[])`,
+      `SELECT id::text AS id,COALESCE(sale_price,regular_price)::text AS price
+         FROM public.store_product_items
+        WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false AND id::text=ANY($2::text[])
+       UNION ALL
+       SELECT variation->>'id' AS id,
+              COALESCE(NULLIF(variation->>'sale_price',''),NULLIF(variation->>'regular_price',''),NULLIF(variation->>'price','')) AS price
+         FROM public.store_product_items catalog
+         CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+        WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND variation->>'id'=ANY($2::text[])`,
       [storeId, ids],
     );
-    const products = new Map(rows.map((row: { id: string; price: string | null }) => [Number(row.id), row.price === null ? NaN : Number(row.price)]));
+    const products = new Map(rows.map((row: { id: string; price: string | null }) => [String(row.id), row.price === null ? NaN : Number(row.price)]));
     const missing = ids.filter(id => !products.has(id));
     if (missing.length) throw new BadRequestException(`Products not found in store catalog: ${missing.join(', ')}`);
     const invalid = ids.filter(id => !Number.isFinite(products.get(id)) || Number(products.get(id)) < 0);
-    if (invalid.length) throw new BadRequestException(`Product price is missing for: ${invalid.join(', ')}; sync the store products and retry`);
+    if (invalid.length) throw new BadRequestException(`Product price is missing for: ${invalid.join(', ')}`);
     const productPrice = ids.reduce((total, id) => total + Number(products.get(id)), 0)
       * (group === 'multipack' ? Number(input.qty ?? input.quantity ?? input.required_quantity ?? 1) : 1);
     if (amount >= productPrice) throw new BadRequestException(`Discount price must be lower than the product price (${productPrice.toFixed(2)})`);
   }
 
-  private toWordPressPayload(input: Record<string, any>) {
+  private toDiscountRecord(input: Record<string, any>) {
     const type = this.discountGroup(input.type);
     const commonFields = ['discount_type', 'amount', 'date_starts', 'date_expires'];
     const typeFields: Record<typeof type, string[]> = {
@@ -313,9 +310,7 @@ export class DiscountService implements OnModuleInit {
     const output: Record<string, any> = { type };
     for (const key of allowed) if (input[key] !== undefined) output[key] = input[key];
     if (type === 'multipack' && ['percent', 'percentage'].includes(String(output.discount_type ?? '').toLowerCase())) {
-      // The WordPress multipack handler recognizes the exact value "percent"
-      // and persists it with a % suffix. Forward a canonical type so both API
-      // aliases are applied as percentages instead of fixed currency amounts.
+      // Store percentage multipacks in one canonical form.
       output.discount_type = 'percent';
     }
     for (const [snakeCase, camelCase] of [['usage_limit', 'usageLimit'], ['usage_count', 'usageCount']] as const) {
@@ -325,8 +320,7 @@ export class DiscountService implements OnModuleInit {
     }
     const mainProductId = input.main_product_id ?? input.product_id;
     if (mainProductId !== undefined) {
-      // Keep both names for the custom WordPress endpoint and the admin table,
-      // which may read the main product from main_product_id.
+      // Preserve both product field aliases used by existing clients.
       output.product_id = mainProductId;
       output.main_product_id = mainProductId;
     }
@@ -429,7 +423,7 @@ export class DiscountService implements OnModuleInit {
   }
 
   private async assertDiscountIsUnique(
-    connection: { storeId: string; wordpressUrl: string; wordpressJwt: string },
+    storeId: string,
     group: string,
     input: Record<string, any>,
     excludedIds: string[] = [],
@@ -439,12 +433,8 @@ export class DiscountService implements OnModuleInit {
     const name = this.discountName(input);
     if (!name?.trim()) throw new BadRequestException('code is required');
     const normalizedName = this.normalizeDiscountName(name);
-    let localRecords: Record<string, any>[] = [];
-    if (typeof this.merchants?.requireDataSource === 'function') {
-      const localPayload = await this.readDiscountPayload(connection.storeId);
-      localRecords = Array.isArray(localPayload[group]) ? localPayload[group] : [];
-    }
-    const records = [...localRecords, ...await this.fetchWordPressDiscounts(connection, group)];
+    const localPayload = await this.readDiscountPayload(storeId);
+    const records: Record<string, any>[] = Array.isArray(localPayload[group]) ? localPayload[group] : [];
     const excluded = new Set(excludedIds.map(String));
     const duplicate = records.find(record => {
       const existingName = this.discountName(record);
@@ -459,21 +449,17 @@ export class DiscountService implements OnModuleInit {
   }
 
   private async assertMultipackRuleIsUnique(
-    connection: { storeId: string; wordpressUrl: string; wordpressJwt: string },
+    storeId: string,
     input: Record<string, any>,
     excludedIds: string[] = [],
   ) {
     const ids: unknown[] = [input.product_id ?? input.main_product_id ?? input.productId];
     const quantity = Number(input.qty ?? input.quantity ?? input.required_quantity);
-    if (!this.isPositiveInteger(ids[0]) || !Number.isInteger(quantity) || quantity < 1) {
-      throw new BadRequestException('Multipack discounts require a product_id and positive integer qty');
+    if (!this.isUuid(ids[0]) || !Number.isInteger(quantity) || quantity < 1) {
+      throw new BadRequestException('Multipack discounts require a product UUID and positive integer qty');
     }
-    let localRecords: Record<string, any>[] = [];
-    if (typeof this.merchants?.requireDataSource === 'function') {
-      const localPayload = await this.readDiscountPayload(connection.storeId);
-      localRecords = Array.isArray(localPayload.multipack) ? localPayload.multipack : [];
-    }
-    const records = [...localRecords, ...await this.fetchWordPressDiscounts(connection, 'multipack')];
+    const localPayload = await this.readDiscountPayload(storeId);
+    const records: Record<string, any>[] = Array.isArray(localPayload.multipack) ? localPayload.multipack : [];
     const excluded = new Set(excludedIds.map(String));
     for (const productId of ids) {
       const duplicate = records.find(record =>
@@ -490,30 +476,9 @@ export class DiscountService implements OnModuleInit {
     return typeof name === 'string' ? name : undefined;
   }
 
-  private async fetchWordPressDiscounts(
-    connection: { wordpressUrl: string; wordpressJwt: string },
-    group: string,
-  ): Promise<Record<string, any>[]> {
-    const records: Record<string, any>[] = [];
-    for (let page = 1; page <= 100; page++) {
-      const response = await this.wordpressRequest(
-        connection,
-        'custom-discount/get-all-discounts-for-admin',
-        'GET',
-        undefined,
-        { page: String(page), per_page: '100' },
-      );
-      const pageRecords = response?.data?.[group];
-      if (Array.isArray(pageRecords)) records.push(...pageRecords.filter((record: any) => record && typeof record === 'object'));
-      const hasMore = response?.pagination?.has_more === true;
-      if (!hasMore && (!Array.isArray(pageRecords) || pageRecords.length < 100)) return records;
-    }
-    throw new BadRequestException(`Discount pagination limit reached while validating ${group} discounts`);
-  }
-
-  private canonicalizeWordPressRecord(record: Record<string, any>) {
+  private canonicalizeRecord(record: Record<string, any>) {
     const canonical = { ...record };
-    // The custom WordPress endpoint has returned both WooCommerce snake_case
+    // The custom commerce endpoint has returned both external commerce snake_case
     // fields and camelCase fields over time. Keep the stored/API shape aligned
     // with the snake_case names used by discount updates and consumers.
     if (canonical.usage_limit === undefined && canonical.usageLimit !== undefined) {
@@ -559,52 +524,6 @@ export class DiscountService implements OnModuleInit {
     return canonical;
   }
 
-  private async fetchWordPressDiscount(
-    connection: { wordpressUrl: string; wordpressJwt: string },
-    group: string,
-    id: string | number,
-  ): Promise<Record<string, any> | undefined> {
-    try {
-      for (let page = 1; page <= 100; page++) {
-        const response = await this.wordpressRequest(
-          connection,
-          'custom-discount/get-all-discounts-for-admin',
-          'GET',
-          undefined,
-          { page: String(page), per_page: '100' },
-        );
-        const records = response?.data?.[group];
-        if (Array.isArray(records)) {
-          const record = records.find((item: any) => String(item?.id) === String(id));
-          if (record) return record;
-        }
-        const hasMore = response?.pagination?.has_more === true;
-        if (!hasMore && (!Array.isArray(records) || records.length < 100)) break;
-      }
-    } catch {
-      // A successful write should still be mirrored locally using the request values
-      // if WooCommerce's read-after-write list request is temporarily unavailable.
-    }
-    return undefined;
-  }
-
-  private async pushUsageCountToWordPress(
-    connection: { wordpressUrl: string; wordpressJwt: string },
-    group: string,
-    discountId: string | number,
-    usageCount: number,
-  ): Promise<boolean> {
-    const response = await this.wordpressRequest(connection, 'custom-discount/update-discount', 'POST', {
-      type: group,
-      discount_id: Number(discountId),
-      usage_count: usageCount,
-    });
-    if (response?.success === false) return false;
-    const refreshed = await this.fetchWordPressDiscount(connection, group, discountId);
-    const persistedCount = Number(refreshed?.usage_count ?? refreshed?.usageCount);
-    return Number.isFinite(persistedCount) && persistedCount === usageCount;
-  }
-
   private async listStoredDiscounts(storeId: string, query: Record<string, string>, type?: string) {
     const payload = await this.readDiscountPayload(storeId);
     const grouped = {
@@ -628,37 +547,16 @@ export class DiscountService implements OnModuleInit {
     return { data: data[group], pagination };
   }
 
-  private async wordpressRequest(connection: { wordpressUrl: string; wordpressJwt: string }, path: string, method: string, body?: any, query: Record<string, string> = {}) {
-    const url = new URL(`${connection.wordpressUrl.replace(/\/+$/, '')}/wp-json/pinaka-pos/v1/${path}`);
-    for (const [key, value] of Object.entries(query)) if (value !== undefined) url.searchParams.set(key, value);
-    const response = await fetch(url, {
-      method, headers: { Accept: 'application/json', Authorization: `Bearer ${connection.wordpressJwt}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-      ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(30000),
-    });
-    const result: any = await response.json().catch(() => ({}));
-    if (!response.ok) throw new WordPressResponseException(result, response.status);
-    return result;
-  }
-
   private async findStoredDiscount(storeId: string, group: string, id: string) {
     const payload = await this.readDiscountPayload(storeId);
     const discount = (payload[group] ?? []).find((item: any) => this.discountMatchesId(item, id));
-    return discount ?? { id: Number(id), wordpressId: Number(id) };
+    if (!discount) throw new NotFoundException(`Discount '${id}' not found for type '${group}'`);
+    return discount;
   }
 
   private discountMatchesId(record: Record<string, any>, id: string) {
     return [record.id, record.pchId, record.wordpressId]
       .some(candidate => candidate !== undefined && candidate !== null && String(candidate) === id);
-  }
-
-  private async persistWithoutChangingResponse(operation: () => Promise<void>, storeId: string) {
-    try {
-      await operation();
-    } catch (error: any) {
-      // The WooCommerce operation already succeeded. Keep its public response intact;
-      // a later explicit discount sync can rebuild the mapping. Do not include connection credentials in logs.
-      console.error(`[Discount sync] Local mapping write failed for store ${storeId}: ${error?.message ?? 'unknown error'}`);
-    }
   }
 
   private async readDiscountPayload(storeId: string) {
@@ -682,7 +580,7 @@ export class DiscountService implements OnModuleInit {
           record.pch_used_applications_by_order = current.pch_used_applications_by_order;
         }
         // Once a local snapshot exists, PCH is authoritative. A stale or
-        // divergent WordPress count must not replace the PCH value.
+        // divergent commerce count must not replace the PCH value.
         record.usage_count = currentUsed;
         record.usageCount = currentUsed;
         record.pch_usage_sync_pending = current?.pch_usage_sync_pending === true
@@ -707,225 +605,27 @@ export class DiscountService implements OnModuleInit {
     const canonicalPayload: Record<string, any[]> = {};
     for (const group of ['auto', 'mix_match', 'multipack']) {
       canonicalPayload[group] = (Array.isArray(payload[group]) ? payload[group] : [])
-        .map(record => this.canonicalizeWordPressRecord(record));
+        .map(record => this.canonicalizeRecord(record));
     }
     await manager.query(`INSERT INTO public.store_discounts (store_id,payload) VALUES ($1::uuid,$2::jsonb)
       ON CONFLICT (store_id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now(),is_deleted=false`, [storeId, JSON.stringify(canonicalPayload)]);
   }
 
-  async syncStoreDiscountsFromWordPress(params: {
-    storeId: string;
-    wordpressUrl: string;
-    wordpressJwt: string;
-  }): Promise<{ discountCount: number; skippedCount: number; usageSyncPendingCount: number }> {
-    const [table] = await this.merchants.requireDataSource().query("SELECT to_regclass('public.store_products') AS name");
-    if (!table?.name) throw new BadRequestException('Sync products for this store before syncing discounts');
-    const [saved] = await this.merchants.requireDataSource().query(
-      'SELECT payload FROM public.store_products WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false',
-      [params.storeId],
-    );
-    if (!saved || !Array.isArray(saved.payload)) {
-      throw new BadRequestException('Sync products for this store before syncing discounts');
-    }
-    const payload: Record<string, Record<string, unknown>[]> = { auto: [], mix_match: [], multipack: [] };
-    const localPayload = await this.readDiscountPayload(params.storeId);
-    const wordpressUsageByDiscount = new Map<string, number>();
-    const seen = new Set<string>();
-    let skippedCount = 0;
-    let completed = false;
-    for (let page = 1; page <= 1000; page++) {
-      const url = new URL(params.wordpressUrl.replace(/\/+$/, '') + '/wp-json/pinaka-pos/v1/custom-discount/get-all-discounts-for-admin');
-      url.searchParams.set('page', String(page));
-      url.searchParams.set('per_page', '100');
-      const response = await fetch(url, {
-        headers: { Accept: 'application/json', Authorization: 'Bearer ' + params.wordpressJwt },
-        signal: AbortSignal.timeout(30000),
-      });
-      const body: any = await response.json().catch(() => ({}));
-      if (!response.ok) throw new WordPressResponseException(body, response.status);
-      if (!body || !body.data || typeof body.data !== 'object') throw new BadRequestException('Invalid WordPress discounts response');
-      for (const group of Object.keys(payload)) {
-        const discounts = body.data[group] ?? [];
-        if (!Array.isArray(discounts)) throw new BadRequestException('Invalid WordPress discount group: ' + group);
-        for (const discount of discounts) {
-          if (!discount || typeof discount !== 'object' || discount.id === undefined) throw new BadRequestException('Invalid WordPress discount record');
-          const key = group + ':' + discount.id;
-          if (seen.has(key)) continue;
-          seen.add(key);
-          const localRecords = Array.isArray(localPayload[group]) ? localPayload[group] : [];
-          const localRecord = localRecords.find((item: any) => this.discountMatchesId(item, String(discount.id)));
-          wordpressUsageByDiscount.set(
-            group + ':' + String(discount.id),
-            Math.max(Number(discount.usage_count ?? discount.usageCount ?? 0), 0),
-          );
-          if (localRecord) {
-            const localUsage = Math.max(Number(localRecord.usage_count ?? localRecord.usageCount ?? 0), 0);
-            const remoteUsage = Math.max(Number(discount.usage_count ?? discount.usageCount ?? 0), 0);
-            const usedOrderIds = Array.isArray(localRecord.pch_used_order_ids)
-              ? localRecord.pch_used_order_ids.map(String)
-              : [];
-            const applicationsByOrder = localRecord.pch_used_applications_by_order
-              && typeof localRecord.pch_used_applications_by_order === 'object'
-              ? localRecord.pch_used_applications_by_order
-              : undefined;
-            let usageSynced = localRecord.pch_usage_sync_pending !== true && remoteUsage === localUsage;
-            if (!usageSynced) {
-              try {
-                usageSynced = await this.pushUsageCountToWordPress(
-                  { wordpressUrl: params.wordpressUrl, wordpressJwt: params.wordpressJwt },
-                  group,
-                  discount.id,
-                  localUsage,
-                );
-              } catch (error: any) {
-                console.warn(`[Discount sync] Usage update failed for ${group} discount ${discount.id}: ${error?.message ?? 'unknown error'}`);
-              }
-            }
-            discount.usage_count = localUsage;
-            discount.usageCount = discount.usage_count;
-            discount.pch_usage_sync_pending = !usageSynced;
-            if (usedOrderIds.length) discount.pch_used_order_ids = usedOrderIds;
-            if (applicationsByOrder) discount.pch_used_applications_by_order = applicationsByOrder;
-          }
-          // Mirror all discounts from WooCommerce. A discount can reference products
-          // that are not present in the local product snapshot; filtering those here
-          // makes sync and get-all disagree with the source and silently loses rules.
-          payload[group].push(discount);
-        }
-      }
-      const pageHasRecords = ['auto', 'mix_match', 'multipack'].some(group =>
-        Array.isArray(body.data[group]) && body.data[group].length > 0,
-      );
-      if (body.pagination?.has_more === true) continue;
-      // Some plugin versions omit pagination when every group is empty.
-      if (!pageHasRecords || body.pagination?.has_more === false) {
-        completed = true;
-        break;
-      }
-    }
-    if (!completed) throw new BadRequestException('Discount pagination limit reached; saved discounts were not replaced');
-    await this.merchants.requireDataSource().transaction(async manager => {
-      // The network sync above can take long enough for an order transaction to
-      // add usage. Re-read while holding the snapshot row lock so this refresh
-      // never replaces a newer PCH usage ledger with the earlier snapshot.
-      const [latestRow] = await manager.query(
-        `SELECT payload FROM public.store_discounts
-          WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false FOR UPDATE`,
-        [params.storeId],
-      );
-      const latestPayload = latestRow?.payload ?? { auto: [], mix_match: [], multipack: [] };
-      for (const group of ['auto', 'mix_match', 'multipack']) {
-        for (const discount of payload[group]) {
-          const current = (Array.isArray(latestPayload[group]) ? latestPayload[group] : [])
-            .find((item: any) => this.discountMatchesId(item, String(discount.id)));
-          if (!current) continue;
-          const currentUsage = Math.max(Number(current.usage_count ?? current.usageCount ?? 0), 0);
-          discount.usage_count = currentUsage;
-          discount.usageCount = currentUsage;
-          if (Array.isArray(current.pch_used_order_ids)) {
-            discount.pch_used_order_ids = current.pch_used_order_ids.map(String);
-          }
-          if (current.pch_used_applications_by_order
-            && typeof current.pch_used_applications_by_order === 'object') {
-            discount.pch_used_applications_by_order = current.pch_used_applications_by_order;
-          }
-          const wordpressUsage = wordpressUsageByDiscount.get(group + ':' + String(discount.id));
-          discount.pch_usage_sync_pending = current.pch_usage_sync_pending === true
-            || (wordpressUsage !== undefined && wordpressUsage !== currentUsage);
-        }
-      }
-      // A WooCommerce refresh can omit a rule that still has a PCH order ledger.
-      // Preserve those locally applied discounts when replacing the full snapshot.
-      for (const group of ['auto', 'mix_match', 'multipack']) {
-        const incoming = payload[group];
-        const incomingIds = new Set(incoming.map((item: any) => String(item?.id ?? item?.discount_id ?? item?.wordpressId ?? '')));
-        for (const current of Array.isArray(latestPayload[group]) ? latestPayload[group] : []) {
-          const currentId = current?.id ?? current?.discount_id ?? current?.wordpressId;
-          if (currentId === undefined || currentId === null || incomingIds.has(String(currentId))) continue;
-          const used = Number(current.usage_count ?? current.usageCount ?? 0);
-          const orderIds = Array.isArray(current.pch_used_order_ids) ? current.pch_used_order_ids : [];
-          const applications = current.pch_used_applications_by_order;
-          if (!(Number.isFinite(used) && used > 0) && !orderIds.length
-            && !(applications && typeof applications === 'object' && Object.keys(applications).length)) continue;
-          const retained = this.canonicalizeWordPressRecord(current);
-          retained.usage_count = Math.max(Number.isFinite(used) ? Math.max(0, used) : 0, orderIds.length);
-          incoming.push(retained);
-          incomingIds.add(String(currentId));
-        }
-      }
-      await this.writeDiscountSnapshot(manager, params.storeId, payload);
-    });
-    return {
-      discountCount: Object.values(payload).reduce((sum, items) => sum + items.length, 0),
-      skippedCount,
-      usageSyncPendingCount: Object.values(payload).flat().filter(item => item.pch_usage_sync_pending === true).length,
-    };
+  async syncStoreDiscountsFromWordPress(_params: { storeId: string; wordpressUrl: string; wordpressJwt: string }) {
+    throw new BadRequestException('External discount synchronization is disabled; manage discounts locally');
   }
 
-  private connectorEncryptionKey(): Buffer {
-    const keyValue = process.env.STORE_CONFIG_ENCRYPTION_KEY;
-    const key = keyValue
-      ? Buffer.from(keyValue, 'base64')
-      : createHash('sha256').update(process.env.AUTH_JWT_SECRET || 'pdh-local-development-secret-change-me').digest();
-    if (key.length !== 32) {
-      throw new InternalServerErrorException('STORE_CONFIG_ENCRYPTION_KEY must be a base64-encoded 32-byte key');
-    }
-    return key;
-  }
-
-  private decryptConnectorSecret(value: string): string {
-    const [version, ivPart, ciphertextPart, tagPart] = value.split(':');
-    if (version !== 'v1' || !ivPart || !ciphertextPart || !tagPart) {
-      throw new BadRequestException(
-        'The saved WordPress JWT is no longer valid. Edit the website connection and save the JWT token again.',
-      );
-    }
-    try {
-      const decipher = createDecipheriv(
-        'aes-256-gcm',
-        this.connectorEncryptionKey(),
-        Buffer.from(ivPart, 'base64url'),
-      );
-      decipher.setAuthTag(Buffer.from(tagPart, 'base64url'));
-      return Buffer.concat([
-        decipher.update(Buffer.from(ciphertextPart, 'base64url')),
-        decipher.final(),
-      ]).toString('utf8');
-    } catch {
-      throw new BadRequestException(
-        'The saved WordPress JWT was encrypted with a different server key. Edit the website connection and save the JWT token again.',
-      );
-    }
-  }
-
-  private async requireWordPressConnection(storeId: string, role?: string) {
+  private async requireDiscountStore(storeId: string, role?: string) {
     this.requireDiscountRole(role);
-    return this.resolveWordPressConnection(storeId);
-  }
-
-  private async resolveWordPressConnection(storeId: string) {
     const store = await this.merchants.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
-    const connector = await this.merchants.getWebsiteConnection(store.id)
-      || await this.merchants.getWebsiteConnection(storeId);
-    if (!connector?.encryptedJwt || !connector.wordpressUrl) {
-      throw new BadRequestException('Connect the WordPress site before syncing the catalog');
-    }
-    if (connector.status !== 'CONNECTED') {
-      throw new BadRequestException('Validate the WordPress connection before syncing.');
-    }
-    return {
-      merchantId: store.merchantId,
-      storeId: store.id,
-      wordpressUrl: connector.wordpressUrl,
-      wordpressJwt: this.decryptConnectorSecret(connector.encryptedJwt),
-    };
+    return { id: store.id, merchantId: store.merchantId };
   }
 
   private requireDiscountRole(role?: string) {
     const normalizedRole = String(role ?? '').trim().toUpperCase();
     if (process.env.SKIP_AUTH !== 'true' && !['OWNER', 'ADMIN', 'ADMINISTRATOR', 'MERCHANT_ADMIN'].includes(normalizedRole)) {
-      throw new ForbiddenException('Only owners or store administrators can manage website connections');
+      throw new ForbiddenException('Only owners or store administrators can manage discount rules');
     }
   }
 

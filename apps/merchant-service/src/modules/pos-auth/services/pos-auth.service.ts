@@ -1426,6 +1426,18 @@ export class PosAuthService {
           AND COALESCE(category.is_deleted, false) = false
         ORDER BY category.name,category.id`,
     );
+    let taxConfiguration: Record<string, any> = {};
+    try {
+      const [configuration] = await scope.dataSource.query(
+        `SELECT configuration_value FROM public.store_pos_configurations
+         WHERE store_id=$1::uuid AND configuration_name='currency_taxes' LIMIT 1`,
+        [scope.store.id],
+      );
+      taxConfiguration = configuration?.configuration_value && typeof configuration.configuration_value === 'object'
+        ? configuration.configuration_value : {};
+    } catch (error) {
+      if (this.postgresCode(error) !== '42P01') throw error;
+    }
     return rows.map((row) => {
       const value = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
         ? row.payload as Record<string, any> : {};
@@ -1471,11 +1483,39 @@ export class PosAuthService {
         description: payload.description,
         productCount: payload.count,
         image: image?.src || null,
-        posTaxClass: String(value?.pos_tax_class ?? value?.posTaxClass ?? ''),
-        posTaxPercent: String(value?.pos_tax_percent ?? value?.posTaxPercent ?? ''),
+        posTaxClass: this.taxClassName(value?.pos_tax_class ?? value?.posTaxClass ?? value?.tax_class ?? value?.taxClass),
+        posTaxPercent: this.categoryTaxPercent(value, taxConfiguration),
         payload,
       };
     });
+  }
+
+  private categoryTaxPercent(category: Record<string, any>, configuration: Record<string, any>): string {
+    const explicit = category?.pos_tax_percent ?? category?.posTaxPercent ?? category?.tax_percent ?? category?.taxPercent;
+    if (explicit !== undefined && explicit !== null && explicit !== '') return this.taxClassRate(explicit);
+    const selected = category?.pos_tax_class ?? category?.posTaxClass ?? category?.tax_class ?? category?.taxClass;
+    const selectedName = this.taxClassName(selected).trim().toLowerCase();
+    if (!selectedName) return '';
+    const classes = Array.isArray(configuration.taxClasses) ? configuration.taxClasses : [];
+    const taxClass = classes.find((item: any) => [item?.name, item?.slug].some((name: unknown) =>
+      String(name ?? '').trim().toLowerCase() === selectedName));
+    return this.taxClassRate(taxClass?.rate ?? taxClass?.percent ?? taxClass?.taxRate ?? '');
+  }
+
+  private taxClassName(value: unknown): string {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const taxClass = value as Record<string, unknown>;
+      return String(taxClass.slug ?? taxClass.name ?? taxClass.label ?? '');
+    }
+    return String(value ?? '');
+  }
+
+  private taxClassRate(value: unknown): string {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const taxClass = value as Record<string, unknown>;
+      return String(taxClass.rate ?? taxClass.percent ?? taxClass.taxRate ?? '');
+    }
+    return String(value ?? '');
   }
 
   private async queryCatalog(scope: CatalogScope, sql: string): Promise<Array<Record<string, any>>> {
