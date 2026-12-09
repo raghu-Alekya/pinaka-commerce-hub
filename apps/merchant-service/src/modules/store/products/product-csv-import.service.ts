@@ -14,6 +14,9 @@ import { CsvRowError, mapCsvProduct, WooProductCsvAssembler } from './product-cs
 import { streamProductCsv } from './product-csv-parser';
 import { PRODUCT_CSV_MAX_BYTES } from './product-csv-upload';
 import { CreateProductDto } from './product.dto';
+import { readPosConfigDocument } from '../../store-pos-configuration/store-pos-config-document';
+import { FileStorageService } from '../../file-storage/file-storage.service';
+import { MediaLibraryRepository } from '../media-library.repository';
 
 const MAX_RETURNED_ERRORS = 100;
 
@@ -22,6 +25,8 @@ export type ReceivedProductCsv = {
   summary: {
     total_rows: number;
     success_count: number;
+    created_count: number;
+    updated_count: number;
     failed_count: number;
     warning_count: number;
     skipped_count: number;
@@ -38,6 +43,10 @@ export class ProductCsvImportService {
     private readonly merchants: MerchantRepository,
     @Inject(ProductRepository)
     private readonly products: ProductRepository,
+    @Inject(FileStorageService)
+    private readonly fileStorage: FileStorageService,
+    @Inject(MediaLibraryRepository)
+    private readonly mediaLibrary: MediaLibraryRepository,
   ) {}
 
   async receiveUploadedCsv(
@@ -54,11 +63,37 @@ export class ProductCsvImportService {
       if (!fileStat.isFile() || fileStat.size === 0) throw new BadRequestException('CSV file is empty');
       if (fileStat.size > PRODUCT_CSV_MAX_BYTES) throw new BadRequestException('CSV file must be 100 MB or smaller');
 
+      const location = await this.merchants.storeFileLocation(storeId);
+      if (!location) throw new NotFoundException(`Store '${storeId}' not found`);
+      const mediaUrl = await this.fileStorage.copyStoreMediaFile(
+        location.merchantLabel, location.storeName, file.originalname || 'product-import.csv', file.path,
+      );
+      await this.mediaLibrary.create({
+        storeId,
+        uploadedBy: createdBy,
+        fileName: file.originalname || 'product-import.csv',
+        title: `Product import - ${file.originalname || 'product-import.csv'}`,
+        caption: 'Product CSV import',
+        url: mediaUrl,
+        mimeType: file.mimetype || 'text/csv',
+        fileSize: fileStat.size,
+        mediaType: 'document',
+      });
+
+      const taxConfig = await readPosConfigDocument(this.merchants.requireDataSource(), storeId, 'currency_taxes');
+      const taxClasses = new Map<string, string>(
+        (Array.isArray(taxConfig?.taxClasses) ? taxConfig.taxClasses : [])
+          .filter((item: { name?: unknown }) => typeof item?.name === 'string' && item.name.trim())
+          .map((item: { name: string }) => [item.name.trim().toLowerCase(), item.name.trim()]),
+      );
+
       const assembler = new WooProductCsvAssembler();
       const errors: CsvRowError[] = [];
       const warnings: CsvRowError[] = [];
       let totalRows = 0;
       let successCount = 0;
+      let createdCount = 0;
+      let updatedCount = 0;
       let rowNumber = 1;
 
       const importAssembled = async (product: { row: number; record: { SKU?: string }; variations: unknown[] } | null) => {
@@ -71,11 +106,22 @@ export class ProductCsvImportService {
           return;
         }
         warnings.push(...mapped.warnings);
+        const requestedTaxClass = mapped.dto.tax_class?.trim();
+        if (requestedTaxClass) {
+          const configuredTaxClass = taxClasses.get(requestedTaxClass.toLowerCase());
+          if (configuredTaxClass) mapped.dto.tax_class = configuredTaxClass;
+          else {
+            delete mapped.dto.tax_class;
+            warnings.push({ row: product.row, sku: product.record.SKU, field: 'Tax class', message: `Tax class '${requestedTaxClass}' is not configured for this store; it was not assigned` });
+          }
+        }
         try {
           if (existing) {
             await this.products.update(storeId, existing.id, mapped.dto, createdBy);
+            updatedCount += 1;
           } else {
             await this.products.create(storeId, mapped.dto as CreateProductDto, createdBy);
+            createdCount += 1;
           }
           successCount += 1;
         } catch (error) {
@@ -108,6 +154,8 @@ export class ProductCsvImportService {
         summary: {
           total_rows: totalRows,
           success_count: successCount,
+          created_count: createdCount,
+          updated_count: updatedCount,
           failed_count: errors.length,
           warning_count: warnings.length,
           skipped_count: 0,

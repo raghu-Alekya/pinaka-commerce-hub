@@ -382,11 +382,24 @@ export function buildNestedMenuData(
   return result;
 }
 
-export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
+export function buildOrderOutMenu(input: { menuName: string; menuDescription: string; products: Obj[]; categories: Obj[]; selectedCategoryIds?: string[]; categoryProductIds?: Record<string, string[]> | null; groups: Obj[]; modifiers: Obj[]; hours: Obj[]; platform: string }) {
   const menu: Obj = { menus: [], categories: [], items: [], modifier_groups: [], name: input.menuName, description: input.menuDescription };
   const categoryMap = new Map<string, Obj>();
   const categoryById = new Map(input.categories.map((category) => [String(category.id ?? category.wordpressId ?? category.wordpress_id), category]));
   const categoryIdByName = new Map(input.categories.map((category) => [String(category.name ?? '').toLowerCase(), String(category.id ?? category.wordpressId ?? category.wordpress_id)]));
+  const categoryTitle = (categoryId: string) => {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    let currentId = categoryId;
+    while (currentId && currentId !== '0' && !seen.has(currentId)) {
+      seen.add(currentId);
+      const category = categoryById.get(currentId);
+      if (!category) break;
+      names.unshift(String(category.name ?? category.title ?? 'Category'));
+      currentId = String(category.parent ?? category.parentId ?? category.parent_id ?? '0');
+    }
+    return names.join(' / ') || 'Category';
+  };
   const categoryAncestors = (rawIds: unknown[]) => {
     const ids = new Set<string>();
     for (const rawId of rawIds) {
@@ -405,7 +418,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
   const selectedCategoryIds = input.selectedCategoryIds ? new Set(input.selectedCategoryIds.map(String)) : null;
   for (const category of input.categories) {
     const id = String(category.id ?? category.wordpressId ?? category.wordpress_id ?? '');
-    if (selectedCategoryIds?.has(id)) categoryMap.set(id, { id, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+    if (selectedCategoryIds?.has(id)) categoryMap.set(id, { id, title: { translations: { en_us: categoryTitle(id) } }, entities: [] });
   }
   const selectedGroupIds = new Set<string>();
   const emittedModifierIds = new Set<string>();
@@ -415,7 +428,9 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
     const id = String(product.id);
     const rawCategoryIds = [product.categoryId, product.category_id, ...(Array.isArray(product.categories) ? product.categories.map((category: Obj | string) => typeof category === 'object' ? category.id ?? category.name : category) : [])].filter((value) => value != null && value !== '');
     const allCategoryIds = categoryAncestors(rawCategoryIds);
-    const categoryIds = [...allCategoryIds].filter((categoryId) => !selectedCategoryIds || selectedCategoryIds.has(categoryId));
+    const categoryIds = input.categoryProductIds
+      ? Object.entries(input.categoryProductIds).filter(([categoryId, ids]) => ids.includes(id) && (!selectedCategoryIds || selectedCategoryIds.has(categoryId))).map(([categoryId]) => categoryId)
+      : [...allCategoryIds].filter((categoryId) => !selectedCategoryIds || selectedCategoryIds.has(categoryId));
     productCategories.set(id, categoryIds);
     const attached = input.groups.filter((group) => {
       const data = group.jsonData ?? {};
@@ -453,7 +468,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
     for (const categoryId of productCategories.get(id) ?? []) {
       const category = input.categories.find((row) => String(row.id ?? row.wordpressId ?? row.wordpress_id) === categoryId);
       if (!category) continue;
-      if (!categoryMap.has(categoryId)) categoryMap.set(categoryId, { id: categoryId, title: { translations: { en_us: String(category.name ?? category.title ?? 'Category') } }, entities: [] });
+      if (!categoryMap.has(categoryId)) categoryMap.set(categoryId, { id: categoryId, title: { translations: { en_us: categoryTitle(categoryId) } }, entities: [] });
       categoryMap.get(categoryId)!.entities.push({ type: 'ITEM', id });
     }
   }
@@ -504,8 +519,23 @@ export class MenuBuilderService implements OnModuleInit {
     this.modifiers = this.source.getRepository(StorePosModifierEntity);
   }
 
+  private async currencySettings(storeId: string, fallbackCurrency = 'USD') {
+    const rows: Obj[] = await this.source!.query(
+      `SELECT configuration_value FROM public.store_pos_configurations
+        WHERE store_id = $1::uuid AND configuration_name = 'currency_taxes' LIMIT 1`,
+      [storeId],
+    );
+    const configuration = rows[0]?.configuration_value && typeof rows[0].configuration_value === 'object'
+      ? rows[0].configuration_value as Obj
+      : null;
+    const currency = String(configuration?.currency || fallbackCurrency || 'USD').toUpperCase();
+    const currencySymbol = String(configuration?.currencySymbol || configuration?.currency_symbol || ({ USD: '$', INR: '₹', EUR: '€', GBP: '£', CAD: 'C$', AUD: 'A$' } as Record<string, string>)[currency] || '$');
+    return { configuration, currency, currency_symbol: currencySymbol };
+  }
+
   async list(storeId: string, actor: ModifierActor, filters: { platform?: string; includeAll?: boolean } = {}) {
     const store = await this.access.storeForActor(storeId, actor);
+    const currencySettings = await this.currencySettings(store.id, store.currency);
     const records = await this.menus.find({ where: { storeId: store.id }, order: { updatedAt: 'DESC' } });
     const normalizeFilter = (value?: string) => value?.trim().toLowerCase();
     const platformFilter = normalizeFilter(filters.platform);
@@ -517,6 +547,8 @@ export class MenuBuilderService implements OnModuleInit {
       merchant_id: record.merchantId,
       store_id: record.storeId,
       platform: record.platform,
+      currency: currencySettings.currency,
+      currency_symbol: currencySettings.currency_symbol,
       menu_name: record.menuName,
       menu_description: record.menuDescription ?? null,
       menu_data: record.menuData,
@@ -550,6 +582,15 @@ export class MenuBuilderService implements OnModuleInit {
     const productIds = Array.isArray(body.product_ids) ? [...new Set(body.product_ids.map(String))] : [];
     if (productIds.some((id) => !/^(?:\d+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(id))) throw new BadRequestException('product_ids must contain catalog product IDs');
     const menuId = routeMenuId ?? (typeof body.menu_id === 'string' ? body.menu_id : undefined);
+    const currencySettings = await this.currencySettings(store.id, store.currency);
+    const taxConfiguration = currencySettings.configuration;
+    const hasConfiguredTaxes = taxConfiguration
+      && taxConfiguration.taxEnabled === true
+      && Boolean(taxConfiguration.currency)
+      && (taxConfiguration.defaultTaxRate != null || Array.isArray(taxConfiguration.taxClasses));
+    if (!menuId && !hasConfiguredTaxes) {
+      throw new BadRequestException('Configure Currency & Taxes for this store before creating a menu.');
+    }
     for (const key of selectedPlatforms) {
       const duplicate = await this.menus.createQueryBuilder('menu')
         .where('menu.storeId = :storeId', { storeId: store.id })
@@ -633,8 +674,6 @@ export class MenuBuilderService implements OnModuleInit {
       const inherited = parent ? { ...product, categoryId: product.categoryId ?? product.category_id ?? parent.categoryId ?? parent.category_id, categories: Array.isArray(product.categories) && product.categories.length ? product.categories : parent.categories ?? [] } : product;
       if (!categoryProductIds) return inherited;
       const assigned = Object.entries(categoryProductIds).filter(([, ids]) => ids.includes(String(product.id))).map(([id]) => id);
-      const catalogCategories = catalogCategoryIds(inherited);
-      if (assigned.some((id) => !catalogCategories.includes(id))) throw new BadRequestException('Products can only be assigned to their catalog categories');
       return { ...inherited, categoryId: assigned[0] ?? '', category_id: assigned[0] ?? '', categories: assigned.map((id) => ({ id })) };
     }).filter((product) => {
       const ids = catalogCategoryIds(product);
@@ -661,8 +700,28 @@ export class MenuBuilderService implements OnModuleInit {
     const availableModifiers = modifierData.filter((modifier) => modifier.jsonData?.is_available !== false && asList(modifier.jsonData?.modifier_group_ids).map(String).some((id) => availableGroupIds.has(id)));
     const selectedProductIdSet = new Set(selectedProducts.map((item) => String(item.id)));
     const rawSelectedProducts = products.filter((item) => selectedProductIdSet.has(String(item.id)));
-    const withMenuPrice = (product: Obj): Obj => productPrices[String(product.id)] === undefined ? product
-      : { ...product, price: productPrices[String(product.id)], effective_price: productPrices[String(product.id)] };
+    const taxClasses = Array.isArray(taxConfiguration?.taxClasses) ? taxConfiguration.taxClasses as Obj[] : [];
+    const withMenuPrice = (product: Obj): Obj => {
+      const taxClass = String(product.tax_class ?? product.taxClass ?? '').trim();
+      const configuredClass = taxClass && !['default', 'standard', 'use store default rate'].includes(taxClass.toLowerCase())
+        ? taxClasses.find((entry) => String(entry.name ?? '').trim().toLowerCase() === taxClass.toLowerCase())
+        : null;
+      if (taxClass && !['default', 'standard', 'use store default rate'].includes(taxClass.toLowerCase()) && !configuredClass) {
+        throw new BadRequestException(`Tax class "${taxClass}" is not configured for this store`);
+      }
+      const taxRate = String(product.tax_status ?? product.taxStatus ?? 'taxable').toLowerCase() === 'none'
+        ? 0 : Number(configuredClass?.rate ?? taxConfiguration?.defaultTaxRate ?? 0);
+      return {
+      ...product,
+      currency: currencySettings.currency,
+      currency_symbol: currencySettings.currency_symbol,
+      currencySymbol: currencySettings.currency_symbol,
+      tax_rate: taxRate,
+      ...(productPrices[String(product.id)] === undefined ? {} : {
+        price: productPrices[String(product.id)], effective_price: productPrices[String(product.id)],
+      }),
+      };
+    };
     const categoryNames = new Map<string, string>(categories.map((category) => [String(category.id), String(category.name ?? '')]));
     const productSnapshots = rawSelectedProducts.map((product) => menuProductSnapshot(withMenuPrice(product), categoryNames, tagNames));
     const nestedAssignments = categoryProductIds ?? Object.fromEntries([...selectedCategoryIds].map((categoryId) => [categoryId, selectedProducts.filter((item) => catalogCategoryIds(item).includes(categoryId)).map((item) => String(item.id))]));
@@ -671,7 +730,7 @@ export class MenuBuilderService implements OnModuleInit {
     for (const key of [...selectedPlatforms].sort((left, right) => Number(left === 'orderout') - Number(right === 'orderout'))) {
       const platform = platforms[key];
       const menuData = key === 'orderout'
-        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts.map(withMenuPrice), categories, selectedCategoryIds: [...selectedCategoryIds], groups: groupData, modifiers: pricedModifiers, hours: metaData.hours, platform: key })
+        ? buildOrderOutMenu({ menuName, menuDescription: String(body.menu_description ?? ''), products: selectedProducts.map(withMenuPrice), categories, selectedCategoryIds: [...selectedCategoryIds], categoryProductIds, groups: groupData, modifiers: pricedModifiers, hours: metaData.hours, platform: key })
         : buildNestedMenuData(
           categories,
           rawSelectedProducts.map(withMenuPrice).map(completeMenuProduct),
@@ -717,52 +776,7 @@ export class MenuBuilderService implements OnModuleInit {
     storeId: string
 ): Promise<Obj[]> {
     const categoryRows = await this.source.query(`SELECT id, COALESCE(to_jsonb(c)->>'name', to_jsonb(c)->>'category_name') AS name, slug, COALESCE(to_jsonb(c)->>'parent', to_jsonb(c)->>'parent_category_id') AS parent, payload FROM public.store_product_categories c WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [storeId]);
-    if (categoryRows.length) return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, parent: row.parent ?? 0 }));
-    const rows = await this.source.query(
-        `SELECT payload, categories_with_tax
-         FROM public.store_categories
-         WHERE store_id=$1::uuid
-         AND COALESCE(is_deleted,false)=false
-         LIMIT 1`,
-        [storeId],
-    );
-
-    const row = rows[0] ?? {};
-
-    const payloadCategories =
-        flattenCategorySource(row.payload);
-
-    const taxCategories =
-        flattenCategorySource(row.categories_with_tax);
-
-    console.table(
-        payloadCategories.map((category) => ({
-            source: 'payload',
-            id: category.id,
-            wordpressId:
-                category.wordpressId ??
-                category.wordpress_id,
-            name: category.name,
-            parent: category.parent,
-        }))
-    );
-
-    console.table(
-        taxCategories.map((category) => ({
-            source: 'categories_with_tax',
-            id: category.id,
-            wordpressId:
-                category.wordpressId ??
-                category.wordpress_id,
-            name: category.name,
-            parent: category.parent,
-        }))
-    );
-
-    return mergeCategorySources(
-        payloadCategories,
-        taxCategories,
-    );
+    return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, parent: row.parent ?? 0 }));
 }
 
   async syncStoreMenus(storeId: string, actor: ModifierActor) {

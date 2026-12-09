@@ -6,6 +6,7 @@ import { EmployeeStoreRoleCatalogController } from './employee-store-role-catalo
 import { MerchantEmployeeController, MerchantEmployeeTokenGuard, MerchantTokenEmployeeController } from './merchant-employee.controller';
 import { MerchantModule } from '../merchant/merchant.module';
 import { RelationshipsModule } from '../shared/relationships.module';
+import { MediaLibraryRepository } from '../store/media-library.repository';
 
 @Module({
   imports: [MerchantModule, RelationshipsModule],
@@ -16,6 +17,6 @@ import { RelationshipsModule } from '../shared/relationships.module';
     EmployeeAccessController,
     EmployeeStoreRoleCatalogController,
   ],
-  providers: [EmployeeAccessRepository, MerchantEmployeeTokenGuard],
+  providers: [EmployeeAccessRepository, MerchantEmployeeTokenGuard, MediaLibraryRepository],
 })
 export class EmployeeModule {}

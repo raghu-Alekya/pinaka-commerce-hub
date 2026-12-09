@@ -40,6 +40,14 @@ export class ProductCategoryRepository {
 
   private toCatalogPayload(category: ProductCategoryEntity, data: Record<string, any>) {
     const image = Object.hasOwn(data, 'category_image') ? data.category_image : data.image;
+    const taxClassValue = data.pos_tax_class ?? data.posTaxClass ?? data.tax_class ?? data.taxClass ?? '';
+    const taxClass = taxClassValue && typeof taxClassValue === 'object'
+      ? taxClassValue.slug ?? taxClassValue.name ?? taxClassValue.label ?? ''
+      : taxClassValue;
+    const taxPercentValue = data.pos_tax_percent ?? data.posTaxPercent ?? data.tax_percent ?? data.taxPercent
+      ?? (taxClassValue && typeof taxClassValue === 'object'
+        ? taxClassValue.rate ?? taxClassValue.percent ?? taxClassValue.taxRate ?? ''
+        : '');
     const collection = '/connector/api/v1/stores/' + category.storeId + '/product-categories';
     return {
       id: category.id,
@@ -61,6 +69,8 @@ export class ProductCategoryRepository {
       menu_order: data.menu_order ?? 0,
       count: data.count ?? 0,
       child_count: data.child_count ?? 0,
+      pos_tax_class: String(taxClass ?? ''),
+      pos_tax_percent: String(taxPercentValue ?? ''),
       _links: {
         self: [{
           href: collection + '/' + category.id,
@@ -110,7 +120,8 @@ export class ProductCategoryRepository {
               END
             ) AS assigned_category
             WHERE assigned_category->>'id' = category.id::text
-               OR LOWER(assigned_category->>'name') = LOWER(category.name)
+               OR (NULLIF(assigned_category->>'id', '') IS NULL
+                   AND LOWER(assigned_category->>'name') = LOWER(category.name))
           )
          WHERE category.store_id = $1::uuid
            AND category.id = ANY($2::uuid[])

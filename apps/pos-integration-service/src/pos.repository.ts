@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import Redis from 'ioredis';
@@ -11,6 +11,8 @@ import { ensureShiftSplitSchema } from './shift.schema';
 import { ShiftTransactionInput, ShiftView, ShiftWrite, expectedCashInDrawer, roundMoney, toShiftView } from './shift.types';
 import { ReportOrder, ReportPayment, shiftCashPayoutOutsideTender } from './shift-report.calculations';
 import { shiftDebug, shiftErrorDetails } from './shift-debug.log';
+
+type ShiftOpenActor = { sub: string; employeeId?: string; storeId?: string; merchantId?: string };
 
 async function ensurePosShiftSnakeCaseSchema(dataSource: DataSource): Promise<void> {
   try {
@@ -189,19 +191,20 @@ export class PosRepository implements OnModuleInit {
     `);
   }
 
-  async createShift(write: ShiftWrite): Promise<ShiftView> {
+  async createShift(write: ShiftWrite, actor?: ShiftOpenActor): Promise<ShiftView> {
     const shift = this.masterFromWrite(write, true);
-    const actor = shift.created_by ?? null;
+    const createdBy = shift.created_by ?? null;
     if (this.isDbConnected && this.dataSource) {
       const runner = this.dataSource.createQueryRunner();
       await runner.connect();
       await runner.startTransaction();
       try {
+        await this.applyRestaurantShift(runner.manager, shift, write, true, actor);
         shiftDebug('db', { action: 'createShift', table: 'pos_shifts', op: 'insert', shift_id: shift.id, status: shift.status, opening_balance: shift.opening_balance });
         await runner.manager.getRepository(PosShiftEntity).save(shift);
         await this.writeMeta(runner.manager, shift.id, write.meta);
-        await this.writeTransactions(runner.manager, shift.id, write.transactions, actor, 'create');
-        await this.attachOrderSales(runner.manager, shift.id, actor);
+        await this.writeTransactions(runner.manager, shift.id, write.transactions, shift.created_by ?? null, 'create');
+        await this.attachOrderSales(runner.manager, shift.id, shift.created_by ?? null);
         await this.applyVariance(runner.manager, shift.id, new Set(write.fields));
         await runner.commitTransaction();
         shiftDebug('db', { action: 'createShift', op: 'commit', shift_id: shift.id });
@@ -221,7 +224,7 @@ export class PosRepository implements OnModuleInit {
     shiftDebug('db-skip', { action: 'createShift', shift_id: shift.id, reason: 'database is not connected; shift kept in memory only' });
     this.memoryShifts.unshift(shift);
     this.memoryMeta.unshift(...this.metaRows(shift.id, write.meta));
-    this.memoryTransactions.unshift(...this.transactionRows(shift.id, write.transactions, actor, 'create'));
+    this.memoryTransactions.unshift(...this.transactionRows(shift.id, write.transactions, createdBy, 'create'));
     this.applyMemoryVariance(shift, new Set(write.fields));
     const view = await this.getShiftView(shift.id);
     if (!view) throw new BadRequestException('Shift could not be read after it was created');
@@ -229,7 +232,7 @@ export class PosRepository implements OnModuleInit {
     return view;
   }
 
-  async updateShift(shiftId: string, write: ShiftWrite, beforeSave?: () => Promise<void>): Promise<ShiftView | null> {
+  async updateShift(shiftId: string, write: ShiftWrite, beforeSave?: () => Promise<void>, resolveActor?: () => ShiftOpenActor): Promise<ShiftView | null> {
     const actor = write.master.updated_by ?? write.master.closed_by ?? write.master.created_by ?? null;
     if (this.isDbConnected && this.dataSource) {
       const runner = this.dataSource.createQueryRunner();
@@ -245,13 +248,14 @@ export class PosRepository implements OnModuleInit {
           await runner.rollbackTransaction();
           return null;
         }
+        await this.applyRestaurantShift(runner.manager, shift, write, false, undefined, resolveActor);
         if (beforeSave) await beforeSave();
         this.applyMasterPatch(shift, write);
         shiftDebug('db', { action: 'updateShift', table: 'pos_shifts', op: 'update', shift_id: shift.id, fields: write.fields, status: shift.status });
         await runner.manager.getRepository(PosShiftEntity).save(shift);
         await this.writeMeta(runner.manager, shift.id, write.meta);
-        await this.writeTransactions(runner.manager, shift.id, write.transactions, actor ?? shift.updated_by ?? shift.created_by ?? null, 'update');
-        await this.attachOrderSales(runner.manager, shift.id, actor ?? shift.created_by ?? null);
+        await this.writeTransactions(runner.manager, shift.id, write.transactions, write.master.updated_by ?? actor ?? shift.updated_by ?? shift.created_by ?? null, 'update');
+        await this.attachOrderSales(runner.manager, shift.id, write.master.updated_by ?? actor ?? shift.created_by ?? null);
         await this.applyVariance(runner.manager, shift.id, new Set(write.fields));
         await runner.commitTransaction();
         shiftDebug('db', { action: 'updateShift', op: 'commit', shift_id: shift.id });
@@ -268,6 +272,9 @@ export class PosRepository implements OnModuleInit {
     }
 
     shiftDebug('db-skip', { action: 'updateShift', shift_id: shiftId, reason: 'database is not connected; shift kept in memory only' });
+    if (write.closeEndTime && !write.fields.includes('closing_balance')) {
+      throw new ServiceUnavailableException('POS database is required to close a Restaurant shift by end_time');
+    }
     const shift = this.memoryShifts.find((row) => row.id === shiftId);
     if (!shift) return null;
     if (beforeSave) await beforeSave();
@@ -544,6 +551,179 @@ export class PosRepository implements OnModuleInit {
       sales.get(shift.id),
       payouts.get(shift.id) ?? 0,
     ));
+  }
+
+  private async applyRestaurantShift(manager: EntityManager, shift: PosShiftEntity, write: ShiftWrite, creating: boolean, actor?: ShiftOpenActor, resolveActor?: () => ShiftOpenActor) {
+    const closing = !creating && write.master.status === ShiftStatus.CLOSED;
+    if (!creating && !closing && !write.attendance && !resolveActor) return;
+    const [store] = await manager.query(
+      `SELECT s.id, s.store_code, s.timezone, s.merchant_id
+         FROM public.stores s
+         JOIN public.store_types t ON t.id = s.store_type_id
+         JOIN public.merchants m ON m.id = s.merchant_id
+        WHERE (s.id::text = $1 OR s.store_code = $1)
+          AND (m.id::text = $2 OR m.merchant_code = $2)
+          AND lower(btrim(t.name)) = 'restaurant'`,
+      [shift.store_id, shift.merchant_id],
+    );
+    if (!store) {
+      if (write.closeEndTime && !write.fields.includes('closing_balance')) {
+        throw new BadRequestException('closing_balance (or closing_cash_actual) is required');
+      }
+      return;
+    }
+    if (closing && shift.status === ShiftStatus.CLOSED) {
+      throw new BadRequestException('This shift has already been closed');
+    }
+    actor ??= resolveActor?.();
+    if (actor) {
+      if ((actor.storeId && actor.storeId !== store.id) ||
+          (actor.merchantId && actor.merchantId !== store.merchant_id)) {
+        throw new ForbiddenException('The POS session does not belong to this store');
+      }
+      const employeeId = actor.employeeId || actor.sub;
+      if (creating) {
+        shift.created_by = employeeId;
+      } else {
+        write.master.updated_by = employeeId;
+        if (!write.fields.includes('updated_by')) write.fields.push('updated_by');
+        if (closing && write.closeEndTime) {
+          write.master.closed_by = employeeId;
+          if (!write.fields.includes('closed_by')) write.fields.push('closed_by');
+        }
+      }
+    }
+
+    if (closing && write.closeEndTime) {
+      const [end] = await manager.query(
+        'SELECT $1::timestamp AT TIME ZONE $2 AS closed_at',
+        [write.closeEndTime, store.timezone || 'UTC'],
+      );
+      const closedAt = new Date(end.closed_at);
+      if (closedAt < shift.opened_at) throw new BadRequestException('end_time cannot be before the shift start');
+      write.master.closed_at = closedAt;
+      if (!write.fields.includes('closed_at')) write.fields.push('closed_at');
+    }
+    if (!creating && !write.attendance) return;
+
+    const readEmployees = (value: unknown, field: string, previous?: string[] | null) => {
+      if (value === undefined) return previous ?? [];
+      if (!Array.isArray(value) || value.some(id => typeof id !== 'string' || !id.trim() || id.trim().length > 100)) {
+        throw new BadRequestException(`${field} must be an array of employee IDs`);
+      }
+      return [...new Set(value.map((id: string) => id.trim()))];
+    };
+    const present = readEmployees(write.attendance?.shift_emp, 'shift_emp', shift.shift_emp);
+    const absent = readEmployees(write.attendance?.shift_absent_emp, 'shift_absent_emp', shift.shift_absent_emp);
+    if (creating && !present.length) throw new BadRequestException('shift_emp is required for Restaurant shifts');
+
+    shift.shift_emp = present;
+    shift.shift_absent_emp = absent.filter(id => !present.includes(id));
+    if (!creating) return;
+    shift.updated_at = null;
+
+    const timeZone = store.timezone || 'UTC';
+    const details = write.restaurantDetails ?? {};
+    const fieldText = (field: string, maxLength: number): string | undefined => {
+      const value = details[field];
+      if (value === undefined) return undefined;
+      if (typeof value !== 'string' || value.trim().length > maxLength) {
+        throw new BadRequestException(`${field} must be a string of up to ${maxLength} characters`);
+      }
+      return value.trim();
+    };
+    const validDate = (value: string) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false;
+      const parsed = new Date(`${value}T00:00:00Z`);
+      return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+    };
+    const localTimestamp = (field: string) => {
+      const value = fieldText(field, 19);
+      if (value === undefined || (value === '' && field === 'end_time')) return value;
+      if (!/^\d{4}-\d{2}-\d{2} [0-2]\d:[0-5]\d:[0-5]\d$/.test(value) ||
+          !validDate(value.slice(0, 10)) || Number(value.slice(11, 13)) > 23) {
+        throw new BadRequestException(`${field} must use YYYY-MM-DD HH:mm:ss in the store's time zone`);
+      }
+      return value;
+    };
+    const title = fieldText('title', 255);
+    const shiftDate = fieldText('shift_date', 10);
+    const startTime = localTimestamp('start_time');
+    const endTime = localTimestamp('end_time');
+    const notes = fieldText('shift_start_notes', 2000);
+    if (shiftDate !== undefined && !validDate(shiftDate)) {
+      throw new BadRequestException('shift_date must use YYYY-MM-DD');
+    }
+    if (startTime && shiftDate && startTime.slice(0, 10) !== shiftDate) {
+      throw new BadRequestException('start_time must be on shift_date');
+    }
+    if (startTime) {
+      const [start] = await manager.query(
+        'SELECT $1::timestamp AT TIME ZONE $2 AS opened_at',
+        [startTime, timeZone],
+      );
+      shift.opened_at = new Date(start.opened_at);
+    }
+    const shiftMeta = { title, shift_date: shiftDate, end_time: endTime || undefined, opening_note: notes };
+    for (const [meta_name, meta_value] of Object.entries(shiftMeta)) {
+      if (meta_value === undefined) continue;
+      write.meta = write.meta.filter(row => row.meta_name !== meta_name);
+      write.meta.push({ meta_name, meta_value, status: 'ACTIVE' });
+    }
+    if (shift.status === ShiftStatus.OPEN) {
+      await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [`restaurant-shift:${store.id}`]);
+      const [openShift] = await manager.query(
+        `SELECT 1 FROM public.pos_shifts
+          WHERE store_id IN ($1, $2) AND status = 'OPEN'
+            AND (opened_at AT TIME ZONE $3)::date = ($4::timestamptz AT TIME ZONE $3)::date
+          LIMIT 1`,
+        [store.id, store.store_code, timeZone, shift.opened_at],
+      );
+      if (openShift) throw new BadRequestException('An open shift already exists for today. Please close it before creating a new one.');
+    }
+
+    const [config] = await manager.query(
+      `SELECT configuration_value FROM public.store_pos_configurations
+        WHERE store_id::text = $1 AND configuration_name = 'manage_shifts'`,
+      [store.id],
+    );
+    const value = config?.configuration_value;
+    const entries = value?.manage_shifts ?? value?.shifts;
+    if (!Array.isArray(entries)) return;
+
+    const localTime = new Intl.DateTimeFormat('en-GB', {
+      timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+    }).format(shift.opened_at);
+    const toMinutes = (time: unknown): number => {
+      if (typeof time !== 'string') return NaN;
+      const match = /^(\d{1,2}):([0-5]\d)\s*(AM|PM)?$/i.exec(time.trim());
+      if (!match) return NaN;
+      const hour = Number(match[1]);
+      const meridiem = match[3]?.toUpperCase();
+      if (meridiem ? hour < 1 || hour > 12 : hour > 23) return NaN;
+      return (meridiem ? hour % 12 + (meridiem === 'PM' ? 12 : 0) : hour) * 60 + Number(match[2]);
+    };
+    const minute = toMinutes(localTime);
+    const timing = entries.find(entry => {
+      const start = toMinutes(entry?.start);
+      const end = toMinutes(entry?.end);
+      return Number.isFinite(start) && Number.isFinite(end) &&
+        (start < end ? minute >= start && minute < end : minute >= start || minute < end);
+    });
+
+    write.meta = write.meta.filter(row => row.meta_name !== 'shift_timing');
+    if (timing) {
+      write.meta.push({
+        meta_name: 'shift_timing',
+        meta_value: {
+          shift_num: timing.shift_num ?? timing.shift_id,
+          name: timing.name,
+          start: timing.start,
+          end: timing.end,
+        },
+        status: 'ACTIVE',
+      });
+    }
   }
 
   private masterFromWrite(write: ShiftWrite, creating: boolean): PosShiftEntity {

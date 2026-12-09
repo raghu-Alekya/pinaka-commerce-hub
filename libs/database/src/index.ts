@@ -674,7 +674,7 @@ async function ensureLegacyQueryColumns(dataSource: DataSource): Promise<void> {
     CREATE SEQUENCE IF NOT EXISTS public.merchant_code_seq AS integer START WITH 1 INCREMENT BY 1;
     CREATE OR REPLACE FUNCTION public.sync_merchants_legacy_cols() RETURNS trigger AS $fn$
     BEGIN
-      IF NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
+      IF TG_OP = 'INSERT' OR NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
         NEW.merchant_code := 'MCH-' || lpad(nextval('public.merchant_code_seq')::text, 4, '0');
       END IF;
       RETURN NEW;
@@ -1255,7 +1255,7 @@ async function assignSequentialMerchantCodes(dataSource: DataSource): Promise<vo
   await dataSource.query(`
     CREATE OR REPLACE FUNCTION public.sync_merchants_legacy_cols() RETURNS trigger AS $fn$
     BEGIN
-      IF NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
+      IF TG_OP = 'INSERT' OR NEW.merchant_code IS NULL OR btrim(NEW.merchant_code) = '' OR NEW.merchant_code !~ '^MCH-[0-9]{4,}$' THEN
         NEW.merchant_code := 'MCH-' || lpad(nextval('public.merchant_code_seq')::text, 4, '0');
       END IF;
       RETURN NEW;
@@ -1272,54 +1272,65 @@ async function assignSequentialMerchantCodes(dataSource: DataSource): Promise<vo
 /** Number store_code as STR-00001, STR-00002. The trigger assigns the next code. */
 async function assignSequentialStoreCodes(dataSource: DataSource): Promise<void> {
   if (!(await columnExists(dataSource, 'stores', 'store_code'))) return;
-  await dataSource.query(`DROP TABLE IF EXISTS public.store_code_counters`);
   await dataSource.query(`CREATE SEQUENCE IF NOT EXISTS public.store_code_seq AS integer START WITH 1 INCREMENT BY 1`);
-  const orderBy = (await columnExists(dataSource, 'stores', 'created_at'))
-    ? 'created_at NULLS LAST, id'
-    : 'id';
-  await dataSource.query(`
-    WITH bad AS (
-      SELECT id, row_number() OVER (ORDER BY ${orderBy}) AS n
-        FROM public.stores
-       WHERE store_code IS NULL
-          OR btrim(store_code) = ''
-          OR store_code !~ '^STR-[0-9]{5}$'
-    ),
-    base AS (
-      SELECT COALESCE(MAX(substring(store_code FROM 5)::int), 0) AS max_n
-        FROM public.stores
-       WHERE store_code ~ '^STR-[0-9]{5}$'
-    )
-    UPDATE public.stores AS store
-       SET store_code = 'STR-' || lpad((base.max_n + bad.n)::text, 5, '0')
-      FROM bad, base
-     WHERE store.id = bad.id
+  // Align once with the STR-000xx series, then let the insert trigger advance it.
+  // A marker prevents subsequent service starts from resetting the sequence.
+  const [{ aligned: storeCodeSequenceAligned }] = await dataSource.query(`
+    SELECT COALESCE(obj_description('public.store_code_seq'::regclass, 'pg_class'), '')
+      = 'pinaka-store-code-str-000-aligned' AS aligned
   `);
-  await dataSource.query(`
-    SELECT setval(
-      'public.store_code_seq',
-      GREATEST(COALESCE((
-        SELECT MAX(substring(store_code FROM 5)::int)
-          FROM public.stores
-         WHERE store_code ~ '^STR-[0-9]{5}$'
-      ), 1), 1),
-      EXISTS (SELECT 1 FROM public.stores WHERE store_code ~ '^STR-[0-9]{5}$')
-    )
-  `);
+  if (!storeCodeSequenceAligned) {
+    await dataSource.query(`
+      DO $align_store_code_seq$
+      DECLARE highest_code bigint;
+      BEGIN
+        SELECT COALESCE(MAX(substring(store_code FROM 5)::bigint), 0)
+          INTO highest_code FROM public.stores
+         WHERE store_code ~ '^STR-000[0-9]{2}$';
+        PERFORM setval('public.store_code_seq', GREATEST(highest_code, 1), highest_code > 0);
+      END;
+      $align_store_code_seq$;
+      COMMENT ON SEQUENCE public.store_code_seq IS 'pinaka-store-code-str-000-aligned'
+    `);
+  }
   await dataSource.query(`
     CREATE OR REPLACE FUNCTION public.assign_store_code() RETURNS trigger AS $fn$
+    DECLARE next_code bigint;
     BEGIN
-      IF NEW.store_code IS NULL OR btrim(NEW.store_code) = '' OR NEW.store_code !~ '^STR-[0-9]{5}$' THEN
-        NEW.store_code := 'STR-' || lpad(nextval('public.store_code_seq')::text, 5, '0');
-      END IF;
+      LOOP
+        next_code := nextval('public.store_code_seq');
+        NEW.store_code := 'STR-' || lpad(next_code::text, GREATEST(5, length(next_code::text)), '0');
+        EXIT WHEN NOT EXISTS (SELECT 1 FROM public.stores WHERE store_code = NEW.store_code);
+      END LOOP;
       RETURN NEW;
     END;
     $fn$ LANGUAGE plpgsql
   `);
   await dataSource.query(`
     DROP TRIGGER IF EXISTS stores_assign_store_code ON public.stores;
-    CREATE TRIGGER stores_assign_store_code BEFORE INSERT OR UPDATE ON public.stores
+    CREATE TRIGGER stores_assign_store_code BEFORE INSERT ON public.stores
       FOR EACH ROW EXECUTE PROCEDURE public.assign_store_code()
+  `);
+  await dataSource.query(`
+    DO $backfill_store_codes$
+    DECLARE store_row record; next_code bigint; assigned_code text;
+    BEGIN
+      FOR store_row IN
+        SELECT id FROM public.stores
+         WHERE store_code IS NULL OR btrim(store_code) = ''
+         ORDER BY created_at NULLS LAST, id
+         FOR UPDATE
+      LOOP
+        LOOP
+          next_code := nextval('public.store_code_seq');
+          assigned_code := 'STR-' || lpad(next_code::text, GREATEST(5, length(next_code::text)), '0');
+          EXIT WHEN NOT EXISTS (SELECT 1 FROM public.stores WHERE store_code = assigned_code);
+        END LOOP;
+        UPDATE public.stores SET store_code = assigned_code WHERE id = store_row.id;
+      END LOOP;
+    END;
+    $backfill_store_codes$;
+    ALTER TABLE public.stores ALTER COLUMN store_code SET NOT NULL
   `);
 }
 

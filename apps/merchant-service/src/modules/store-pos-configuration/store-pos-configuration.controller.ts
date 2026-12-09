@@ -25,7 +25,7 @@ import { UploadedPosIcon } from './pos-configuration-image.service';
 type IconRequest = {
   protocol?: string;
   headers?: Record<string, string | string[] | undefined>;
-  user?: { id?: string };
+  user?: { id?: string; merchantId?: string; storeId?: string; roleId?: string };
   get(name: string): string | undefined;
 };
 
@@ -116,7 +116,7 @@ export class StorePosConfigurationController {
    */
   @Get(':storeId/bootstrap')
   getStoreBootstrap(@Param('storeId') storeId: string, @Req() request: IconRequest) {
-    return this.service.getStoreInfo(storeId, requestOrigin(request));
+    return this.service.getStoreBootstrap(storeId, requestOrigin(request), request.user);
   }
 
   /**
@@ -164,6 +164,25 @@ export class StorePosConfigurationController {
     return this.service.getConfigurationValue(
       storeId,
       configurationName,
+      requestOrigin(request),
+    );
+  }
+
+  @Post(':storeId/manage_shifts')
+  @HttpCode(200)
+  updateManageShifts(
+    @Param('storeId') storeId: string,
+    @Body() dto: UpdateStorePosConfigurationDto,
+    @Req() request: IconRequest,
+  ) {
+    if (!dto?.configurationValue) {
+      throw new BadRequestException('configurationValue is required');
+    }
+    return this.service.update(
+      storeId,
+      'manage_shifts',
+      { configurationValue: dto.configurationValue },
+      request.user?.id,
       requestOrigin(request),
     );
   }

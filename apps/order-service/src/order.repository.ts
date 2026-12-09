@@ -1091,18 +1091,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     }
 
     const productRows: Array<{ id?: string; product?: Record<string, unknown> }> = await this.dataSource.query(
-      `SELECT product->>'id' AS id, product
-         FROM public.store_products AS catalog
-         CROSS JOIN LATERAL jsonb_array_elements(
-           CASE
-             WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-             WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-             ELSE '[]'::jsonb
-           END
-         ) AS product
+      `SELECT catalog.id::text AS id, catalog.payload || jsonb_build_object('id', catalog.id) AS product
+         FROM public.store_product_items AS catalog
         WHERE catalog.store_id = $1::uuid
           AND COALESCE(catalog.is_deleted, false) = false
-          AND product->>'id' = ANY($2::text[])`,
+          AND catalog.id::text = ANY($2::text[])`,
       [orderData.storeId, productIds],
     );
     const products = new Map(productRows.map((row) => [String(row.id), row.product || {}]));
@@ -2410,11 +2403,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
               AND r.entry_type='refund' AND r.deleted_at IS NULL AND r.is_void=false)
         ) SELECT amount FROM refund_rows WHERE ($2::date IS NULL OR (refunded_at AT TIME ZONE 'UTC')::date BETWEEN $2::date AND $3::date)`,params,
       );
-      const tables = await manager.query("SELECT to_regclass('public.store_categories') AS categories,to_regclass('public.store_products') AS products");
-      const categories = tables[0]?.categories ? await manager.query('SELECT payload FROM public.store_categories WHERE store_id::text=$1',[storeId.trim()]) : [];
+      const tables = await manager.query("SELECT to_regclass('public.store_product_categories') AS categories,to_regclass('public.store_product_items') AS products");
+      const categories = tables[0]?.categories ? await manager.query(`SELECT jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'slug',slug,'parent',COALESCE(parent::text,'0'))) AS payload FROM public.store_product_categories WHERE store_id::text=$1 AND COALESCE(is_deleted,false)=false`,[storeId.trim()]) : [];
       const products = tables[0]?.products ? await manager.query(
-        `SELECT jsonb_agg(jsonb_build_object('id',product->'id','categories',product->'categories')) AS payload
-         FROM public.store_products s CROSS JOIN LATERAL jsonb_array_elements(s.payload) product
+        `SELECT jsonb_agg(jsonb_build_object('id',id,'categories',payload->'categories')) AS payload
+         FROM public.store_product_items s
          WHERE s.store_id::text=$1 AND COALESCE(s.is_deleted,false)=false`, [storeId.trim()],
       ) : [];
       return adminOrderCounts({ businessName: store.store_name, orders, payments, refunds, categories: categories.flatMap((row: any) => Array.isArray(row.payload) ? row.payload : []), products: products.flatMap((row: any) => Array.isArray(row.payload) ? row.payload : []) });
@@ -2672,18 +2665,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       let found: Array<{ id?: string; product?: unknown }> = [];
       try {
         found = await this.dataSource.query(
-          `SELECT product->>'id' AS id, product
-           FROM public.store_products AS catalog
-           CROSS JOIN LATERAL jsonb_array_elements(
-             CASE
-               WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-               WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-               ELSE '[]'::jsonb
-             END
-           ) AS product
+          `SELECT catalog.id::text AS id, catalog.payload || jsonb_build_object('id', catalog.id) AS product
+           FROM public.store_product_items AS catalog
            WHERE catalog.store_id = $1::uuid
              AND COALESCE(catalog.is_deleted, false) = false
-             AND product->>'id' = ANY($2::text[])`,
+             AND catalog.id::text = ANY($2::text[])`,
           [storeId, [...ids]],
         );
       } catch (error: unknown) {

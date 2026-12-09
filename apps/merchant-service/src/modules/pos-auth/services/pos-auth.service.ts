@@ -4,6 +4,7 @@ import { jwtSecret, SessionEntity, verifyAccessToken } from '@pinaka-delivery-hu
 import { IsNull } from 'typeorm';
 import {
   Injectable,
+  Logger,
   UnauthorizedException,
   ForbiddenException,
   NotFoundException,
@@ -792,6 +793,11 @@ export class PosAuthService {
       }
     } catch (saveErr) {}
 
+    const rolePermissions = await this.merchantRepository.getStoreRolePermissions(activeMerchantId, activeStoreId, matchedRoleId).catch(() => {
+      Logger.warn('Unable to load store role permissions during POS login', PosAuthService.name);
+      return [];
+    });
+
     const storeUrl = store?.storeWebsiteUrl ||
       `https://${(store?.storeCode || 'store').toLowerCase()}.${(merchant?.merchantCode || 'merchant').toLowerCase()}.pch.com`;
 
@@ -818,6 +824,7 @@ export class PosAuthService {
         id: matchedRoleId,
         code: matchedRole,
       },
+      role_permissions: rolePermissions,
     };
   }
 
@@ -918,15 +925,7 @@ export class PosAuthService {
   ) {
     const scope = await this.authorizeStoreCatalog(authorization, merchantHeader, storeHeader);
     try {
-      const rows = await scope.dataSource.query(
-        `SELECT store_categories_products
-         FROM public.store_products
-         WHERE store_id = $1::uuid
-           AND COALESCE(is_deleted, false) = false
-         LIMIT 1`,
-        [scope.store.id],
-      );
-      return rows[0]?.store_categories_products ?? null;
+      return this.merchantRepository.getStoreCatalog(scope.store.id);
     } catch (error) {
       if (this.postgresCode(error) === '42P01' || this.postgresCode(error) === '42703') {
         return null;
@@ -1377,10 +1376,12 @@ export class PosAuthService {
   private async queryStoreProducts(scope: CatalogScope): Promise<CatalogProduct[]> {
     const rows = await this.queryCatalog(
       scope,
-      `SELECT store_id::text AS store_id, payload
-         FROM public.store_products
+      `SELECT store_id::text AS store_id,
+              jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'sku',sku,'type',product_type,'price',COALESCE(sale_price,regular_price)) ORDER BY name,id) AS payload
+         FROM public.store_product_items
         WHERE store_id::text = ANY($1::text[])
-          AND COALESCE(is_deleted, false) = false`,
+          AND COALESCE(is_deleted, false) = false
+        GROUP BY store_id`,
     );
     return rows.flatMap((row) => {
       const products = Array.isArray(row.payload) ? row.payload : [];
@@ -1408,29 +1409,113 @@ export class PosAuthService {
   private async queryStoreCategories(scope: CatalogScope): Promise<CatalogCategory[]> {
     const rows = await this.queryCatalog(
       scope,
-      `SELECT store_id::text AS store_id, payload
-         FROM public.store_categories
-        WHERE store_id::text = ANY($1::text[])
-          AND COALESCE(is_deleted, false) = false`,
+      `SELECT category.store_id::text AS store_id,category.id::text AS id,
+              category.name,category.slug,category.parent::text AS parent,category.payload,
+              (SELECT COUNT(*)::int FROM public.store_product_categories child
+                WHERE child.store_id=category.store_id AND child.parent=category.id
+                  AND COALESCE(child.is_deleted,false)=false) AS child_count,
+              (SELECT COUNT(*)::int FROM public.store_product_items product
+                WHERE product.store_id=category.store_id AND COALESCE(product.is_deleted,false)=false
+                  AND (product.payload->>'categoryId' IN (category.id::text,category.payload->>'wordpressId',category.payload->>'wordpress_id',category.payload->>'woocommerce_id')
+                    OR EXISTS (SELECT 1 FROM jsonb_array_elements(
+                      CASE WHEN jsonb_typeof(product.payload->'categories')='array'
+                        THEN product.payload->'categories' ELSE '[]'::jsonb END) assigned
+                      WHERE assigned->>'id' IN (category.id::text,category.payload->>'wordpressId',category.payload->>'wordpress_id',category.payload->>'woocommerce_id')))) AS product_count
+         FROM public.store_product_categories category
+        WHERE category.store_id::text = ANY($1::text[])
+          AND COALESCE(category.is_deleted, false) = false
+        ORDER BY category.name,category.id`,
     );
-    return rows.flatMap((row) => {
-      const categories = Array.isArray(row.payload) ? row.payload : [];
-      return categories.map((value: Record<string, any>) => ({
-        id: String(value?.id ?? value?.wordpressId ?? ''),
+    let taxConfiguration: Record<string, any> = {};
+    try {
+      const [configuration] = await scope.dataSource.query(
+        `SELECT configuration_value FROM public.store_pos_configurations
+         WHERE store_id=$1::uuid AND configuration_name='currency_taxes' LIMIT 1`,
+        [scope.store.id],
+      );
+      taxConfiguration = configuration?.configuration_value && typeof configuration.configuration_value === 'object'
+        ? configuration.configuration_value : {};
+    } catch (error) {
+      if (this.postgresCode(error) !== '42P01') throw error;
+    }
+    return rows.map((row) => {
+      const value = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
+        ? row.payload as Record<string, any> : {};
+      const id = String(row.id);
+      const parent = String(row.parent ?? '0');
+      const collection = `/api/v1/stores/${scope.store.id}/product-categories`;
+      const imageValue = value.image ?? value.category_image ?? value.categoryImage;
+      const image = imageValue && typeof imageValue === 'object' && !Array.isArray(imageValue)
+        ? { id: imageValue.id ?? null, alt: imageValue.alt ?? '', src: imageValue.src ?? imageValue.url ?? '',
+            name: imageValue.name ?? '', date_created: imageValue.date_created ?? null,
+            date_modified: imageValue.date_modified ?? null, date_created_gmt: imageValue.date_created_gmt ?? null,
+            date_modified_gmt: imageValue.date_modified_gmt ?? null }
+        : typeof imageValue === 'string' && imageValue.trim()
+          ? { id: null, alt: '', src: imageValue.trim(), name: '', date_created: null,
+              date_modified: null, date_created_gmt: null, date_modified_gmt: null }
+          : null;
+      const payload = {
+        ...value,
+        id,
+        name: String(row.name ?? ''),
+        slug: String(row.slug ?? ''),
+        parent,
+        count: Number(row.product_count ?? 0),
+        image,
+        _links: {
+          self: [{ href: `${collection}/${id}`, targetHints: { allow: ['GET', 'PUT', 'DELETE'] } }],
+          collection: [{ href: collection }],
+          ...(parent !== '0' ? { up: [{ href: `${collection}/${parent}` }] } : {}),
+        },
+        display: String(value.display ?? 'default'),
+        menu_order: Number(value.menu_order ?? value.menuOrder ?? 0),
+        child_count: Number(row.child_count ?? 0),
+        description: String(value.description ?? ''),
+      };
+      return {
+        id,
         merchantId: String(scope.merchant.id || ''),
         storeId: String(row.store_id || value?.storeId || ''),
-        wordpressId: value?.id ?? value?.wordpressId ?? null,
-        parentWordpressId: Number(value?.parent ?? value?.parentWordpressId ?? 0),
-        name: String(value?.name || ''),
-        slug: String(value?.slug || ''),
-        description: String(value?.description || ''),
-        productCount: Number(value?.count ?? value?.productCount ?? 0),
-        image: value?.image?.src ?? value?.image ?? null,
-        posTaxClass: String(value?.pos_tax_class ?? value?.posTaxClass ?? ''),
-        posTaxPercent: String(value?.pos_tax_percent ?? value?.posTaxPercent ?? ''),
-        payload: value?.payload ?? value ?? {},
-      }));
+        wordpressId: '',
+        parentWordpressId: '',
+        name: payload.name,
+        slug: payload.slug,
+        description: payload.description,
+        productCount: payload.count,
+        image: image?.src || null,
+        posTaxClass: this.taxClassName(value?.pos_tax_class ?? value?.posTaxClass ?? value?.tax_class ?? value?.taxClass),
+        posTaxPercent: this.categoryTaxPercent(value, taxConfiguration),
+        payload,
+      };
     });
+  }
+
+  private categoryTaxPercent(category: Record<string, any>, configuration: Record<string, any>): string {
+    const explicit = category?.pos_tax_percent ?? category?.posTaxPercent ?? category?.tax_percent ?? category?.taxPercent;
+    if (explicit !== undefined && explicit !== null && explicit !== '') return this.taxClassRate(explicit);
+    const selected = category?.pos_tax_class ?? category?.posTaxClass ?? category?.tax_class ?? category?.taxClass;
+    const selectedName = this.taxClassName(selected).trim().toLowerCase();
+    if (!selectedName) return '';
+    const classes = Array.isArray(configuration.taxClasses) ? configuration.taxClasses : [];
+    const taxClass = classes.find((item: any) => [item?.name, item?.slug].some((name: unknown) =>
+      String(name ?? '').trim().toLowerCase() === selectedName));
+    return this.taxClassRate(taxClass?.rate ?? taxClass?.percent ?? taxClass?.taxRate ?? '');
+  }
+
+  private taxClassName(value: unknown): string {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const taxClass = value as Record<string, unknown>;
+      return String(taxClass.slug ?? taxClass.name ?? taxClass.label ?? '');
+    }
+    return String(value ?? '');
+  }
+
+  private taxClassRate(value: unknown): string {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const taxClass = value as Record<string, unknown>;
+      return String(taxClass.rate ?? taxClass.percent ?? taxClass.taxRate ?? '');
+    }
+    return String(value ?? '');
   }
 
   private async queryCatalog(scope: CatalogScope, sql: string): Promise<Array<Record<string, any>>> {
@@ -1540,7 +1625,7 @@ interface CatalogProduct {
   merchantId: string;
   storeId: string;
   categoryId: string | null;
-  wordpressId: number | null;
+  wordpressId: string | null;
   wordpressCategoryId: number | null;
   name: string;
   price: string | number | null;
@@ -1553,8 +1638,8 @@ interface CatalogCategory {
   id: string;
   merchantId: string;
   storeId: string;
-  wordpressId: number | null;
-  parentWordpressId: number;
+  wordpressId: string | null;
+  parentWordpressId: string;
   name: string;
   slug: string;
   description: string;

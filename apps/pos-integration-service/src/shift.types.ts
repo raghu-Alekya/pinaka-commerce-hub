@@ -41,6 +41,9 @@ export interface ShiftMasterInput {
 export interface ShiftWrite {
   shiftId?: string;
   master: ShiftMasterInput;
+  closeEndTime?: string;
+  restaurantDetails?: Record<string, unknown>;
+  attendance?: { shift_emp: unknown; shift_absent_emp: unknown };
   meta: ShiftMetaInput[];
   transactions: ShiftTransactionInput[];
   fields: string[];
@@ -77,6 +80,8 @@ export interface ShiftView {
   created_by: string | null;
   updated_by: string | null;
   closed_by: string | null;
+  shift_emp?: string[] | null;
+  shift_absent_emp?: string[] | null;
   status: ShiftStatus;
   opening_balance: number;
   opening_safe_cash: number;
@@ -88,7 +93,7 @@ export interface ShiftView {
   opened_at: Date;
   closed_at: Date | null;
   created_at: Date;
-  updated_at: Date;
+  updated_at: Date | null;
   order_sales: { cash: number; card: number };
   meta: ShiftMetaView[];
   transactions: ShiftTransactionView[];
@@ -104,6 +109,8 @@ export interface ShiftMasterRow {
   created_by?: string | null;
   updated_by?: string | null;
   closed_by?: string | null;
+  shift_emp?: string[] | null;
+  shift_absent_emp?: string[] | null;
   status: ShiftStatus;
   opening_balance: number | string | null;
   closing_balance?: number | string | null;
@@ -113,7 +120,7 @@ export interface ShiftMasterRow {
   opened_at: Date;
   closed_at?: Date | null;
   created_at: Date;
-  updated_at: Date;
+  updated_at: Date | null;
 }
 
 export interface ShiftAmountRow {
@@ -176,6 +183,10 @@ export function toShiftView(
     created_by: shift.created_by ?? null,
     updated_by: shift.updated_by ?? null,
     closed_by: shift.closed_by ?? null,
+    ...(shift.shift_emp != null || shift.shift_absent_emp != null ? {
+      shift_emp: shift.shift_emp ?? [],
+      shift_absent_emp: shift.shift_absent_emp ?? [],
+    } : {}),
     status: shift.status,
     opening_balance: opening,
     opening_safe_cash: openingSafeShift,
@@ -187,7 +198,7 @@ export function toShiftView(
     opened_at: shift.opened_at,
     closed_at: shift.closed_at ?? null,
     created_at: shift.created_at,
-    updated_at: shift.updated_at,
+    updated_at: shift.updated_at ?? null,
     order_sales: {
       cash: roundMoney(orderSales.cash),
       card: roundMoney(orderSales.card),

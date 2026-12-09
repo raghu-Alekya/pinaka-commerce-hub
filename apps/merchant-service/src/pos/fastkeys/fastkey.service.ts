@@ -623,6 +623,10 @@ export class FastkeyService {
     const failedProducts: Array<Record<string, unknown>> = [];
     for (const requested of requestedProducts) {
       const productId = String(requested.product_id).trim();
+      if (!this.isUuid(productId)) {
+        failedProducts.push({ product_id: productId, message: 'Product ID must be a store_product_items UUID', status: 'failed' });
+        continue;
+      }
       if (!existingProductIds.has(productId)) {
         failedProducts.push({
           product_id: productId,
@@ -715,6 +719,10 @@ export class FastkeyService {
 
     for (const requested of dto.products) {
       const productId = String(requested.product_id).trim();
+      if (!this.isUuid(productId)) {
+        failedProducts.push({ product_id: productId, message: 'Product ID must be a store_product_items UUID', status: 'failed' });
+        continue;
+      }
       if (!existingProductIds.has(productId)) {
         failedProducts.push({
           product_id: productId,
@@ -848,12 +856,10 @@ export class FastkeyService {
 
   private async getStoreProducts(storeId: string): Promise<StoreProduct[]> {
     const rows = await this.merchants.requireDataSource().query(
-      `SELECT payload
-       FROM public.store_products
+      `SELECT COALESCE(jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'sku',sku,'type',product_type,'price',COALESCE(sale_price,regular_price)) ORDER BY updated_at DESC,id),'[]'::jsonb) AS payload
+       FROM public.store_product_items
        WHERE store_id = $1::uuid
-         AND COALESCE(is_deleted, false) = false
-       ORDER BY updated_at DESC
-       LIMIT 1`,
+         AND COALESCE(is_deleted, false) = false`,
       [storeId],
     );
     const payload = rows[0]?.payload;
@@ -864,23 +870,51 @@ export class FastkeyService {
           Array.isArray(payload.products)
         ? payload.products
         : [];
-    return products.filter((item: unknown): item is StoreProduct =>
-      Boolean(
-        item &&
-          typeof item === 'object' &&
-          this.productId(item as Record<string, unknown>),
-      ),
-    );
+    const catalogItems: StoreProduct[] = [];
+    for (const item of products) {
+      if (!item || typeof item !== 'object') continue;
+      const product = item as StoreProduct;
+      if (this.productId(product)) catalogItems.push(product);
+
+      // Variable product variations are persisted in the parent row's JSONB
+      // payload, not as separate rows. Expose those UUIDs to Fastkeys while
+      // still sourcing them exclusively from store_product_items.
+      const variations = product.variations;
+      if (!Array.isArray(variations)) continue;
+      for (const variationValue of variations) {
+        if (!variationValue || typeof variationValue !== 'object') continue;
+        const variation = variationValue as Record<string, unknown>;
+        const variationId = String(variation.id ?? '').trim();
+        if (!this.isUuid(variationId)) continue;
+
+        catalogItems.push({
+          ...product,
+          ...variation,
+          id: variationId,
+          type: 'variation',
+          parent_id: this.productId(product),
+          parent_name: product.name,
+          price:
+            variation.sale_price ??
+            variation.regular_price ??
+            variation.price ??
+            product.price ??
+            '',
+          image: variation.image ?? product.image ?? '',
+          categoryName: product.categoryName,
+          tags: variation.tags ?? product.tags,
+        } as StoreProduct);
+      }
+    }
+    return catalogItems;
   }
 
   private productId(product: Record<string, unknown>): string {
-    return String(
-      product.id ??
-        product.product_id ??
-        product.productId ??
-        product.wordpressId ??
-        '',
-    ).trim();
+    return String(product.id ?? '').trim();
+  }
+
+  private isUuid(value: string): boolean {
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
   }
 
   private fastkeyUploadDirectory(): string {

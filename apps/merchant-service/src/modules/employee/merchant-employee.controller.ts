@@ -8,6 +8,7 @@ import { basename, join } from 'node:path';
 import { RelationshipOwnerGuard, RelationshipRequest, relationshipUserId } from '../shared/relationships.controller';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './employee.dto';
+import { MediaLibraryRepository } from '../store/media-library.repository';
 
 const employeeImageDirectory = join(process.cwd(), 'uploads', 'employees');
 mkdirSync(employeeImageDirectory, { recursive: true });
@@ -27,7 +28,19 @@ type UploadedEmployeeImage = { buffer: Buffer; mimetype: string };
 @UseGuards(RelationshipOwnerGuard)
 @Controller(['api/v1/merchants/:merchantId/employees', 'connector/api/v1/merchants/:merchantId/employees'])
 export class MerchantEmployeeController {
-  constructor(@Inject(MerchantRepository) private readonly repository: MerchantRepository) {}
+  constructor(
+    @Inject(MerchantRepository) private readonly repository: MerchantRepository,
+    @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
+  ) {}
+
+  private async syncEmployeeMedia(employee: Record<string, any> | null, actor?: string) {
+    if (!employee?.id || !Array.isArray(employee.storeAssignments)) return;
+    await Promise.all(employee.storeAssignments.map((assignment: Record<string, unknown>) =>
+      assignment.storeId
+        ? this.mediaLibrary.registerEmployeeProfilePhoto(String(assignment.storeId), String(employee.id), actor)
+        : Promise.resolve(),
+    ));
+  }
 
   @Get()
   async list(@Param('merchantId') merchantId: string, @Query('status') status?: string) {
@@ -65,6 +78,7 @@ export class MerchantEmployeeController {
       const created = await this.repository.createEmployee(body as CreateEmployeeDto);
       saved = true;
       const employee = await this.repository.getEmployeeDetails(merchantUuid, created.id);
+      await this.syncEmployeeMedia(employee, request.user?.id);
       return { success: true, message: 'Employee workforce record created successfully', employee };
     } catch (error) {
       if (!saved && imageUrl) await this.removeLocalImage(imageUrl);
@@ -88,6 +102,7 @@ export class MerchantEmployeeController {
       saved = true;
       if (body.profileImageUrl !== undefined && body.profileImageUrl !== current.profileImageUrl) await this.removeLocalImage(current.profileImageUrl);
       const employee = await this.repository.getEmployeeDetails(updated.merchantId, updated.id);
+      await this.syncEmployeeMedia(employee, request.user?.id);
       return { success: true, message: 'Employee record updated successfully', employee };
     } catch (error) {
       if (!saved && imageUrl) await this.removeLocalImage(imageUrl);
@@ -145,7 +160,10 @@ export class MerchantEmployeeTokenGuard implements CanActivate {
 @UseInterceptors(EmployeeResponseInterceptor)
 @Controller(['connector/api/v1/merchant/employees', 'api/v1/merchant/employees'])
 export class MerchantTokenEmployeeController {
-  constructor(@Inject(MerchantRepository) private readonly repository: MerchantRepository) {}
+  constructor(
+    @Inject(MerchantRepository) private readonly repository: MerchantRepository,
+    @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
+  ) {}
 
 
 
@@ -168,6 +186,7 @@ export class MerchantTokenEmployeeController {
     if (!updated) throw new NotFoundException(`Employee '${idOrCode}' not found`);
     if (loginPin !== undefined && !await this.repository.setEmployeeStorePin(merchantId, idOrCode, storeId!, loginPin)) throw new NotFoundException(`Employee '${idOrCode}' not found`);
     const employee = await this.repository.getEmployeeDetails(merchantId, updated.id);
+    if (storeId) await this.mediaLibrary.registerEmployeeProfilePhoto(storeId, idOrCode, request.user?.id);
     return { success: true, message: 'Employee record updated successfully', employee };
   }
 

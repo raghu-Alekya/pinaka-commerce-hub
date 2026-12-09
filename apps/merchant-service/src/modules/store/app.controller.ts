@@ -13,6 +13,8 @@ import { SaveStoreEmployeesDto, AssignStoreEmployeeLoginPinDto, StoreEmployeeAss
 import { WebsiteConnectionEntity } from '../../entities/website-connection.entity';
 import { ProductOptionsService } from './product-options.service';
 import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
+import { MediaLibraryRepository } from './media-library.repository';
+import { requireRestaurantStore, storeLayoutScope, type StoreLayoutRequest } from './store-layout-access';
 
 type ProductImageUpload = { buffer: Buffer; mimetype: string };
 type ConnectorRequest = {
@@ -33,6 +35,7 @@ export class AppController {
   constructor(
     @Inject(MerchantRepository) private readonly merchantRepository: MerchantRepository,
     @Inject(ProductOptionsService) private readonly productOptionsService: ProductOptionsService,
+    @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
   ) {}
 
   @Get('data-sync/get-data-changes')
@@ -151,7 +154,15 @@ export class AppController {
   private async attachStoreEmployees(merchantId: string, storeId: string, employees?: StoreEmployeeAssignmentDto[]) {
     if (!employees?.length) return null;
     await this.merchantRepository.saveStoreEmployees(merchantId, storeId, employees);
-    return this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    const saved = await this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    await this.syncStoreEmployeePhotos(saved);
+    return saved;
+  }
+
+  private async syncStoreEmployeePhotos(employees: Array<Record<string, unknown>>) {
+    await Promise.all(employees.map(employee => this.mediaLibrary.registerEmployeeProfilePhoto(
+      String(employee.storeId || ''), String(employee.employeeId || ''),
+    )));
   }
 
 
@@ -1177,12 +1188,12 @@ export class AppController {
     @Param('storeId') storeId: string,
     @Param('categoryId') categoryId: string,
   ) {
-    if (!/^[1-9]\d*$/.test(categoryId) || !Number.isSafeInteger(Number(categoryId))) {
-      throw new BadRequestException('categoryId must be a positive integer');
+    if (!/^([1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(categoryId)) {
+      throw new BadRequestException('categoryId must be a UUID or legacy numeric ID');
     }
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
-    return this.merchantRepository.getStoreSubCategoriesByStoreId(store.id, Number(categoryId));
+    return this.merchantRepository.getStoreSubCategoriesByStoreId(store.id, categoryId);
   }
 
   @Get('stores/:storeId/catalog/get-categories-with-tax')
@@ -1238,43 +1249,11 @@ export class AppController {
     const variations = await this.merchantRepository.getStoreProductVariations(store.id, productId);
     if (!Array.isArray(variations) || variations.length === 0) return variations;
 
-    const variationIds = variations
-      .map((variation) =>
-        variation && typeof variation === 'object'
-          ? String((variation as Record<string, unknown>).id ?? '')
-          : '',
-      )
-      .filter((id) => /^\d+$/.test(id));
-    if (variationIds.length === 0) return variations;
-
-    const imageRows: Array<{ variation_id: string; image: unknown }> =
-      await this.merchantRepository.requireDataSource().query(
-        `
-        SELECT product.item->>'id' AS variation_id,
-               product.item->'image' AS image
-        FROM public.store_products AS catalog
-        CROSS JOIN LATERAL jsonb_array_elements(
-          CASE
-            WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-            ELSE '[]'::jsonb
-          END
-        ) AS product(item)
-        WHERE catalog.store_id = $1::uuid
-          AND COALESCE(catalog.is_deleted, false) = false
-          AND product.item->>'id' = ANY($2::text[])
-        `,
-        [store.id, variationIds],
-      );
-    const imagesByVariationId = new Map(
-      imageRows.map((row) => [String(row.variation_id), row.image]),
-    );
-
     return variations.map((variation) => {
       if (!variation || typeof variation !== 'object' || Array.isArray(variation)) return variation;
       const record = variation as Record<string, unknown>;
       const existingImages = Array.isArray(record.images) ? record.images : [];
-      const storedImage = imagesByVariationId.get(String(record.id ?? ''));
-      const image = storedImage ?? record.image ?? existingImages[0] ?? null;
+      const image = record.image ?? existingImages[0] ?? null;
       const images = image === null
         ? []
         : [image && typeof image === 'object' ? image : { src: image }];
@@ -1389,7 +1368,7 @@ export class AppController {
     if (merchantId && bodyMerchantId && merchantId !== bodyMerchantId) {
       throw new BadRequestException('Merchant ID in the URL must match the request body');
     }
-    const scoped = isWebConsoleRequest(request) && (request.user?.accountType === 'merchant' || request.user?.accountType === 'employee');
+    const scoped = request.user?.accountType === 'merchant' || request.user?.accountType === 'employee';
     const sessionMerchantId = scoped ? request.user?.merchantId : undefined;
     if (scoped && !sessionMerchantId) throw new ForbiddenException('Merchant scope is required');
     if (scoped && merchantId && (await this.merchantRepository.resolveMerchantUuid(merchantId)) !== sessionMerchantId) {
@@ -1422,6 +1401,7 @@ export class AppController {
       ...store,
       store_code: store.storeCode,
       store_name: store.storeName,
+      name: store.storeName,
       store_email: email,
       email,
       storeEmail: email,
@@ -1522,7 +1502,7 @@ export class AppController {
     // Listing deliberately excludes activation PINs and channel credentials.
     const rows = stores.map(s => ({
       ...this.toStoreResponse(s),
-      id: s.id, storeCode: s.storeCode || s.id, merchantId: s.merchantId, merchantName: names.get(s.merchantId) || s.merchantId,
+      id: s.id, storeCode: s.storeCode, merchantId: s.merchantId, merchantName: names.get(s.merchantId) || s.merchantId,
       storeName: s.storeName, storeType: s.storeTypeId,
       address: [s.addressLine1, s.addressLine2, s.city, s.state, s.postalCode, s.country].filter(Boolean).join(', '),
       city: s.city, state: s.state,
@@ -1545,6 +1525,23 @@ export class AppController {
     return { success: true, count: employees.length, employees };
   }
 
+  @Get('merchants/:merchantId/stores/:storeId/attendance-all')
+  @RequireAuth()
+  async getStoreAttendance(
+    @Param('merchantId') merchantId: string,
+    @Param('storeId') storeId: string,
+    @Query('date') date: string | undefined,
+    @Req() request: StoreLayoutRequest,
+  ) {
+    const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+    if (!uuid.test(merchantId) || !uuid.test(storeId)) {
+      throw new BadRequestException('merchantId and storeId must be UUIDs');
+    }
+    const scope = storeLayoutScope(request, { merchantId, storeId });
+    const store = await requireRestaurantStore(this.merchantRepository.requireDataSource(), scope.storeId, scope.merchantId);
+    return this.merchantRepository.listStoreAttendance(store, date);
+  }
+
   @Get('merchants/:merchantId/stores/:storeId/employees/assignment-screen')
   async getStoreEmployeeAssignmentScreen(
     @Param('merchantId') merchantId: string,
@@ -1562,6 +1559,7 @@ export class AppController {
   ) {
     await this.merchantRepository.saveStoreEmployees(merchantId, storeId, body.employees || []);
     const employees = await this.merchantRepository.listStoreEmployees(merchantId, storeId);
+    await this.syncStoreEmployeePhotos(employees);
     return { success: true, count: employees.length, employees };
   }
 
@@ -1574,6 +1572,7 @@ export class AppController {
     @Body(new ValidationPipe({ transform: true, whitelist: true, expectedType: AssignStoreEmployeeLoginPinDto })) body: AssignStoreEmployeeLoginPinDto,
   ) {
     const employee = await this.merchantRepository.assignStoreEmployeeLoginPin(merchantId, storeId, employeeId, body.loginPin);
+    await this.syncStoreEmployeePhotos(await this.merchantRepository.listStoreEmployees(merchantId, storeId));
     return { success: true, message: 'Employee login PIN assigned', employee };
   }
 
@@ -1592,6 +1591,7 @@ export class AppController {
       employeeId,
       body,
     );
+    await this.syncStoreEmployeePhotos(await this.merchantRepository.listStoreEmployees(merchantId, storeId));
     return { success: true, message: 'Employee store assignment updated', employee };
   }
 

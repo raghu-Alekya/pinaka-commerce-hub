@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable, Logger, OnModuleInit } from '@nestjs/common';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -161,6 +161,54 @@ export class FileStorageService implements OnModuleInit {
     await writeFile(join(directory, filename), contents);
 
     return `/uploads/${encodePathSegment(this.folderName(merchantLabel))}/${encodePathSegment(this.folderName(storeName))}/images/${imageFor}s/${encodePathSegment(filename)}`;
+  }
+
+  async saveStoreMedia(merchantName: string, storeName: string, filename: string, contents: Buffer): Promise<string> {
+    const extension = filename.toLowerCase().match(/\.[a-z0-9]{1,10}$/)?.[0] ?? '';
+    if (!extension) throw new BadRequestException('Media file extension is required');
+    const safeName = `${randomUUID()}${extension}`;
+    const directory = join(await this.ensureStoreFolder(merchantName, storeName), 'media');
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, safeName), contents, { flag: 'wx' });
+    return `/uploads/${encodePathSegment(this.folderName(merchantName))}/${encodePathSegment(this.folderName(storeName))}/media/${safeName}`;
+  }
+
+  async copyStoreMediaFile(merchantName: string, storeName: string, filename: string, sourcePath: string): Promise<string> {
+    const extension = filename.toLowerCase().match(/\.[a-z0-9]{1,10}$/)?.[0] ?? '';
+    if (!extension) throw new BadRequestException('Media file extension is required');
+    const safeName = `${randomUUID()}${extension}`;
+    const directory = join(await this.ensureStoreFolder(merchantName, storeName), 'media');
+    await mkdir(directory, { recursive: true });
+    await copyFile(sourcePath, join(directory, safeName));
+    return `/uploads/${encodePathSegment(this.folderName(merchantName))}/${encodePathSegment(this.folderName(storeName))}/media/${safeName}`;
+  }
+
+  async deleteStoreMedia(merchantName: string, storeName: string, url: string): Promise<void> {
+    let pathname = String(url);
+    if (/^https?:\/\//i.test(pathname)) {
+      try { pathname = new URL(pathname).pathname; } catch { throw new BadRequestException('Invalid media URL'); }
+    }
+    const parts = pathname.split('/');
+    const decode = (value: string) => { try { return decodeURIComponent(value); } catch { return value; } };
+    const filename = decode(parts[parts.length - 1] ?? '');
+    const isEmployeeImagePath = parts.length === 4 && parts[1] === 'uploads' && parts[2] === 'employees'
+      && /^[0-9a-f-]{36}\.(png|jpe?g|webp)$/i.test(filename);
+    if (isEmployeeImagePath) {
+      try { await unlink(join(process.cwd(), 'uploads', 'employees', filename)); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      return;
+    }
+    const isMediaPath = parts.length === 6 && parts[4] === 'media';
+    const isStoreImagePath = parts.length === 7 && parts[4] === 'images'
+      && ['products', 'categories', 'brands', 'tags', 'fastkeys', 'others'].includes(parts[5]);
+    if (parts[1] !== 'uploads' || decode(parts[2]) !== this.folderName(merchantName)
+      || decode(parts[3]) !== this.folderName(storeName) || (!isMediaPath && !isStoreImagePath)
+      || !/^[0-9a-f-]{36}\.[a-z0-9]{1,10}$/i.test(filename)) {
+      throw new BadRequestException('Media path does not belong to this store');
+    }
+    const subfolder = isMediaPath ? 'media' : join('images', parts[5]);
+    try { await unlink(join(this.root, this.folderName(merchantName), this.folderName(storeName), subfolder, filename)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
 }
 

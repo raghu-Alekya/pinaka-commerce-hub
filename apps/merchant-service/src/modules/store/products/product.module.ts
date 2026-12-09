@@ -6,10 +6,13 @@ import { ProductService } from './product.service';
 import { ProductCsvImportService } from './product-csv-import.service';
 import { StoreUploadImageController } from '../store-upload-image.controller';
 import { StoreProductCatalogController } from './store-product-catalog.controller';
+import { MediaController } from '../media.controller';
+import { MediaLibraryRepository } from '../media-library.repository';
 
 @Module({
   imports: [MerchantModule],
-  controllers: [ProductController, StoreUploadImageController, StoreProductCatalogController],
-  providers: [ProductService, ProductRepository, ProductCsvImportService],
+  controllers: [ProductController, StoreUploadImageController, StoreProductCatalogController, MediaController],
+  providers: [ProductService, ProductRepository, ProductCsvImportService, MediaLibraryRepository],
+  exports: [MediaLibraryRepository],
 })
 export class ProductModule {}
