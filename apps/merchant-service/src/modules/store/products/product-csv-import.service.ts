@@ -25,6 +25,8 @@ export type ReceivedProductCsv = {
   summary: {
     total_rows: number;
     success_count: number;
+    created_count: number;
+    updated_count: number;
     failed_count: number;
     warning_count: number;
     skipped_count: number;
@@ -90,6 +92,8 @@ export class ProductCsvImportService {
       const warnings: CsvRowError[] = [];
       let totalRows = 0;
       let successCount = 0;
+      let createdCount = 0;
+      let updatedCount = 0;
       let rowNumber = 1;
 
       const importAssembled = async (product: { row: number; record: { SKU?: string }; variations: unknown[] } | null) => {
@@ -114,8 +118,10 @@ export class ProductCsvImportService {
         try {
           if (existing) {
             await this.products.update(storeId, existing.id, mapped.dto, createdBy);
+            updatedCount += 1;
           } else {
             await this.products.create(storeId, mapped.dto as CreateProductDto, createdBy);
+            createdCount += 1;
           }
           successCount += 1;
         } catch (error) {
@@ -148,6 +154,8 @@ export class ProductCsvImportService {
         summary: {
           total_rows: totalRows,
           success_count: successCount,
+          created_count: createdCount,
+          updated_count: updatedCount,
           failed_count: errors.length,
           warning_count: warnings.length,
           skipped_count: 0,

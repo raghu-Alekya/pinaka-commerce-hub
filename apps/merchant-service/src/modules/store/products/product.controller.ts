@@ -21,9 +21,11 @@ import {
 import { ProductService } from './product.service';
 import { ProductCsvImportService } from './product-csv-import.service';
 import { ProductCsvUploadExceptionFilter, productCsvUpload } from './product-csv-upload';
-import { RelationshipRequest, relationshipUserId } from '../../shared/relationships.controller';
+import { relationshipUserId } from '../../shared/relationships.controller';
+import type { RelationshipRequest } from '../../shared/relationships.controller';
 import { RequireAuth } from '../../shared/session-auth.guard';
 import {
+  BulkUpdateProductsDto,
   CreateProductDto,
   UpdateProductDto,
 } from './product.dto';
@@ -80,6 +82,16 @@ export class ProductController {
       Number(page),
       Number(limit),
     );
+  }
+
+  // Get product by ID
+  @Put('bulk')
+  async bulkUpdate(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Body(new ValidationPipe({ expectedType: BulkUpdateProductsDto, transform: true, whitelist: true })) dto: BulkUpdateProductsDto,
+    @Req() request: RelationshipRequest,
+  ) {
+    return this.productService.bulkUpdate(storeId, dto, relationshipUserId(request));
   }
 
   // Get product by ID
