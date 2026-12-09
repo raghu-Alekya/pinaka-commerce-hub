@@ -4213,7 +4213,13 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     let rows: Array<{ product?: unknown }> = [];
     try {
       rows = await this.dataSource.query(
-        `SELECT catalog.payload || jsonb_build_object('id',catalog.id) AS product
+        `SELECT COALESCE(catalog.payload, '{}'::jsonb) || jsonb_build_object(
+           'id',catalog.id,'name',catalog.name,'slug',catalog.slug,'sku',catalog.sku,
+           'type',catalog.product_type,'status',catalog.status,
+           'regular_price',catalog.regular_price::text,
+           'sale_price',catalog.sale_price::text,
+           'price',COALESCE(COALESCE(catalog.sale_price,catalog.regular_price)::text,''),
+           'date_created',catalog.created_at,'date_modified',catalog.updated_at) AS product
          FROM public.store_product_items AS catalog
          WHERE catalog.store_id = $1::uuid
            AND COALESCE(catalog.is_deleted, false) = false
@@ -4239,12 +4245,14 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const { taxConfiguration, categoriesById } = await this.loadStoreProductTaxContext(storeId, records);
     const pricedProducts = await this.priceStoreProducts(storeId, records, taxConfiguration);
     return pricedProducts.map(({ product: record, basePrice, result }) => {
-      const tax = this.productTax(
-        record,
-        this.categoryForProductTax(record, categoriesById),
-        taxConfiguration,
-      );
-      return { ...record, tax_rate: tax.rate, ...(result.ruleId ? { price_html: null } : {}), base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
+      const response = this.presentStoreProduct(record, this.categoryForProductTax(record, categoriesById), taxConfiguration);
+      if (result.ruleId) response.price_html = null;
+      const collection = `/api/v1/stores/${storeId}/products`;
+      response._links = {
+        self: [{ href: `${collection}/${String(response.id)}`, targetHints: { allow: ['GET', 'PUT', 'DELETE'] } }],
+        collection: [{ href: collection }],
+      };
+      return { ...response, base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
     });
   }
 
@@ -4260,7 +4268,13 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       rows = await this.dataSource.query(
         `SELECT COALESCE(jsonb_agg(match.product), '[]'::jsonb) AS products
          FROM (
-           SELECT catalog.payload || jsonb_build_object('id',catalog.id) AS product
+           SELECT COALESCE(catalog.payload, '{}'::jsonb) || jsonb_build_object(
+             'id',catalog.id,'name',catalog.name,'slug',catalog.slug,'sku',catalog.sku,
+             'type',catalog.product_type,'status',catalog.status,
+             'regular_price',catalog.regular_price::text,
+             'sale_price',catalog.sale_price::text,
+             'price',COALESCE(COALESCE(catalog.sale_price,catalog.regular_price)::text,''),
+             'date_created',catalog.created_at,'date_modified',catalog.updated_at) AS product
            FROM public.store_product_items AS catalog
            WHERE catalog.store_id = $1::uuid
              AND COALESCE(catalog.is_deleted, false) = false
@@ -4295,6 +4309,11 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
         taxConfiguration,
       );
       if (result.ruleId) response.price_html = null;
+      const collection = `/api/v1/stores/${storeId}/products`;
+      response._links = {
+        self: [{ href: `${collection}/${String(response.id)}`, targetHints: { allow: ['GET', 'PUT', 'DELETE'] } }],
+        collection: [{ href: collection }],
+      };
       return { ...response, base_price: basePrice, effective_price: result.price, dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId };
     });
   }
@@ -4510,18 +4529,25 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
              product.price AS target_price
       FROM public.store_product_dynamic_pricing pricing
       LEFT JOIN LATERAL (
-        SELECT item->>'name' AS name, item->>'price' AS price
-        FROM public.store_products catalog
-        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item
-        WHERE catalog.store_id=pricing.store_id AND COALESCE(catalog.is_deleted,false)=false
-          AND item->>'id'=pricing.product_id LIMIT 1
+        SELECT matched.name,matched.price FROM (
+          SELECT catalog.name AS name,COALESCE(catalog.sale_price,catalog.regular_price)::text AS price
+          FROM public.store_product_items catalog
+          WHERE catalog.store_id=pricing.store_id AND COALESCE(catalog.is_deleted,false)=false
+            AND catalog.id::text=pricing.product_id
+          UNION ALL
+          SELECT COALESCE(variation->>'name',catalog.name || ' - ' || COALESCE(variation->>'sku','Variation')) AS name,
+                 COALESCE(NULLIF(variation->>'sale_price',''),NULLIF(variation->>'regular_price',''),NULLIF(variation->>'price','')) AS price
+          FROM public.store_product_items catalog
+          CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+          WHERE catalog.store_id=pricing.store_id AND COALESCE(catalog.is_deleted,false)=false
+            AND variation->>'id'=pricing.product_id
+        ) matched LIMIT 1
       ) product ON pricing.product_id IS NOT NULL
       LEFT JOIN LATERAL (
-        SELECT item->>'name' AS name
-        FROM public.store_categories catalog
-        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item
+        SELECT catalog.name AS name
+        FROM public.store_product_categories catalog
         WHERE catalog.store_id=pricing.store_id AND COALESCE(catalog.is_deleted,false)=false
-          AND item->>'id'=pricing.category_id LIMIT 1
+          AND catalog.id::text=pricing.category_id LIMIT 1
       ) category ON pricing.category_id IS NOT NULL
       WHERE pricing.store_id=$1::uuid
       ORDER BY pricing.updated_at DESC`, [storeId]);
@@ -4531,13 +4557,22 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const term = String(search ?? '').trim();
     const pattern = `%${term.replace(/[\\%_]/g, '\\$&')}%`;
     return this.dataSource.query(`
-      SELECT item->>'id' AS id, item->>'name' AS name,
-             item->>'sku' AS sku, item->>'price' AS price
-      FROM public.store_products catalog
-      CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) item
-      WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false
-        AND ($2='' OR item->>'name' ILIKE $3 ESCAPE '\\' OR item->>'sku' ILIKE $3 ESCAPE '\\' OR item->>'id'=$2)
-      ORDER BY item->>'name', item->>'id' LIMIT 10`, [storeId, term, pattern]);
+      SELECT item.id,item.name,item.sku,item.price FROM (
+        SELECT catalog.id::text AS id,catalog.name AS name,catalog.sku AS sku,
+               COALESCE(catalog.sale_price,catalog.regular_price)::text AS price
+        FROM public.store_product_items catalog
+        WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false
+        UNION ALL
+        SELECT variation->>'id' AS id,
+               COALESCE(variation->>'name',catalog.name || ' - ' || COALESCE(variation->>'sku','Variation')) AS name,
+               variation->>'sku' AS sku,
+               COALESCE(NULLIF(variation->>'sale_price',''),NULLIF(variation->>'regular_price',''),NULLIF(variation->>'price','')) AS price
+        FROM public.store_product_items catalog
+        CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+        WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false
+      ) item
+      WHERE ($2='' OR item.name ILIKE $3 ESCAPE '\\' OR item.sku ILIKE $3 ESCAPE '\\' OR item.id=$2)
+      ORDER BY item.name,item.id LIMIT 10`, [storeId, term, pattern]);
   }
 
   async getDynamicPricing(storeId: string, id: string) {
@@ -4550,17 +4585,30 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     if (!store) throw new NotFoundException('Store not found');
     const categoryId = body.category_id ? String(body.category_id) : null;
     const productId = body.product_id ? String(body.product_id) : null;
-    if (Boolean(categoryId) === Boolean(productId) || (categoryId && !/^\d+$/.test(categoryId)) || (productId && !/^\d+$/.test(productId))) throw new BadRequestException('Specify one numeric category_id or product_id');
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+    if (Boolean(categoryId) === Boolean(productId) || (categoryId && !uuid.test(categoryId)) || (productId && !uuid.test(productId))) throw new BadRequestException('Specify one category_id or product_id as a UUID');
     const data = validatePricingData(body.json_data);
     if (categoryId && data.rules.some((rule) => rule.price_type !== 'percentage')) {
       throw new BadRequestException('Category pricing supports percentage rules only');
     }
-    const catalog = categoryId ? 'store_categories' : 'store_products';
-    const key = categoryId ?? productId;
-    const rows = await this.dataSource.query(
-      `SELECT COALESCE(NULLIF(item->>'price',''), NULLIF(item->>'sale_price',''), NULLIF(item->>'regular_price','')) AS price FROM public.${catalog} AS catalog CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload)='array' THEN catalog.payload ELSE '[]'::jsonb END) AS item WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND item->>'id'=$2 LIMIT 1`,
-      [storeId, key],
-    );
+    const rows = categoryId
+      ? await this.dataSource.query(
+        `SELECT NULL::text AS price FROM public.store_product_categories catalog
+         WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND catalog.id::text=$2 LIMIT 1`,
+        [storeId, categoryId],
+      )
+      : await this.dataSource.query(
+        `SELECT matched.price FROM (
+           SELECT COALESCE(catalog.sale_price,catalog.regular_price)::text AS price FROM public.store_product_items catalog
+            WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND catalog.id::text=$2
+           UNION ALL
+           SELECT COALESCE(NULLIF(variation->>'sale_price',''),NULLIF(variation->>'regular_price',''),NULLIF(variation->>'price','')) AS price
+             FROM public.store_product_items catalog
+             CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(catalog.payload->'variations')='array' THEN catalog.payload->'variations' ELSE '[]'::jsonb END) variation
+            WHERE catalog.store_id=$1::uuid AND COALESCE(catalog.is_deleted,false)=false AND variation->>'id'=$2
+         ) matched LIMIT 1`,
+        [storeId, productId],
+      );
     if (!rows.length) throw new BadRequestException('Selected category or product is not in this store');
     const existingSchedules: Array<{ json_data: PricingData }> = await this.dataSource.query(
       `SELECT json_data FROM public.store_product_dynamic_pricing
