@@ -408,9 +408,9 @@ export class LoyaltyRepository {
   async catalog(scope: LoyaltyScope, manager?: Queryable): Promise<unknown> {
     try {
       const rows = await this.query(manager || await this.ensure(),
-        `SELECT payload FROM public.store_products
-          WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
-          LIMIT 1`,
+        `SELECT COALESCE(jsonb_agg(payload || jsonb_build_object('id',id) ORDER BY name,id), '[]'::jsonb) AS payload
+           FROM public.store_product_items
+          WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false`,
         [scope.storeId],
       );
       return rows[0]?.payload || [];

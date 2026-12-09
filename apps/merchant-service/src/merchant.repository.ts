@@ -3740,100 +3740,66 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
   async getStoreProductVariations(
     storeId: string,
     productId: string,
-  ): Promise<unknown[] | null> {
+  ): Promise<unknown[]> {
     const parentId = String(productId ?? '').trim();
-
-    if (!/^\d+$/.test(parentId)) {
-      throw new BadRequestException('productId must be a number');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(parentId)) {
+      throw new BadRequestException('productId must be a UUID');
     }
 
-    let rows: Array<{ products?: unknown }> = [];
+    const [parent] = await this.dataSource.query(
+      `SELECT id::text AS id, product_type, payload
+       FROM public.store_product_items
+       WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false
+         AND id::text=$2
+       LIMIT 1`,
+      [storeId, parentId],
+    );
+    if (!parent) return [];
 
-    try {
-      rows = await this.dataSource.query(
-        `
-        WITH catalog_products AS MATERIALIZED (
-          SELECT product.item
-          FROM public.store_products AS catalog
-          CROSS JOIN LATERAL jsonb_array_elements(
-            CASE
-              WHEN jsonb_typeof(catalog.payload) = 'array'
-                THEN catalog.payload
-              ELSE '[]'::jsonb
-            END
-          ) AS product(item)
-          WHERE catalog.store_id = $1::uuid
-            AND COALESCE(catalog.is_deleted, false) = false
-        ),
-        parent_variations AS (
-          SELECT variation.id AS variation_id
-          FROM catalog_products AS parent
-          CROSS JOIN LATERAL jsonb_array_elements_text(
-            CASE
-              WHEN jsonb_typeof(parent.item->'variations') = 'array'
-                THEN parent.item->'variations'
-              ELSE '[]'::jsonb
-            END
-          ) AS variation(id)
-          WHERE parent.item->>'id' = $2
-        ),
-        matched_products AS (
-          SELECT product.item
-          FROM catalog_products AS product
-          WHERE product.item->>'parent_id' = $2
+    const parentPayload = this.asRecord(parent.payload) ?? {};
+    if (String(parent.product_type ?? parentPayload.type ?? '').toLowerCase() !== 'variable') return [];
 
-          UNION
+    const childRows = await this.dataSource.query(
+      `SELECT id::text AS id, name, sku, product_type, status, regular_price, sale_price,
+              created_at, updated_at, payload
+       FROM public.store_product_items
+       WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false
+         AND payload->>'parent_id'=$2`,
+      [storeId, parent.id],
+    );
 
-          SELECT child.item
-          FROM catalog_products AS child
-          INNER JOIN parent_variations AS variation
-            ON child.item->>'id' = variation.variation_id
-          WHERE child.item->>'id' <> $2
-        )
-        SELECT COALESCE(
-          jsonb_agg(
-            matched.item
-            ORDER BY
-              matched.item->>'menu_order',
-              matched.item->>'id'
-          ),
-          '[]'::jsonb
-        ) AS products
-        FROM matched_products AS matched
-        `,
-        [storeId, parentId],
-      );
-    } catch (error: unknown) {
-      const code =
-        error && typeof error === 'object'
-          ? (
-              error as {
-                code?: string;
-                driverError?: { code?: string };
-              }
-            ).code ??
-            (
-              error as {
-                driverError?: { code?: string };
-              }
-            ).driverError?.code
-          : undefined;
-
-      if (code === '42P01' || code === '42703') {
-        return [];
-      }
-
-      throw error;
+    const children = new Map<string, Record<string, unknown>>();
+    for (const row of childRows) {
+      const payload = this.asRecord(row.payload) ?? {};
+      const record = {
+        ...payload,
+        id: row.id,
+        name: payload.name ?? row.name,
+        sku: payload.sku ?? row.sku,
+        status: payload.status ?? row.status,
+        regular_price: payload.regular_price ?? row.regular_price,
+        sale_price: payload.sale_price ?? row.sale_price,
+        date_created: payload.date_created ?? row.created_at,
+        date_modified: payload.date_modified ?? row.updated_at,
+      };
+      children.set(String(row.id), record);
+      if (payload.id != null) children.set(String(payload.id), record);
     }
 
-    const products = rows[0]?.products;
-
-    if (!Array.isArray(products) || products.length === 0) {
-      return [];
+    const references = Array.isArray(parentPayload.variations) ? parentPayload.variations : [];
+    const variations = new Map<string, Record<string, unknown>>();
+    for (const reference of references) {
+      const embedded = this.asRecord(reference);
+      const id = String(embedded?.id ?? reference ?? '');
+      if (!id) continue;
+      const stored = children.get(id);
+      if (!stored) continue;
+      const key = String(stored.id);
+      variations.set(key, { ...stored, ...(embedded ?? {}), id: key });
     }
 
-    return products.map((product) =>
-      this.presentWooProduct(this.asRecord(product) ?? {}, null),
+    return [...variations.values()].map((variation) =>
+      this.presentWooProduct(variation, null),
     );
   }
 
