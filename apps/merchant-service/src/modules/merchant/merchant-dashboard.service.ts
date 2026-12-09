@@ -116,15 +116,8 @@ export class MerchantDashboardService {
            AND lower(o.status) IN ('completed','processing')
       ),
       catalog_products AS (
-        SELECT catalog.store_id, product->>'id' AS product_id, product->'categories' AS categories
-          FROM public.store_products catalog
-          CROSS JOIN LATERAL jsonb_array_elements(
-            CASE
-              WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-              WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-              ELSE '[]'::jsonb
-            END
-          ) product
+        SELECT catalog.store_id, catalog.id::text AS product_id, catalog.payload->'categories' AS categories
+          FROM public.store_product_items catalog
          WHERE COALESCE(catalog.is_deleted, false) = false
            AND EXISTS (SELECT 1 FROM scoped_orders so WHERE so.store_id = catalog.store_id)
       ),

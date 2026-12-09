@@ -848,12 +848,10 @@ export class FastkeyService {
 
   private async getStoreProducts(storeId: string): Promise<StoreProduct[]> {
     const rows = await this.merchants.requireDataSource().query(
-      `SELECT payload
-       FROM public.store_products
+      `SELECT COALESCE(jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'sku',sku,'type',product_type,'price',COALESCE(sale_price,regular_price)) ORDER BY updated_at DESC,id),'[]'::jsonb) AS payload
+       FROM public.store_product_items
        WHERE store_id = $1::uuid
-         AND COALESCE(is_deleted, false) = false
-       ORDER BY updated_at DESC
-       LIMIT 1`,
+         AND COALESCE(is_deleted, false) = false`,
       [storeId],
     );
     const payload = rows[0]?.payload;

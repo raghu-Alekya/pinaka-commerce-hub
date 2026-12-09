@@ -776,52 +776,7 @@ export class MenuBuilderService implements OnModuleInit {
     storeId: string
 ): Promise<Obj[]> {
     const categoryRows = await this.source.query(`SELECT id, COALESCE(to_jsonb(c)->>'name', to_jsonb(c)->>'category_name') AS name, slug, COALESCE(to_jsonb(c)->>'parent', to_jsonb(c)->>'parent_category_id') AS parent, payload FROM public.store_product_categories c WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [storeId]);
-    if (categoryRows.length) return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, parent: row.parent ?? 0 }));
-    const rows = await this.source.query(
-        `SELECT payload, categories_with_tax
-         FROM public.store_categories
-         WHERE store_id=$1::uuid
-         AND COALESCE(is_deleted,false)=false
-         LIMIT 1`,
-        [storeId],
-    );
-
-    const row = rows[0] ?? {};
-
-    const payloadCategories =
-        flattenCategorySource(row.payload);
-
-    const taxCategories =
-        flattenCategorySource(row.categories_with_tax);
-
-    console.table(
-        payloadCategories.map((category) => ({
-            source: 'payload',
-            id: category.id,
-            wordpressId:
-                category.wordpressId ??
-                category.wordpress_id,
-            name: category.name,
-            parent: category.parent,
-        }))
-    );
-
-    console.table(
-        taxCategories.map((category) => ({
-            source: 'categories_with_tax',
-            id: category.id,
-            wordpressId:
-                category.wordpressId ??
-                category.wordpress_id,
-            name: category.name,
-            parent: category.parent,
-        }))
-    );
-
-    return mergeCategorySources(
-        payloadCategories,
-        taxCategories,
-    );
+    return categoryRows.map((row: Obj) => ({ ...(row.payload ?? {}), id: row.id, name: row.name, slug: row.slug, parent: row.parent ?? 0 }));
 }
 
   async syncStoreMenus(storeId: string, actor: ModifierActor) {
