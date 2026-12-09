@@ -4089,21 +4089,24 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       pos_tax_percent: string;
     }>;
   }> {
-    const rows = await this.dataSource.query(
-      `SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,''),'parent',COALESCE(parent::text,'0')) AS category
-       FROM public.store_product_categories
-       WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
-       ORDER BY created_at,id`,
-      [storeId],
-    );
-    return this.presentCategoriesWithTax(rows.map((row: { category: unknown }) => row.category));
+    const [rows, taxConfiguration] = await Promise.all([
+      this.dataSource.query(
+        `SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,''),'parent',COALESCE(parent::text,'0')) AS category
+         FROM public.store_product_categories
+         WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+         ORDER BY created_at,id`,
+        [storeId],
+      ),
+      this.getStoreProductTaxConfiguration(storeId),
+    ]);
+    return this.presentCategoriesWithTax(rows.map((row: { category: unknown }) => row.category), taxConfiguration);
   }
 
-  private presentCategoriesWithTax(value: unknown) {
+  private presentCategoriesWithTax(value: unknown, taxConfiguration: StoreProductTaxConfiguration | null = null) {
     const source = this.categoryTaxList(value);
     return {
       status: 'success' as const,
-      categories: source.map(item => this.presentCategoryWithTax(item)),
+      categories: source.map(item => this.presentCategoryWithTax(item, taxConfiguration)),
     };
   }
 
@@ -4148,7 +4151,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     return categories;
   }
 
-  private presentCategoryWithTax(value: unknown) {
+  private presentCategoryWithTax(value: unknown, taxConfiguration: StoreProductTaxConfiguration | null = null) {
     const record = value && typeof value === 'object' ? value as Record<string, unknown> : {};
     const image = record.image;
     const imageSrc = image && typeof image === 'object'
@@ -4162,7 +4165,25 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const id = String(record.id ?? '').trim();
     const parent = String(record.parent ?? '0');
     const count = Number(record.count ?? 0);
-    const taxPercent = record.pos_tax_percent ?? record.posTaxPercent;
+    const taxClassCandidates = [record.pos_tax_class, record.posTaxClass, record.tax_class, record.taxClass];
+    const taxClass = taxClassCandidates.map(candidate => {
+      const object = this.asRecord(candidate);
+      const name = object ? object.slug ?? object.name ?? object.label : candidate;
+      const text = typeof name === 'string' ? name.trim() : '';
+      return text === '[object Object]' ? '' : text;
+    }).find(Boolean) ?? '';
+    const explicitPercent = record.pos_tax_percent ?? record.posTaxPercent ?? record.tax_percent ?? record.taxPercent;
+    const classPercent = taxClassCandidates.map(candidate => {
+      const object = this.asRecord(candidate);
+      return object?.rate ?? object?.percent ?? object?.taxRate;
+    }).find(candidate => candidate !== undefined && candidate !== null && candidate !== '');
+    const configuredClass = taxClass
+      ? taxConfiguration?.taxClasses.find(item => this.taxClassKey(item.name) === this.taxClassKey(taxClass))
+      : undefined;
+    const explicitRate = this.numberOrNull(this.asRecord(explicitPercent)?.rate ?? explicitPercent);
+    const classRate = this.numberOrNull(classPercent);
+    const taxPercent = explicitRate ?? classRate ?? configuredClass?.rate;
+    const percentText = taxPercent === undefined || taxPercent === null ? '' : String(taxPercent);
     return {
       id: id || null,
       name: String(record.name ?? ''),
@@ -4171,8 +4192,8 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       description: String(record.description ?? ''),
       count: Number.isFinite(count) ? count : 0,
       image: imageUrl || null,
-      pos_tax_class: String(record.pos_tax_class ?? record.posTaxClass ?? ''),
-      pos_tax_percent: taxPercent == null ? '' : String(taxPercent),
+      pos_tax_class: taxClass,
+      pos_tax_percent: percentText,
     };
   }
 
@@ -4902,7 +4923,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     taxClass: { name: string; rate: number } | null;
   } {
     const price = this.numberOrNull(product.price);
-    if (!configuration || !configuration.taxEnabled) {
+    if (!configuration || !configuration.taxEnabled || product.tax_status === 'none' || product.tax_status === 'shipping') {
       return {
         applicable: false,
         rate: 0,

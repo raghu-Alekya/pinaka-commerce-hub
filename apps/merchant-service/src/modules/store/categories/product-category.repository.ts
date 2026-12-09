@@ -69,7 +69,7 @@ export class ProductCategoryRepository {
       menu_order: data.menu_order ?? 0,
       count: data.count ?? 0,
       child_count: data.child_count ?? 0,
-      pos_tax_class: String(taxClass ?? ''),
+      pos_tax_class: taxClass === '[object Object]' ? '' : String(taxClass ?? ''),
       pos_tax_percent: String(taxPercentValue ?? ''),
       _links: {
         self: [{

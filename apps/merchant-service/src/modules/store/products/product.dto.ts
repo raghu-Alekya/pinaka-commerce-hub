@@ -20,6 +20,21 @@ import {
 } from 'class-validator';
 
 export class CreateProductVariationDto {
+  @IsOptional() @IsBoolean()
+  useParentSku?: boolean;
+
+  @IsOptional() @IsBoolean()
+  useParentImage?: boolean;
+
+  @IsOptional() @IsIn(['taxable', 'shipping', 'none'])
+  tax_status?: string;
+
+  @IsOptional() @IsString()
+  tax_class?: string;
+
+  @IsOptional() @IsBoolean()
+  useParentTax?: boolean;
+
   @IsOptional() @IsString()
   description?: string;
 
