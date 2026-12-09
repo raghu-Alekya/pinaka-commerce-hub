@@ -4923,7 +4923,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     taxClass: { name: string; rate: number } | null;
   } {
     const price = this.numberOrNull(product.price);
-    if (!configuration || !configuration.taxEnabled) {
+    if (!configuration || !configuration.taxEnabled || product.tax_status === 'none' || product.tax_status === 'shipping') {
       return {
         applicable: false,
         rate: 0,
