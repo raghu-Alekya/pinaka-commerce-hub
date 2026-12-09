@@ -13,6 +13,8 @@ import {
   type FnbServiceCharge,
   type FnbSummary,
 } from './fnb-order.document';
+import { randomUUID } from 'crypto';
+
 
 const KOT_STATUS_ALIASES: Record<string, FnbKotStatus> = {
   pending: 'pending',
@@ -58,7 +60,9 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
     client_order_id: readText(source.client_order_id ?? source.clientOrderId),
     order_datetime: readText(source.order_datetime ?? source.orderDatetime),
     table_id: tableId,
+    table_name: readText(source.table_name ?? source.tableName),
     zone_id: zoneId,
+    zone_name: readText(source.zone_name ?? source.zoneName),
     guest_count: readGuestCount(source.guest_count ?? source.guestCount),
     captain_id: captainId,
     reservation_id: readId(source.reservation_id ?? source.reservationId, 'reservation_id', false),
@@ -84,6 +88,17 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
       })),
     ],
   };
+  
+}
+
+export function normalizeFnbKotStatus(value: unknown): FnbKotStatus {
+  if (value === undefined || value === null || String(value).trim() === '') {
+    throw new FnbValidationError('status', 'status is required');
+  }
+  const key = String(value).trim().toLowerCase();
+  const status = KOT_STATUS_ALIASES[key];
+  if (!status) throw new FnbValidationError('status', `Unknown KOT status '${String(value)}'`);
+  return status;
 }
 
 /**
@@ -92,10 +107,7 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
  */
 export function normalizeFnbKot(value: unknown, options: NormalizeFnbKotOptions): FnbKot {
   const source = requireObject(value, 'kot');
-  const kotId = readId(source.kot_id ?? source.kotId, 'kot_id', true);
-  if (!kotId) {
-    throw new FnbValidationError('kot_id', 'kot_id is required');
-  }
+  const kotId = readId(source.kot_id ?? source.kotId, 'kot_id', false) ?? randomUUID();
   const status = readCreatableKotStatus(source.status);
   const at = options.at ?? new Date().toISOString();
   const actor = options.actor ?? null;
@@ -142,10 +154,13 @@ function readLineItems(value: unknown): FnbLineItem[] {
 function readLineItem(value: unknown, index: number): FnbLineItem {
   const source = requireObject(value, `line_items[${index}]`);
   const field = (name: string) => `line_items[${index}].${name}`;
-  const productId = readId(source.product_id ?? source.productId, field('product_id'), true);
-  const name = readText(source.name ?? source.product_name ?? source.productName ?? source.item_name);
+  const veg = source.is_veg ?? source.isVeg;
+  const isVeg = veg === true || veg === 1 || veg === '1' || veg === 'true';
+  const variationId = readId(source.variation_id ?? source.variationId, field('variation_id'), false);
+  const productId = readId(source.product_id ?? source.productId, field('product_id'), false) ?? variationId;
+  const name = readText(source.name ?? source.product_name ?? source.productName ?? source.item_name) ?? (productId ? `Item ${productId}` : null);
   if (!productId) {
-    throw new FnbValidationError(field('product_id'), 'product_id is required');
+    throw new FnbValidationError(field('product_id'), 'product_id or variation_id is required');
   }
   if (!name) {
     throw new FnbValidationError(field('name'), 'name is required');
@@ -153,8 +168,9 @@ function readLineItem(value: unknown, index: number): FnbLineItem {
   return {
     item_id: readId(source.item_id ?? source.itemId ?? source.id, field('item_id'), false),
     product_id: productId,
-    variation_id: readId(source.variation_id ?? source.variationId, field('variation_id'), false),
+    variation_id: variationId,
     name,
+    is_veg: isVeg,
     quantity: readQuantity(source.quantity, field('quantity')),
     product_price: readMoney(source.product_price ?? source.productPrice ?? source.price, field('product_price'), false),
     subtotal: readMoney(source.subtotal, field('subtotal'), false),
@@ -164,6 +180,8 @@ function readLineItem(value: unknown, index: number): FnbLineItem {
     tax_class: readText(source.tax_class ?? source.taxClass),
     meta_data: readMetaData(source.meta_data ?? source.metaData, field('meta_data')),
   };
+
+  
 }
 
 function readOrderType(source: Record<string, unknown>): FnbOrderType {

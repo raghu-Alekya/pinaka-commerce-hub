@@ -103,6 +103,7 @@ function line(input: {
     product_id: '101',
     variation_id: null,
     name: 'Masala Dosa',
+    is_veg: false,
     quantity: 1,
     product_price: input.total,
     subtotal: input.subtotal === undefined ? input.total : input.subtotal,
