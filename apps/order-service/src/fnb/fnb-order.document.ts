@@ -97,6 +97,7 @@ export interface FnbLineItem {
   product_id: string;
   variation_id: string | null;
   name: string;
+  is_veg: boolean;
   quantity: number;
   product_price: number | null;
   subtotal: number | null;
@@ -105,6 +106,7 @@ export interface FnbLineItem {
   total_tax: number | null;
   tax_class: string | null;
   meta_data: FnbMetaEntry[];
+  item_status?: 'served' | null;
 }
 
 export interface FnbKotStatusEvent {
@@ -132,7 +134,7 @@ export interface FnbKot {
 
 export interface FnbRevision {
   revision: number;
-  action: 'create_parent' | 'create_kot';
+  action: 'create_parent' |  'update_parent' | 'create_kot' | 'update_kot'  | 'update_kot_status' | 'serve_kot_item';
   kot_id: string | null;
   at: string;
   actor: string | null;
@@ -150,7 +152,9 @@ export interface FnbOrderDocument {
   client_order_id: string | null;
   order_datetime: string | null;
   table_id: string | null;
+  table_name: string | null;
   zone_id: string | null;
+  zone_name: string | null;
   guest_count: number | null;
   captain_id: string | null;
   reservation_id: string | null;
