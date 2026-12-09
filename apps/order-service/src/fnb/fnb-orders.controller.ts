@@ -3,16 +3,27 @@ import {
   Body,
   Controller,
   ForbiddenException,
+  Get,
   Headers,
   HttpCode,
   HttpStatus,
   Inject,
+  Param,
+  Patch,
   Post,
+  Put,
+  Query,
   UnauthorizedException,
 } from '@nestjs/common';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
 import { CreateFnbOrderDto } from './dto/create-fnb-order.dto';
 import { FnbOrdersService } from './fnb-orders.service';
+import { UpdateFnbOrderDto } from './dto/update-fnb-order.dto';
+import { AddFnbKotDto } from './dto/add-fnb-kot.dto';
+import { UpdateFnbKotDto } from './dto/update-fnb-kot.dto';
+import { UpdateFnbKotStatusDto } from './dto/update-fnb-kot-status.dto';
+import { CancelFnbKotDto } from './dto/cancel-fnb-kot.dto';
+import { ServeFnbKotItemsDto } from './dto/serve-fnb-kot-items.dto';
 
 @Controller(['api/v1/fnb', 'connector/api/v1/fnb'])
 export class FnbOrdersController {
@@ -56,8 +67,270 @@ export class FnbOrdersController {
       payment_status: created.paymentStatus,
       order_type: created.orderType,
       table_id: created.tableId,
-      zone_id: created.zoneId,
+    table_name: created.tableName,
+    zone_id: created.zoneId,
+    zone_name: created.zoneName,
       guest_count: created.guestCount,
     };
+  }
+
+  @Get('orders/:orderId')
+    async getOrder(
+      @Param('orderId') orderId: string,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.getParent(storeId, orderId.trim());
+  }
+
+  @Get('orders')
+    async listOrders(
+      @Query('status') status?: string,
+      @Query('order_type') orderType?: string,
+      @Query('table_id') tableId?: string,
+      @Query('date') date?: string,
+      @Query('page') page?: string,
+      @Query('limit') limit?: string,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+    return this.fnbOrders.listParents(storeId, { status, orderType, tableId, date, page, limit });
+  }
+
+  @Patch('orders/:orderId')
+    async updateOrder(
+      @Param('orderId') orderId: string,
+      @Body() body: UpdateFnbOrderDto,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.updateParent(storeId, orderId.trim(), body);
+  }
+
+  @Post('orders/:orderId/kots')
+    @HttpCode(HttpStatus.CREATED)
+    async addKot(
+      @Param('orderId') orderId: string,
+      @Body() body: AddFnbKotDto,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+      return this.fnbOrders.addKot(storeId, orderId.trim(), body);
+  }
+
+  @Get('orders/:orderId/kots')
+    async listKots(
+      @Param('orderId') orderId: string,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.listKots(storeId, orderId.trim());
+    }
+
+  @Get('orders/:orderId/kots/:kotId')
+    async getKot(
+      @Param('orderId') orderId: string,
+      @Param('kotId') kotId: string,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.getKot(storeId, orderId.trim(), kotId.trim());
+    }
+
+    @Patch('orders/:orderId/kots/:kotId')
+    @Put('orders/:orderId/kots/:kotId')
+    async updateKot(
+      @Param('orderId') orderId: string,
+      @Param('kotId') kotId: string,
+      @Body() body: UpdateFnbKotDto,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.updateKot(storeId, orderId.trim(), kotId.trim(), body);
+    }
+
+    @Patch('orders/:orderId/kots/:kotId/status')
+    @Put('orders/:orderId/kots/:kotId/status')
+    async updateKotStatus(
+      @Param('orderId') orderId: string,
+      @Param('kotId') kotId: string,
+      @Body() body: UpdateFnbKotStatusDto,
+      @Headers('authorization') authorization?: string,
+      @Headers('x-store-id') storeHeader?: string,
+      @Headers('x-merchant-id') merchantHeader?: string,
+    ) {
+      const token = verifyAccessToken(extractBearerToken(authorization));
+      const storeId = String(storeHeader || '').trim();
+      const tokenStoreId = String(token.storeId || '').trim();
+      if (!storeId) throw new BadRequestException('x-store-id header is required');
+      if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+        throw new ForbiddenException('Bearer token is not authorized for the requested store');
+      }
+      const requestedMerchantId = String(merchantHeader || '').trim();
+      const tokenMerchantId = String(token.merchantId || '').trim();
+      if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+        throw new ForbiddenException('Requested merchant does not match the bearer token');
+      }
+
+      return this.fnbOrders.updateKotStatus(storeId, orderId.trim(), kotId.trim(), body);
+    }
+
+  @Patch('orders/:orderId/kots/:kotId/cancel')
+  @Put('orders/:orderId/kots/:kotId/cancel')
+  async cancelKot(
+    @Param('orderId') orderId: string,
+    @Param('kotId') kotId: string,
+    @Body() body: CancelFnbKotDto,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const storeId = String(storeHeader || '').trim();
+    const tokenStoreId = String(token.storeId || '').trim();
+    if (!storeId) throw new BadRequestException('x-store-id header is required');
+    if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+    if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    const requestedMerchantId = String(merchantHeader || '').trim();
+    const tokenMerchantId = String(token.merchantId || '').trim();
+    if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+      throw new ForbiddenException('Requested merchant does not match the bearer token');
+    }
+
+    return this.fnbOrders.cancelKot(storeId, orderId.trim(), kotId.trim(), body ?? {});
+  }
+
+  @Patch('orders/:orderId/kots/:kotId/items/served')
+  @Put('orders/:orderId/kots/:kotId/items/served')
+  async markKotItemsServed(
+    @Param('orderId') orderId: string,
+    @Param('kotId') kotId: string,
+    @Body() body: ServeFnbKotItemsDto,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const storeId = String(storeHeader || '').trim();
+    const tokenStoreId = String(token.storeId || '').trim();
+    if (!storeId) throw new BadRequestException('x-store-id header is required');
+    if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+    if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    const requestedMerchantId = String(merchantHeader || '').trim();
+    const tokenMerchantId = String(token.merchantId || '').trim();
+    if (requestedMerchantId && tokenMerchantId && requestedMerchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+      throw new ForbiddenException('Requested merchant does not match the bearer token');
+    }
+
+    return this.fnbOrders.markKotItemsServed(storeId, orderId.trim(), kotId.trim(), body);
   }
 }
