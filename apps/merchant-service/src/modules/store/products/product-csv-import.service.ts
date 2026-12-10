@@ -25,6 +25,8 @@ export type ReceivedProductCsv = {
   summary: {
     total_rows: number;
     success_count: number;
+    created_count: number;
+    updated_count: number;
     failed_count: number;
     warning_count: number;
     skipped_count: number;
@@ -90,6 +92,8 @@ export class ProductCsvImportService {
       const warnings: CsvRowError[] = [];
       let totalRows = 0;
       let successCount = 0;
+      let createdCount = 0;
+      let updatedCount = 0;
       let rowNumber = 1;
 
       const importAssembled = async (product: { row: number; record: { SKU?: string }; variations: unknown[] } | null) => {
@@ -111,11 +115,33 @@ export class ProductCsvImportService {
             warnings.push({ row: product.row, sku: product.record.SKU, field: 'Tax class', message: `Tax class '${requestedTaxClass}' is not configured for this store; it was not assigned` });
           }
         }
+        for (const variation of mapped.dto.variations ?? []) {
+          const requestedVariationClass = variation.tax_class?.trim();
+          if (!requestedVariationClass) continue;
+          const configuredTaxClass = taxClasses.get(requestedVariationClass.toLowerCase());
+          if (configuredTaxClass) variation.tax_class = configuredTaxClass;
+          else {
+            delete variation.tax_class;
+            warnings.push({ row: product.row, sku: variation.sku, field: 'Tax class', message: `Variation tax class '${requestedVariationClass}' is not configured for this store; it was not assigned` });
+          }
+        }
+        if (existing && mapped.dto.variations?.length) {
+          const savedBySku = new Map<string, string>(
+            (existing.payload.variations ?? []).filter(variation => variation.sku && variation.id)
+              .map(variation => [variation.sku!.trim().toLowerCase(), String(variation.id)] as const),
+          );
+          for (const variation of mapped.dto.variations) {
+            const savedId = savedBySku.get(variation.sku?.trim().toLowerCase() ?? '');
+            if (savedId) (variation as typeof variation & { id: string }).id = savedId;
+          }
+        }
         try {
           if (existing) {
             await this.products.update(storeId, existing.id, mapped.dto, createdBy);
+            updatedCount += 1;
           } else {
             await this.products.create(storeId, mapped.dto as CreateProductDto, createdBy);
+            createdCount += 1;
           }
           successCount += 1;
         } catch (error) {
@@ -148,6 +174,8 @@ export class ProductCsvImportService {
         summary: {
           total_rows: totalRows,
           success_count: successCount,
+          created_count: createdCount,
+          updated_count: updatedCount,
           failed_count: errors.length,
           warning_count: warnings.length,
           skipped_count: 0,

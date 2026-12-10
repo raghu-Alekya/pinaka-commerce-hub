@@ -32,11 +32,11 @@ function requestedStoreId(
 }
 
 export type CatalogProduct = {
-  id: number;
+  id: string;
   storeId: string;
-  parentId: number | null;
+  parentId: string | null;
   type: string;
-  categoryIds: number[];
+  categoryIds: string[];
 };
 
 export type IssuingCoupon = {
@@ -53,10 +53,10 @@ export type IssuingCoupon = {
   enabled: boolean;
   usageLimit: number | null;
   usageCount: number;
-  productIds: number[];
-  excludedProductIds: number[];
-  categoryIds: number[];
-  excludedCategoryIds: number[];
+  productIds: string[];
+  excludedProductIds: string[];
+  categoryIds: string[];
+  excludedCategoryIds: string[];
 };
 
 export type IssuedCouponOrder = {
@@ -118,20 +118,20 @@ export function selectIssuingCoupons(input: {
 export function cartTargets(
   lineItems: unknown[],
   products: CatalogProduct[],
-): { productIds: number[]; categoryIds: number[] } {
+): { productIds: string[]; categoryIds: string[] } {
   const catalog = new Map(products.map((product) => [product.id, product]));
-  const productIds: number[] = [];
-  const categoryIds: number[] = [];
+  const productIds: string[] = [];
+  const categoryIds: string[] = [];
   for (const item of lineItems) {
     if (!item || typeof item !== 'object') continue;
     const record = item as { product_id?: unknown; variation_id?: unknown };
-    const variationId = positiveId(record.variation_id);
-    const productId = positiveId(record.product_id);
+    const variationId = uuidId(record.variation_id);
+    const productId = uuidId(record.product_id);
     const cartProductId = variationId ?? productId;
     if (!cartProductId) continue;
     productIds.push(cartProductId);
     const catalogProduct = catalog.get(cartProductId);
-    const parentFromCatalog = positiveId(catalogProduct?.parentId);
+    const parentFromCatalog = uuidId(catalogProduct?.parentId);
     const isVariation = variationId !== null
       || parentFromCatalog !== null
       || catalogProduct?.type === 'variation';
@@ -142,13 +142,13 @@ export function cartTargets(
   return { productIds: unique(productIds), categoryIds: unique(categoryIds) };
 }
 
-export function catalogLookupIds(lineItems: unknown[]): number[] {
-  const ids: number[] = [];
+export function catalogLookupIds(lineItems: unknown[]): string[] {
+  const ids: string[] = [];
   for (const item of lineItems) {
     if (!item || typeof item !== 'object') continue;
     const record = item as { product_id?: unknown; variation_id?: unknown };
-    const variationId = positiveId(record.variation_id);
-    const productId = positiveId(record.product_id);
+    const variationId = uuidId(record.variation_id);
+    const productId = uuidId(record.product_id);
     if (variationId) ids.push(variationId);
     if (productId) ids.push(productId);
   }
@@ -175,11 +175,9 @@ export function periodStart(generateType: string | null, now: Date): Date | null
   return start;
 }
 
-export function positiveId(value: unknown): number | null {
-  if (value === undefined || value === null || value === '') return null;
-  const id = typeof value === 'number' ? value : Number(String(value).trim());
-  if (!Number.isSafeInteger(id) || id <= 0) return null;
-  return id;
+export function uuidId(value: unknown): string | null {
+  const id = String(value ?? '').trim();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) ? id : null;
 }
 
 export function roundMoney(value: number): number {
@@ -188,11 +186,11 @@ export function roundMoney(value: number): number {
 
 function categorySource(
   isVariation: boolean,
-  variationId: number | null,
-  productId: number | null,
-  parentFromCatalog: number | null,
-  cartProductId: number,
-): number | null {
+  variationId: string | null,
+  productId: string | null,
+  parentFromCatalog: string | null,
+  cartProductId: string,
+): string | null {
   if (!isVariation) return cartProductId;
   if (productId && variationId && productId !== variationId) return productId;
   return parentFromCatalog;
@@ -219,7 +217,7 @@ function usageReached(coupon: IssuingCoupon): boolean {
 
 function productsAndCategoriesPass(
   coupon: IssuingCoupon,
-  cart: { productIds: number[]; categoryIds: number[] },
+  cart: { productIds: string[]; categoryIds: string[] },
 ): boolean {
   if (coupon.productIds.length > 0 && !intersects(coupon.productIds, cart.productIds)) return false;
   if (intersects(coupon.excludedProductIds, cart.productIds)) return false;
@@ -265,12 +263,12 @@ function toResponse(coupon: IssuingCoupon): IssuingCouponResponse {
   };
 }
 
-function intersects(left: number[], right: number[]): boolean {
+function intersects(left: string[], right: string[]): boolean {
   const ids = new Set(right);
   return left.some((id) => ids.has(id));
 }
 
-function unique(ids: number[]): number[] {
+function unique(ids: string[]): string[] {
   return [...new Set(ids)];
 }
 

@@ -19,22 +19,101 @@ export class ProductOptionsService {
     private readonly merchantRepository: MerchantRepository,
   ) {}
 
+  /**
+   * Returns product options for a store.
+   *
+   * A live WordPress/WooCommerce connection is preferred, but it is not
+   * required: when the store is not connected (or the live call fails) we serve
+   * the options that were last synced into `public.store_categories`. If
+   * neither is available we return an empty option set instead of failing the
+   * request, so the catalog form can still be used.
+   */
   async getForStore(merchantId: string, storeId: string) {
     const connector = await this.merchantRepository.getWebsiteConnection(storeId);
-    if (
-      connector?.status !== 'CONNECTED' ||
-      !connector.wordpressUrl ||
-      !connector.encryptedJwt
-    ) {
-      throw new BadRequestException('Connect and validate the WordPress site first');
+    const connected =
+      connector?.status === 'CONNECTED' &&
+      Boolean(connector.wordpressUrl) &&
+      Boolean(connector.encryptedJwt);
+    if (connected) {
+      try {
+        return await this.getFromConnection(
+          { merchantId, storeId },
+          {
+            wordpressUrl: connector!.wordpressUrl!,
+            wordpressJwt: this.decryptConnectorSecret(connector!.encryptedJwt!),
+          },
+        );
+      } catch (error) {
+        const cached = await this.getFromStoreCache(merchantId, storeId);
+        if (cached) return cached;
+        throw error;
+      }
     }
-    return this.getFromConnection(
-      { merchantId, storeId },
-      {
-        wordpressUrl: connector.wordpressUrl,
-        wordpressJwt: this.decryptConnectorSecret(connector.encryptedJwt),
-      },
+    return (
+      (await this.getFromStoreCache(merchantId, storeId)) ??
+      this.emptyOptions(merchantId, storeId)
     );
+  }
+
+  /** Reads the options last synced from WordPress into the local catalog. */
+  private async getFromStoreCache(merchantId: string, storeId: string) {
+    const db = this.merchantRepository.requireDataSource();
+    const [row] = await db.query(
+      `SELECT payload, categories_with_tax, tags, attributes
+         FROM public.store_categories
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+        LIMIT 1`,
+      [storeId],
+    );
+    if (!row) return null;
+
+    const withTax = row.categories_with_tax as any;
+    const categories: any[] = Array.isArray(withTax)
+      ? withTax
+      : Array.isArray(withTax?.categories)
+        ? withTax.categories
+        : Array.isArray(withTax?.category)
+          ? withTax.category
+          : Array.isArray(row.payload)
+            ? row.payload
+            : [];
+    const tags = Array.isArray(row.tags) ? row.tags : [];
+    const attributes = Array.isArray(row.attributes) ? row.attributes : [];
+    return {
+      success: true,
+      merchant_id: merchantId,
+      store_id: storeId,
+      categories,
+      tags,
+      tax_classes: this.taxClassesFromCategories(categories),
+      attributes,
+      source: 'cache',
+    };
+  }
+
+  private emptyOptions(merchantId: string, storeId: string) {
+    return {
+      success: true,
+      merchant_id: merchantId,
+      store_id: storeId,
+      categories: [] as any[],
+      tags: [] as any[],
+      tax_classes: [{ name: 'Standard', slug: '' }],
+      attributes: [] as any[],
+      source: 'empty',
+    };
+  }
+
+  private taxClassesFromCategories(categories: any[]) {
+    const seen = new Set<string>();
+    for (const category of categories) {
+      const value = String(category?.pos_tax_class ?? '').trim();
+      if (value) seen.add(value);
+    }
+    return [
+      { name: 'Standard', slug: '' },
+      ...[...seen].map((value) => ({ name: value, slug: value })),
+    ];
   }
 
   async getFromConnection(

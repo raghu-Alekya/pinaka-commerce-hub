@@ -8,6 +8,7 @@ import {
 import { ProductEntity } from '../../../entities/product.entity';
 import { ProductRepository } from './product.repository';
 import {
+  BulkUpdateProductsDto,
   CreateProductDto,
   UpdateProductDto,
 } from './product.dto';
@@ -77,8 +78,8 @@ export class ProductService {
         payload: {
           ...variation,
           attributes: [],
-          tax_status: parent.tax_status,
-          tax_class: parent.tax_class,
+          tax_status: variation.useParentTax === false ? (variation.tax_status ?? parent.tax_status) : parent.tax_status,
+          tax_class: variation.useParentTax === false ? (variation.tax_class ?? parent.tax_class) : parent.tax_class,
           virtual: parent.virtual,
           images: variation.image ? [variation.image] : [],
         },
@@ -91,6 +92,9 @@ export class ProductService {
         tags: parent.tags,
         _links: { self: [], collection: parent._links.self },
         selected_attributes: variation.attributes ?? [],
+        useParentTax: variation.useParentTax !== false,
+        useParentSku: variation.useParentSku === true,
+        useParentImage: variation.useParentImage === true,
       };
     }));
     const activeVariations = variationDetails.filter(variation => variation.status === 'active');
@@ -266,6 +270,11 @@ export class ProductService {
     }
 
     return product;
+  }
+
+  // Update product
+  async bulkUpdate(storeId: string, dto: BulkUpdateProductsDto, updatedBy: string) {
+    return this.productRepository.bulkUpdate(storeId, dto, updatedBy);
   }
 
   // Update product

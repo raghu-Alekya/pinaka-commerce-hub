@@ -1091,18 +1091,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     }
 
     const productRows: Array<{ id?: string; product?: Record<string, unknown> }> = await this.dataSource.query(
-      `SELECT product->>'id' AS id, product
-         FROM public.store_products AS catalog
-         CROSS JOIN LATERAL jsonb_array_elements(
-           CASE
-             WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-             WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-             ELSE '[]'::jsonb
-           END
-         ) AS product
+      `SELECT catalog.id::text AS id, catalog.payload || jsonb_build_object('id', catalog.id) AS product
+         FROM public.store_product_items AS catalog
         WHERE catalog.store_id = $1::uuid
           AND COALESCE(catalog.is_deleted, false) = false
-          AND product->>'id' = ANY($2::text[])`,
+          AND catalog.id::text = ANY($2::text[])`,
       [orderData.storeId, productIds],
     );
     const products = new Map(productRows.map((row) => [String(row.id), row.product || {}]));
@@ -1191,24 +1184,39 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         });
         return;
       }
+      const variationId = String(line?.variation_id ?? '').trim();
+      const catalogVariations = Array.isArray(product.variations)
+        ? product.variations as Array<{ id?: unknown; useParentTax?: unknown; tax_status?: unknown; tax_class?: unknown }>
+        : [];
+      const variation = variationId
+        ? catalogVariations.find((entry) => String(entry?.id ?? '').trim() === variationId)
+        : undefined;
       const quantity = Number(line.quantity || 1);
       const price = Number(product.price ?? product.sale_price ?? product.regular_price ?? 0);
       if (line.name === undefined) line.name = String(product.name || 'Sales Item');
       if (line.subtotal === undefined) line.subtotal = (price * quantity).toFixed(places);
       if (line.total === undefined) line.total = String(line.subtotal);
-      if (line.tax_class === undefined) line.tax_class = String(product.tax_class || '');
+      if (!variationId && line.tax_class === undefined) line.tax_class = String(product.tax_class || '');
 
       if (explicitTax) return;
-      if (!isTaxableSaleLine(line)) {
+      const ownTax = Boolean(variation) && variation?.useParentTax === false;
+      const ownTaxStatus = String(variation?.tax_status || '').trim().toLowerCase();
+      if (!(ownTax && ownTaxStatus === 'taxable') && !isTaxableSaleLine(line)) {
         line.subtotal_tax = (0).toFixed(places);
         line.total_tax = (0).toFixed(places);
         line.taxes = [];
         return;
       }
       const requestedTaxClass = taxClassKey(line.tax_class);
-      const customTaxOverride = String(line?.type || '').trim().toLowerCase() === 'custom' && Boolean(requestedTaxClass);
-      const taxable = customTaxOverride || String(product.tax_status || '').toLowerCase() === 'taxable';
-      const taxClass = customTaxOverride ? requestedTaxClass : taxClassKey(product.tax_class);
+      const customTaxOverride = !variationId
+        && String(line?.type || '').trim().toLowerCase() === 'custom'
+        && Boolean(requestedTaxClass);
+      const taxable = variationId
+        ? (ownTax ? ownTaxStatus === 'taxable' : String(line.tax_status || '').trim().toLowerCase() === 'taxable')
+        : (customTaxOverride || String(product.tax_status || '').toLowerCase() === 'taxable');
+      const taxClass = variationId
+        ? taxClassKey(ownTax ? variation?.tax_class : line.tax_class)
+        : (customTaxOverride ? requestedTaxClass : taxClassKey(product.tax_class));
       const rate = taxable ? (taxClass ? (classRates.get(taxClass) ?? defaultRate) : defaultRate) : 0;
       const taxableMinor = Math.round(Number(line.total || 0) * factor);
       if (!(rate > 0) || !taxableMinor) {
@@ -2410,11 +2418,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
               AND r.entry_type='refund' AND r.deleted_at IS NULL AND r.is_void=false)
         ) SELECT amount FROM refund_rows WHERE ($2::date IS NULL OR (refunded_at AT TIME ZONE 'UTC')::date BETWEEN $2::date AND $3::date)`,params,
       );
-      const tables = await manager.query("SELECT to_regclass('public.store_categories') AS categories,to_regclass('public.store_products') AS products");
-      const categories = tables[0]?.categories ? await manager.query('SELECT payload FROM public.store_categories WHERE store_id::text=$1',[storeId.trim()]) : [];
+      const tables = await manager.query("SELECT to_regclass('public.store_product_categories') AS categories,to_regclass('public.store_product_items') AS products");
+      const categories = tables[0]?.categories ? await manager.query(`SELECT jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'slug',slug,'parent',COALESCE(parent::text,'0'))) AS payload FROM public.store_product_categories WHERE store_id::text=$1 AND COALESCE(is_deleted,false)=false`,[storeId.trim()]) : [];
       const products = tables[0]?.products ? await manager.query(
-        `SELECT jsonb_agg(jsonb_build_object('id',product->'id','categories',product->'categories')) AS payload
-         FROM public.store_products s CROSS JOIN LATERAL jsonb_array_elements(s.payload) product
+        `SELECT jsonb_agg(jsonb_build_object('id',id,'categories',payload->'categories')) AS payload
+         FROM public.store_product_items s
          WHERE s.store_id::text=$1 AND COALESCE(s.is_deleted,false)=false`, [storeId.trim()],
       ) : [];
       return adminOrderCounts({ businessName: store.store_name, orders, payments, refunds, categories: categories.flatMap((row: any) => Array.isArray(row.payload) ? row.payload : []), products: products.flatMap((row: any) => Array.isArray(row.payload) ? row.payload : []) });
@@ -2672,18 +2680,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       let found: Array<{ id?: string; product?: unknown }> = [];
       try {
         found = await this.dataSource.query(
-          `SELECT product->>'id' AS id, product
-           FROM public.store_products AS catalog
-           CROSS JOIN LATERAL jsonb_array_elements(
-             CASE
-               WHEN jsonb_typeof(catalog.payload) = 'array' THEN catalog.payload
-               WHEN jsonb_typeof(catalog.payload->'products') = 'array' THEN catalog.payload->'products'
-               ELSE '[]'::jsonb
-             END
-           ) AS product
+          `SELECT catalog.id::text AS id, catalog.payload || jsonb_build_object('id', catalog.id) AS product
+           FROM public.store_product_items AS catalog
            WHERE catalog.store_id = $1::uuid
              AND COALESCE(catalog.is_deleted, false) = false
-             AND product->>'id' = ANY($2::text[])`,
+             AND catalog.id::text = ANY($2::text[])`,
           [storeId, [...ids]],
         );
       } catch (error: unknown) {
