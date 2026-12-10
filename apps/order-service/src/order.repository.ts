@@ -21,7 +21,6 @@ import {
   adminOrderCounts,
   assignFixedCartCouponDiscounts,
   calculateDiscountTotal,
-  catalogTaxForSaleLine,
   couponToApply,
   recordAppliedCouponAmount,
   calculateStoreOrder,
@@ -1185,25 +1184,39 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         });
         return;
       }
+      const variationId = String(line?.variation_id ?? '').trim();
+      const catalogVariations = Array.isArray(product.variations)
+        ? product.variations as Array<{ id?: unknown; useParentTax?: unknown; tax_status?: unknown; tax_class?: unknown }>
+        : [];
+      const variation = variationId
+        ? catalogVariations.find((entry) => String(entry?.id ?? '').trim() === variationId)
+        : undefined;
       const quantity = Number(line.quantity || 1);
       const price = Number(product.price ?? product.sale_price ?? product.regular_price ?? 0);
       if (line.name === undefined) line.name = String(product.name || 'Sales Item');
       if (line.subtotal === undefined) line.subtotal = (price * quantity).toFixed(places);
       if (line.total === undefined) line.total = String(line.subtotal);
-      if (line.tax_class === undefined) line.tax_class = String(product.tax_class || '');
+      if (!variationId && line.tax_class === undefined) line.tax_class = String(product.tax_class || '');
 
       if (explicitTax) return;
-      if (!isTaxableSaleLine(line)) {
+      const ownTax = Boolean(variation) && variation?.useParentTax === false;
+      const ownTaxStatus = String(variation?.tax_status || '').trim().toLowerCase();
+      if (!(ownTax && ownTaxStatus === 'taxable') && !isTaxableSaleLine(line)) {
         line.subtotal_tax = (0).toFixed(places);
         line.total_tax = (0).toFixed(places);
         line.taxes = [];
         return;
       }
       const requestedTaxClass = taxClassKey(line.tax_class);
-      const customTaxOverride = String(line?.type || '').trim().toLowerCase() === 'custom' && Boolean(requestedTaxClass);
-      const catalogTax = catalogTaxForSaleLine(line, product);
-      const taxable = customTaxOverride || catalogTax.taxable;
-      const taxClass = customTaxOverride ? requestedTaxClass : taxClassKey(catalogTax.taxClass);
+      const customTaxOverride = !variationId
+        && String(line?.type || '').trim().toLowerCase() === 'custom'
+        && Boolean(requestedTaxClass);
+      const taxable = variationId
+        ? (ownTax ? ownTaxStatus === 'taxable' : String(line.tax_status || '').trim().toLowerCase() === 'taxable')
+        : (customTaxOverride || String(product.tax_status || '').toLowerCase() === 'taxable');
+      const taxClass = variationId
+        ? taxClassKey(ownTax ? variation?.tax_class : line.tax_class)
+        : (customTaxOverride ? requestedTaxClass : taxClassKey(product.tax_class));
       const rate = taxable ? (taxClass ? (classRates.get(taxClass) ?? defaultRate) : defaultRate) : 0;
       const taxableMinor = Math.round(Number(line.total || 0) * factor);
       if (!(rate > 0) || !taxableMinor) {
