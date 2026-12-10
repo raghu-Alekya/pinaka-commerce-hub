@@ -14,6 +14,8 @@ import { WebsiteConnectionEntity } from '../../entities/website-connection.entit
 import { ProductOptionsService } from './product-options.service';
 import { PosEmployeeCatalogGuard } from './pos-employee-catalog.guard';
 import { MediaLibraryRepository } from './media-library.repository';
+import { ProductService } from './products/product.service';
+import { CreateProductDto, UpdateProductDto } from './products/product.dto';
 import { requireRestaurantStore, storeLayoutScope, type StoreLayoutRequest } from './store-layout-access';
 
 type ProductImageUpload = { buffer: Buffer; mimetype: string };
@@ -36,6 +38,7 @@ export class AppController {
     @Inject(MerchantRepository) private readonly merchantRepository: MerchantRepository,
     @Inject(ProductOptionsService) private readonly productOptionsService: ProductOptionsService,
     @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
+    @Inject(ProductService) private readonly productService: ProductService,
   ) {}
 
   @Get('data-sync/get-data-changes')
@@ -559,19 +562,23 @@ export class AppController {
   @RequireAuth()
   async deleteStoreProduct(@Param('merchantId') merchantId: string, @Param('storeId') storeId: string, @Param('productId') productId: string,
     @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string; role?: string } }) {
-    if (!/^[1-9]\d*$/.test(productId)) throw new BadRequestException('productId must be a positive WooCommerce product ID');
-    const { store, params } = await this.productCatalogConnection(merchantId, storeId, request.user);
-    // Remove the cached catalog entry first. This makes the local PCH catalog
+    if (!/^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(productId)) {
+      throw new BadRequestException('productId must be a positive WooCommerce product ID or a catalog UUID');
+    }
+    const store = await this.resolveCatalogStore(merchantId, storeId, request.user);
+    const params = await this.optionalCatalogParams(store.id);
+    // Remove the local catalog entry first. This makes the local PCH catalog
     // authoritative for the UI while WooCommerce processes the trash action.
     await this.merchantRepository.removeStoreProductFromCatalog(store.id, productId);
-    let data: unknown;
-    try {
-      data = await this.productWriteRequest(params, `products/${productId}?force=false`, 'DELETE');
-    } catch (error) {
-      // Return the upstream failure immediately. A background/full catalog
-      // restore must not make the delete request hang behind the proxy.
-      throw error;
+    await this.merchantRepository.deleteLocalCatalogProduct(store.id, productId);
+    if (!params) {
+      return { success: true, merchant_id: store.merchant_id, store_id: store.id, data: { id: productId }, synced: true, source: 'local',
+        message: 'Product deleted from the local PCH catalog (WordPress is not connected).' };
     }
+    if (!/^[1-9]\d*$/.test(productId)) throw new BadRequestException('A connected store requires a positive WooCommerce product ID');
+    // Return the upstream failure immediately. A background/full catalog
+    // restore must not make the delete request hang behind the proxy.
+    const data = await this.productWriteRequest(params, `products/${productId}?force=false`, 'DELETE');
     // The local catalog was updated before the WooCommerce call. Do not wait
     // for a full catalog sync here: it can be slow and causes the local proxy
     // to return 504 after the delete itself has already succeeded.
@@ -624,13 +631,25 @@ export class AppController {
     @Param('productId') productId: string,
     @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string; role?: string } },
   ) {
-    if (!/^[1-9]\d*$/.test(productId)) throw new BadRequestException('productId must be a positive WooCommerce product ID');
-    const { store, params } = await this.productCatalogConnection(
+    if (!/^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(productId)) {
+      throw new BadRequestException('productId must be a positive WooCommerce product ID or a catalog UUID');
+    }
+    const store = await this.resolveCatalogStore(
       request.user?.merchantId || '',
       request.user?.storeId || '',
       request.user,
     );
+    const params = await this.optionalCatalogParams(store.id);
     await this.merchantRepository.removeStoreProductFromCatalog(store.id, productId);
+    await this.merchantRepository.deleteLocalCatalogProduct(store.id, productId);
+    if (!params) {
+      return {
+        success: true, merchant_id: store.merchant_id, store_id: store.id,
+        data: { id: productId }, synced: true, source: 'local',
+        message: 'Product deleted from the local PCH catalog (WordPress is not connected).',
+      };
+    }
+    if (!/^[1-9]\d*$/.test(productId)) throw new BadRequestException('A connected store requires a positive WooCommerce product ID');
     let data: unknown;
     try {
       data = await this.productWriteRequest(params, `products/${productId}?force=false`, 'DELETE');
@@ -662,32 +681,18 @@ export class AppController {
 
   private async mutateStoreProduct(merchantId: string, storeId: string, input: Record<string, unknown>,
     request: { headers?: Record<string, unknown>; user?: { id?: string; merchantId?: string; storeId?: string; role?: string } }, image?: ProductImageUpload, productId?: string) {
-    if (productId !== undefined && !/^[1-9]\d*$/.test(productId)) throw new BadRequestException('productId must be a positive WooCommerce product ID');
-    const { store, params } = await this.productCatalogConnection(merchantId, storeId, request.user);
+    if (productId !== undefined && !/^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(productId)) {
+      throw new BadRequestException('productId must be a positive WooCommerce product ID or a catalog UUID');
+    }
+    const store = await this.resolveCatalogStore(merchantId, storeId, request.user);
+    const params = await this.optionalCatalogParams(store.id);
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BadRequestException('Provide a product JSON object');
-    if (String(request.headers?.['content-type'] ?? '').toLowerCase().startsWith('multipart/form-data')) {
-      if (input.product !== undefined) {
-        if (Object.keys(input).length !== 1) throw new BadRequestException('Send product JSON or individual form fields, not both');
-        try { input = JSON.parse(String(input.product)); } catch { throw new BadRequestException('product must contain valid JSON'); }
-        if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BadRequestException('product must be a JSON object');
-      } else {
-        input = { ...input };
-        for (const key of ['categories','tags','images','attributes','default_attributes','dimensions','variations']) {
-          if (typeof input[key] === 'string') {
-            try { input[key] = JSON.parse(input[key] as string); } catch { throw new BadRequestException(`${key} must contain valid JSON`); }
-          }
-        }
-        for (const key of ['sold_individually','reviews_allowed','manage_stock','virtual','downloadable','featured']) {
-          if (input[key] === undefined) continue;
-          if (input[key] !== 'true' && input[key] !== 'false') throw new BadRequestException(`${key} must be true or false`);
-          input[key] = input[key] === 'true';
-        }
-        for (const key of ['stock_quantity','menu_order']) {
-          if (input[key] === undefined) continue;
-          if (!/^-?\d+$/.test(String(input[key])) || !Number.isSafeInteger(Number(input[key]))) throw new BadRequestException(`${key} must be an integer`);
-          input[key] = Number(input[key]);
-        }
-      }
+    input = this.prepareProductInput(input, request);
+    // No usable WordPress connection: persist the product in the local PCH catalog
+    // using the same product pipeline as the connector product APIs.
+    if (!params) return this.mutateLocalProduct(store, input, image, request.user?.id, productId);
+    if (productId !== undefined && !/^[1-9]\d*$/.test(productId)) {
+      throw new BadRequestException('A connected store requires a positive WooCommerce product ID');
     }
     input = this.normalizeProductInput(input);
     if (input.images !== undefined && !Array.isArray(input.images)) throw new BadRequestException('images must be an array');
@@ -696,7 +701,11 @@ export class AppController {
     const allowed = ['name','description','short_description','type','status','regular_price','sale_price','sku','weight',
       'sold_individually','reviews_allowed','tax_status','tax_class','categories','tags','images','attributes',
       'default_attributes','manage_stock','stock_quantity','stock_status','backorders','dimensions','virtual','downloadable',
-      'catalog_visibility','featured','purchase_note','menu_order','variations'];
+      'catalog_visibility','featured','purchase_note','menu_order','variations','slug','global_unique_id','meta_data',
+      'downloads','download_limit','download_expiry','external_url','button_text','shipping_class','shipping_class_id',
+      'date_on_sale_from','date_on_sale_to','date_on_sale_from_gmt','date_on_sale_to_gmt','upsell_ids','cross_sell_ids',
+      'grouped_products','brands','parent_id','post_password','low_stock_amount','is_veg','is_combo',
+      'customs_commodity_code','customs_country_of_origin','customs_description'];
     if (Object.keys(input).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported product field');
     if (productId) {
       if (!Object.keys(input).length && !image) throw new BadRequestException('Provide at least one field or image to update');
@@ -798,6 +807,120 @@ export class AppController {
         : synced ? {} : { message: 'Product was saved in WordPress but could not be saved to the local product catalog. Do not repeat product creation; refresh the catalog and check for the saved product.' }) };
   }
 
+  /** Resolves the live WordPress connection, or null when the store is not connected. */
+  private async optionalCatalogParams(storeId: string) {
+    const connector = await this.merchantRepository.getWebsiteConnection(storeId);
+    if (connector?.status !== 'CONNECTED' || !connector.wordpressUrl || !connector.encryptedJwt) return null;
+    try {
+      return {
+        storeId,
+        wordpressUrl: connector.wordpressUrl,
+        wordpressJwt: this.decryptConnectorSecret(connector.encryptedJwt),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Unwraps multipart form fields and coerces the boolean/integer fields. */
+  private prepareProductInput(
+    input: Record<string, unknown>,
+    request: { headers?: Record<string, unknown> },
+  ): Record<string, unknown> {
+    if (!String(request.headers?.['content-type'] ?? '').toLowerCase().startsWith('multipart/form-data')) return input;
+    if (input.product !== undefined) {
+      if (Object.keys(input).length !== 1) throw new BadRequestException('Send product JSON or individual form fields, not both');
+      try { input = JSON.parse(String(input.product)); } catch { throw new BadRequestException('product must contain valid JSON'); }
+      if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BadRequestException('product must be a JSON object');
+      return input;
+    }
+    const parsed = { ...input };
+    for (const key of ['categories','tags','images','attributes','default_attributes','dimensions','variations']) {
+      if (typeof parsed[key] === 'string') {
+        try { parsed[key] = JSON.parse(parsed[key] as string); } catch { throw new BadRequestException(`${key} must contain valid JSON`); }
+      }
+    }
+    for (const key of ['sold_individually','reviews_allowed','manage_stock','virtual','downloadable','featured']) {
+      if (parsed[key] === undefined) continue;
+      if (parsed[key] !== 'true' && parsed[key] !== 'false') throw new BadRequestException(`${key} must be true or false`);
+      parsed[key] = parsed[key] === 'true';
+    }
+    for (const key of ['stock_quantity','menu_order']) {
+      if (parsed[key] === undefined) continue;
+      if (!/^-?\d+$/.test(String(parsed[key])) || !Number.isSafeInteger(Number(parsed[key]))) throw new BadRequestException(`${key} must be an integer`);
+      parsed[key] = Number(parsed[key]);
+    }
+    return parsed;
+  }
+
+  /**
+   * Saves a product to the local PCH catalog when the store has no usable
+   * WordPress connection. Reuses the exact same product pipeline (validation,
+   * persistence and WooCommerce-shaped response) as the connector product APIs
+   * under /connector/api/v1/stores/:storeId/products.
+   */
+  private async mutateLocalProduct(
+    store: { id: string; merchant_id: string },
+    input: Record<string, unknown>,
+    image: ProductImageUpload | undefined,
+    actorId: string | undefined,
+    productId?: string,
+  ) {
+    let body: Record<string, unknown> = { ...input };
+    if (image) {
+      const extension = image.mimetype === 'image/png' ? 'png' : image.mimetype === 'image/webp' ? 'webp' : 'jpg';
+      const dataUrl = `data:${image.mimetype};base64,${image.buffer.toString('base64')}`;
+      body = {
+        ...body,
+        images: [
+          { src: dataUrl, name: `product.${extension}` },
+          ...(Array.isArray(body.images) ? body.images as unknown[] : []),
+        ],
+      };
+    }
+    const createdBy = actorId ?? store.merchant_id;
+    if (productId !== undefined) {
+      const row = await this.merchantRepository.findLocalCatalogProduct(store.id, productId);
+      if (!row) throw new NotFoundException(`Product '${productId}' was not found in the local catalog`);
+      if (!Object.keys(body).length) throw new BadRequestException('Provide at least one field or image to update');
+      const dto = await this.validateProductDto(UpdateProductDto, body);
+      const data = await this.productService.update(store.id, row.rowId, dto, createdBy);
+      return {
+        success: true,
+        merchant_id: store.merchant_id,
+        store_id: store.id,
+        data,
+        selections: {},
+        synced: true,
+        local_saved: true,
+        source: 'local',
+        message: 'Product updated in the local PCH catalog (WordPress is not connected).',
+      };
+    }
+    const dto = await this.validateProductDto(CreateProductDto, body);
+    const data = await this.productService.create(store.id, dto, createdBy);
+    return {
+      success: true,
+      merchant_id: store.merchant_id,
+      store_id: store.id,
+      data,
+      selections: {},
+      synced: true,
+      local_saved: true,
+      source: 'local',
+      message: 'Product created in the local PCH catalog (WordPress is not connected).',
+    };
+  }
+
+  /** Applies the connector API's DTO validation and whitelisting to a raw body. */
+  private async validateProductDto<T>(
+    metatype: new () => T,
+    body: Record<string, unknown>,
+  ): Promise<T> {
+    return new ValidationPipe({ expectedType: metatype, transform: true, whitelist: true })
+      .transform(body, { type: 'body', metatype: metatype as any }) as Promise<T>;
+  }
+
   private prepareProductVariations(input: Record<string, unknown>, selections: Record<string, any>, updating = false): Record<string, unknown>[] {
     if (input.variations === undefined) return [];
     if (input.type !== 'variable') throw new BadRequestException('variations requires type variable');
@@ -808,7 +931,7 @@ export class AppController {
     return input.variations.map((variation: any, index: number) => {
       const fail = (message: string): never => { throw new BadRequestException(`variations[${index}]: ${message}`); };
       if (!variation || typeof variation !== 'object' || Array.isArray(variation)) return fail('must be an object');
-      const allowed = ['regular_price','sale_price','sku','manage_stock','stock_quantity','stock_status','backorders','attributes','weight','dimensions','description','status','image','tax_class', ...(updating ? ['id'] : [])];
+      const allowed = ['regular_price','sale_price','sku','manage_stock','stock_quantity','stock_status','backorders','attributes','weight','dimensions','description','status','image','tax_class','tax_status','useParentTax','useParentSku','useParentImage','meta_data','virtual','downloadable', ...(updating ? ['id'] : [])];
       if (Object.keys(variation).some(key => !allowed.includes(key))) return fail('unsupported variation field');
       for (const field of ['regular_price','sale_price']) {
         if (field === 'sale_price' && (variation[field] === undefined || variation[field] === '')) continue;
@@ -840,11 +963,8 @@ export class AppController {
   @RequireAuth()
   async getProductOptions(@Param('merchantId') merchantId: string, @Param('storeId') storeId: string,
     @Req() request: { user?: { id?: string; merchantId?: string; storeId?: string; role?: string } }) {
-    const { store, params } = await this.productCatalogConnection(merchantId, storeId, request.user);
-    return this.productOptionsService.getFromConnection(
-      { merchantId: store.merchant_id, storeId: store.id },
-      params,
-    );
+    const store = await this.resolveCatalogStore(merchantId, storeId, request.user);
+    return this.productOptionsService.getForStore(store.merchant_id, store.id);
   }
 
   private async productOptionCollection(params: { wordpressUrl: string; wordpressJwt: string }, path: string): Promise<any[]> {
@@ -1039,6 +1159,16 @@ export class AppController {
 
   private async productCatalogConnection(merchantId: string, storeId: string,
     actor?: { id?: string; accountType?: string; merchantId?: string; storeId?: string; role?: string }) {
+    const store = await this.resolveCatalogStore(merchantId, storeId, actor);
+    const connector = await this.merchantRepository.getWebsiteConnection(store.id);
+    if (connector?.status !== 'CONNECTED' || !connector.wordpressUrl || !connector.encryptedJwt) throw new BadRequestException('Connect and validate the WordPress site first');
+    const params = { storeId: store.id, wordpressUrl: connector.wordpressUrl, wordpressJwt: this.decryptConnectorSecret(connector.encryptedJwt) };
+    return { store, params };
+  }
+
+  /** Validates the merchant/store/session for a catalog operation. */
+  private async resolveCatalogStore(merchantId: string, storeId: string,
+    actor?: { id?: string; accountType?: string; merchantId?: string; storeId?: string; role?: string }) {
 
     if (!actor?.id) throw new ForbiddenException('Authentication is required');
     const db = this.merchantRepository.requireDataSource();
@@ -1062,10 +1192,7 @@ export class AppController {
       );
       if (!owner || actor.merchantId !== store.merchant_id) throw new ForbiddenException('Merchant access is required');
     }
-    const connector = await this.merchantRepository.getWebsiteConnection(store.id);
-    if (connector?.status !== 'CONNECTED' || !connector.wordpressUrl || !connector.encryptedJwt) throw new BadRequestException('Connect and validate the WordPress site first');
-    const params = { storeId: store.id, wordpressUrl: connector.wordpressUrl, wordpressJwt: this.decryptConnectorSecret(connector.encryptedJwt) };
-    return { store, params };
+    return store;
   }
 
   @Post('stores/:storeId/catalog/:taxonomy')

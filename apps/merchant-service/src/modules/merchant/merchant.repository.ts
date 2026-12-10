@@ -3662,6 +3662,123 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     `, [storeId, String(productId)]);
   }
 
+  /**
+   * Local-catalog product lookup used when a store has no live WordPress
+   * connection. Matches either the row UUID or the WooCommerce-style numeric id
+   * kept in the payload.
+   */
+  async findLocalCatalogProduct(storeId: string, productId: string | number) {
+    const [row] = await this.dataSource.query(
+      `SELECT id::text AS "rowId", payload
+         FROM public.store_product_items
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+          AND (id::text = $2 OR payload->>'id' = $2 OR payload->>'wordpress_id' = $2)
+        LIMIT 1`,
+      [storeId, String(productId)],
+    );
+    return row ?? null;
+  }
+
+  /** Allocates a unique numeric id for a locally created product. */
+  async nextLocalProductId(storeId: string): Promise<string> {
+    let candidate = Date.now();
+    for (;;) {
+      const [row] = await this.dataSource.query(
+        `SELECT 1 FROM public.store_product_items
+          WHERE store_id = $1::uuid AND (id::text = $2 OR payload->>'id' = $2)
+          LIMIT 1`,
+        [storeId, String(candidate)],
+      );
+      if (!row) return String(candidate);
+      candidate += 1;
+    }
+  }
+
+  /**
+   * Creates or updates a product directly in the local PCH catalog. Used by the
+   * legacy WooCommerce-shaped endpoints when the store is not connected.
+   */
+  async saveLocalCatalogProduct(params: {
+    storeId: string;
+    productId: string;
+    payload: Record<string, any>;
+    actorId?: string;
+  }): Promise<Record<string, any>> {
+    const { storeId, productId, payload: raw, actorId } = params;
+    const name = String(raw?.name ?? '').trim();
+    if (!name) throw new BadRequestException('name is required');
+    const payload: Record<string, any> = { ...raw };
+    const sku = payload.sku == null || String(payload.sku).trim() === ''
+      ? null
+      : String(payload.sku).trim();
+    const slug = payload.slug
+      ? String(payload.slug)
+      : name.normalize('NFKC').toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, '-')
+          .replace(/^-|-$/g, '');
+    const productType = String(payload.type ?? 'simple');
+    const rawStatus = String(payload.status ?? 'publish').toLowerCase();
+    const inactive = ['draft', 'private', 'pending', 'inactive'].includes(rawStatus);
+    const status = inactive ? 'inactive' : 'active';
+    const regularPrice = payload.regular_price == null || payload.regular_price === ''
+      ? '0'
+      : String(payload.regular_price);
+    const salePrice = payload.sale_price == null || payload.sale_price === ''
+      ? null
+      : String(payload.sale_price);
+
+    payload.id = productId;
+    payload.wordpress_id = productId;
+    payload.name = name;
+    payload.sku = sku ?? '';
+    payload.slug = slug;
+    payload.type = productType;
+    payload.status = payload.status ?? (inactive ? 'draft' : 'publish');
+
+    const existing = await this.findLocalCatalogProduct(storeId, productId);
+    try {
+      if (existing) {
+        await this.dataSource.query(
+          `UPDATE public.store_product_items
+              SET sku = $2, name = $3, slug = $4, product_type = $5, status = $6,
+                  regular_price = $7, sale_price = $8, payload = $9::jsonb,
+                  updated_by = $10, updated_at = now(), is_deleted = false
+            WHERE id = $1::uuid`,
+          [existing.rowId, sku, name, slug, productType, status, regularPrice, salePrice, JSON.stringify(payload), actorId ?? null],
+        );
+      } else {
+        await this.dataSource.query(
+          `INSERT INTO public.store_product_items
+             (store_id, sku, name, slug, product_type, status, regular_price, sale_price,
+              payload, created_by, updated_by)
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $10)`,
+          [storeId, sku, name, slug, productType, status, regularPrice, salePrice, JSON.stringify(payload), actorId ?? null],
+        );
+      }
+    } catch (error: unknown) {
+      const code = (error as { code?: string; driverError?: { code?: string } })?.code
+        ?? (error as { driverError?: { code?: string } })?.driverError?.code;
+      if (code === '23505') {
+        throw new BadRequestException('A product with this SKU already exists in this store');
+      }
+      throw error;
+    }
+    return payload;
+  }
+
+  /** Removes a product from the local PCH catalog by row UUID or numeric id. */
+  async deleteLocalCatalogProduct(storeId: string, productId: string | number): Promise<boolean> {
+    await this.dataSource.query(
+      `UPDATE public.store_product_items
+          SET is_deleted = true, status = 'inactive', updated_at = now(),
+              payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('status', 'inactive')
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+          AND (id::text = $2 OR payload->>'id' = $2 OR payload->>'wordpress_id' = $2)`,
+      [storeId, String(productId)],
+    );
+    return true;
+  }
+
   async upsertStoreProductRecords(
     storeId: string,
     records: unknown[],
