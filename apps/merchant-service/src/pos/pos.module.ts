@@ -32,9 +32,12 @@ import { MerchantModule } from '../modules/merchant/merchant.module';
 import { StorePosConfigurationModule } from '../modules/store-pos-configuration/store-pos-configuration.module';
 import { PosSafeTransactionsController } from './safe-transactions/pos-safe-transactions.controller';
 import { PosSafeTransactionsService } from './safe-transactions/pos-safe-transactions.service';
+import { VoidItemsController } from './void-items/void-items.controller';
+import { VoidItemsService } from './void-items/void-items.service';
+import { PosAuthModule } from '../modules/pos-auth/pos-auth.module';
 
 @Module({
-  imports: [MerchantModule, StorePosConfigurationModule, PosEmployeeAttendanceModule],
+  imports: [MerchantModule, StorePosConfigurationModule, PosEmployeeAttendanceModule, PosAuthModule],
   controllers: [
     PosTaxClassController,
     DiscountController,
@@ -47,6 +50,7 @@ import { PosSafeTransactionsService } from './safe-transactions/pos-safe-transac
     PosCashRegisterController,
     PosSafeDropController,
     PosSafeTransactionsController,
+    VoidItemsController,
     PosCardPaymentController,
     PosTerminalMappingController,
     FastkeyController,
@@ -63,6 +67,7 @@ import { PosSafeTransactionsService } from './safe-transactions/pos-safe-transac
     PosCashRegisterService,
     PosSafeDropService,
     PosSafeTransactionsService,
+    VoidItemsService,
     PosCardPaymentService,
     PosTerminalMappingService,
     FastkeyService,

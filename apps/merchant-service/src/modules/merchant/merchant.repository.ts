@@ -181,63 +181,6 @@ function stableDataSyncJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-type DataSyncRow = Record<string, any>;
-
-const object = (value: unknown): DataSyncRow => value && typeof value === 'object' && !Array.isArray(value) ? value as DataSyncRow : {};
-
-const array = (value: unknown): any[] => Array.isArray(value) ? value : [];
-
-const dataSyncFlag = (value: unknown): boolean => value === true || value === 1 || value === '1' || value === 'yes';
-
-function formatDataSyncProduct(product: DataSyncRow, configuration: DataSyncRow = {}) {
-  const existingTax = object(product.tax);
-  const taxClass = String(product.tax_class ?? existingTax.tax_class ?? '');
-  const taxStatus = String(product.tax_status ?? existingTax.tax_status ?? '');
-  const taxable = configuration.taxEnabled === false ? false
-    : typeof existingTax.taxable === 'boolean' ? existingTax.taxable : taxStatus === 'taxable';
-  const selectedClass = array(configuration.taxClasses).find(item => item?.slug === (taxClass || 'standard'));
-  const rates = !taxable ? [] : Array.isArray(existingTax.tax_rates) ? existingTax.tax_rates : array(selectedClass?.rates);
-  const terms = (value: unknown) => array(value).map(term => ({ name: String(term?.name ?? ''), slug: String(term?.slug ?? ''), id: term?.id ?? term?.term_id ?? 0 }));
-  return {
-    id: product.id,
-    name: String(product.name ?? ''),
-    sku: String(product.sku ?? ''),
-    price: String(product.price ?? ''),
-    regular_price: String(product.regular_price ?? ''),
-    sale_price: String(product.sale_price ?? ''),
-    categories: terms(product.categories),
-    tags: terms(product.tags),
-    images: array(product.images).map(image => typeof image === 'string' ? image : image?.src).filter(image => typeof image === 'string' && image.length > 0),
-    attributes: array(product.attributes).map(attribute => ({
-      name: String(attribute?.name ?? ''),
-      values: array(attribute?.values ?? attribute?.options),
-      visible: Boolean(attribute?.visible),
-      variation: Boolean(attribute?.variation),
-    })),
-    meta_data: array(product.meta_data).filter(meta => ['_pinaka_discount_amount_auto_apply', '_discount_amount'].includes(meta?.key)).map(meta => ({ id: meta.id ?? 0, key: meta.key, value: meta.value })),
-    variations: product.type === 'variable' ? array(product.variations).map(item => typeof item === 'object' ? item?.id : item).filter(id => id !== undefined && id !== null) : [],
-    type: String(product.type ?? 'simple'),
-    tax: {
-      taxable,
-      tax_class: taxClass,
-      tax_status: taxStatus,
-      tax_rates: rates.map(rate => ({
-        id: rate?.id ?? rate?.rate_id ?? '',
-        label: String(rate?.label ?? rate?.name ?? ''),
-        rate: rate?.rate ?? '',
-        compound: dataSyncFlag(rate?.compound),
-        shipping: dataSyncFlag(rate?.shipping),
-        priority: rate?.priority ?? '',
-        country: rate?.country ?? '',
-        state: rate?.state ?? '',
-        postcode: rate?.postcode ?? '',
-        city: rate?.city ?? '',
-      })),
-    },
-  };
-}
-//
-
 async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
   await db.transaction(async manager => {
     await manager.query('SELECT pg_advisory_xact_lock(724621, 61)');
@@ -257,6 +200,32 @@ async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
         delivered_version bigint NOT NULL DEFAULT 0,
         PRIMARY KEY(store_id,device_id)
       );
+    `);
+    // An existing table is not altered by CREATE TABLE IF NOT EXISTS. Older
+    // installations have these tables without keys, which breaks the upserts.
+    await manager.query(`
+      DELETE FROM public.pos_data_sync_snapshots older
+      USING public.pos_data_sync_snapshots newer
+      WHERE older.store_id = newer.store_id AND older.ctid < newer.ctid;
+      CREATE UNIQUE INDEX IF NOT EXISTS pos_data_sync_snapshots_store_id_uq
+        ON public.pos_data_sync_snapshots (store_id);
+
+      WITH ranked AS (
+        SELECT ctid, max(last_sync_version) OVER (PARTITION BY store_id, device_id) AS last_version,
+               max(delivered_version) OVER (PARTITION BY store_id, device_id) AS delivered_version,
+               row_number() OVER (PARTITION BY store_id, device_id ORDER BY ctid DESC) AS row_number
+        FROM public.pos_data_sync_devices
+      )
+      UPDATE public.pos_data_sync_devices device
+      SET last_sync_version = ranked.last_version,
+          delivered_version = ranked.delivered_version
+      FROM ranked WHERE device.ctid = ranked.ctid AND ranked.row_number = 1;
+      DELETE FROM public.pos_data_sync_devices older
+      USING public.pos_data_sync_devices newer
+      WHERE older.store_id = newer.store_id AND older.device_id = newer.device_id
+        AND older.ctid < newer.ctid;
+      CREATE UNIQUE INDEX IF NOT EXISTS pos_data_sync_devices_store_device_uq
+        ON public.pos_data_sync_devices (store_id, device_id);
     `);
   });
 }
@@ -3489,11 +3458,14 @@ private async productDataSyncContext(deviceId: string | undefined, merchantId: s
       WHERE (d.id::text=$1 OR to_jsonb(d)->>'device_code'=$1 OR to_jsonb(d)->>'deviceCode'=$1 OR d.device_id=$1)
         AND COALESCE(d.is_deleted,false)=false AND m.is_deleted=false AND m.is_mapped=true
         AND s.merchant_id::text=$2 AND s.id::text=$3
-      LIMIT 2
     `, [deviceId.trim(), merchantId!.trim(), storeId!.trim()]);
     if (!rows.length) throw new NotFoundException('Device has no active mapping for the specified merchant_id and store_id');
-    if (rows.length > 1) throw new ConflictException('Device has ambiguous store mappings');
-    const row = rows[0];
+    const uniqueRows = new Map(rows.map(row => [
+      `${String(row.id)}:${String(row.store_id)}`,
+      row,
+    ]));
+    if (uniqueRows.size > 1) throw new ConflictException('Device has ambiguous store mappings');
+    const row = uniqueRows.values().next().value;
     if (actor.role !== 'OWNER') {
       if (actor.storeId !== row.store_id) throw new ForbiddenException('Device does not belong to your store');
       if (actor.deviceId && ![row.id,row.device_code,row.legacy_device_code,row.device_id].filter(value => typeof value === 'string').map(value => value.trim()).includes(actor.deviceId.trim())) throw new ForbiddenException('Device does not match the authenticated session');
@@ -3518,26 +3490,57 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,61))', [context.storeId]);
       const [table] = await manager.query("SELECT to_regclass('public.store_product_items') AS name");
       if (!table?.name) throw new BadRequestException('Sync products for this store first');
-      const [saved] = await manager.query(`SELECT COALESCE(jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'sku',sku,'type',product_type,'status',status,'regular_price',regular_price,'sale_price',sale_price) ORDER BY updated_at,id),'[]'::jsonb) AS payload,
-        count(*)::int AS product_count FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]);
-      if (!saved?.product_count) throw new BadRequestException('Sync products for this store first');
-      const [taxSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='currency_taxes'",
-        [context.storeId],
-      );
-      const [promotionalSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='promotional_images'",
-        [context.storeId],
-      );
-      const promotionalValue = promotionalSettings?.configuration_value ?? {};
-      const promotionalImages = {
-        enabled: promotionalValue.enabled === true,
-        images: Array.isArray(promotionalValue.images) ? promotionalValue.images : [],
-      };
+      const [saved] = await manager.query(`SELECT COALESCE(jsonb_agg(payload || jsonb_build_object(
+        'id',id,'name',name,'slug',slug,'sku',sku,'type',product_type,'status',status,
+        'regular_price',regular_price::text,'sale_price',sale_price::text,
+        'price',COALESCE(sale_price,regular_price)::text,
+        'date_created',created_at,'date_modified',updated_at) ORDER BY updated_at,id),'[]'::jsonb) AS payload
+        FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]);
       const rawProducts = this.productDataSyncProducts(saved.payload);
-      const formatted = [...rawProducts.values()]
-        .filter(product => product.type !== 'variation' && !product.parent_id)
-        .map(product => formatDataSyncProduct(product, taxSettings?.configuration_value ?? {}));
+      const records = [...rawProducts.values()].filter(product => product.type !== 'variation' && !product.parent_id);
+      const { taxConfiguration, categoriesById } = await this.loadStoreProductTaxContext(context.storeId, records);
+      const pricedProducts = await this.priceStoreProducts(context.storeId, records, taxConfiguration);
+      const variableIds = pricedProducts.filter(({ product }) => product.type === 'variable')
+        .map(({ product }) => String(product.id));
+      const childRows: Array<Record<string, unknown>> = variableIds.length
+        ? await manager.query(`SELECT id::text AS id,name,sku,status,regular_price,sale_price,updated_at,payload
+          FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false
+            AND payload->>'parent_id'=ANY($2::text[])`, [context.storeId, variableIds])
+        : [];
+      const childrenById = new Map(childRows.map(row => [String(row.id), row]));
+      const formatted: Record<string, unknown>[] = [];
+      for (const { product, basePrice, result } of pricedProducts) {
+        const response = this.presentStoreProduct(
+          product, this.categoryForProductTax(product, categoriesById), taxConfiguration,
+        );
+        if (result.ruleId) response.price_html = null;
+        const collection = `/api/v1/stores/${context.storeId}/products`;
+        response._links = {
+          self: [{ href: `${collection}/${String(response.id)}`, targetHints: { allow: ['GET', 'PUT', 'DELETE'] } }],
+          collection: [{ href: collection }],
+        };
+        // Keep child-row precedence inside data sync; the separate variations
+        // endpoint retains its existing presentation behavior.
+        if (response.type === 'variable') {
+          response.variations = (Array.isArray(product.variations) ? product.variations : [])
+            .flatMap(reference => {
+              const embedded = this.asRecord(reference);
+              const id = String(embedded?.id ?? reference ?? '');
+              if (!id) return [];
+              const child = childrenById.get(id);
+              const variation = { ...(embedded ?? {}), ...(this.asRecord(child?.payload) ?? {}),
+                id: child?.id ?? id,
+                ...(child ? { name: child.name, sku: child.sku, status: child.status,
+                  regular_price: child.regular_price, sale_price: child.sale_price,
+                  price: String(child.sale_price ?? child.regular_price ?? ''),
+                  date_modified: child.updated_at } : {}),
+              };
+              return [this.presentStoreVariation(context.storeId, product, variation, taxConfiguration)];
+            });
+        }
+        formatted.push({ ...response, base_price: basePrice, effective_price: result.price,
+          dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId });
+      }
       const current = this.productDataSyncProducts(formatted);
       const [snapshot] = await manager.query('SELECT payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
       const previous = this.productDataSyncProducts(snapshot?.payload ?? []);
@@ -3563,13 +3566,13 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
         const version = Number(row.event_id);
         if (!Number.isSafeInteger(version)) throw new ConflictException('Sync version exceeds supported integer range');
         const numericId = Number(row.post_id);
-        return { event_version: version, event_type: row.event_type, post_id: Number.isSafeInteger(numericId) ? numericId : row.post_id, post_type: 'product', data: row.payload === null ? null : formatDataSyncProduct(row.payload, taxSettings?.configuration_value ?? {}) };
+        return { event_version: version, event_type: row.event_type, post_id: Number.isSafeInteger(numericId) ? numericId : row.post_id, post_type: 'product', data: row.payload };
       });
       const lastVersion = Number(device.last_sync_version);
       if (!Number.isSafeInteger(lastVersion)) throw new ConflictException('Sync version exceeds supported integer range');
       const delivered = changes.length ? changes[changes.length-1].event_version : lastVersion;
       await manager.query('UPDATE public.pos_data_sync_devices SET delivered_version=GREATEST(delivered_version,$3::bigint) WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId,delivered]);
-      return { status: true, device_id: context.label, last_sync_version: lastVersion, changes, promotional_images: promotionalImages };
+      return { status: true, device_id: context.label, last_sync_version: lastVersion, changes };
     });
   }
 
@@ -3582,20 +3585,11 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       if (!device) throw new BadRequestException('Call get-data-changes before acknowledging');
       if (version! < Number(device.last_sync_version) || version! > Number(device.delivered_version)) throw new BadRequestException('Version must be between the acknowledged and delivered versions');
       await manager.query('UPDATE public.pos_data_sync_devices SET last_sync_version=$3::bigint WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId,version]);
-      const [promotionalSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='promotional_images'",
-        [context.storeId],
-      );
-      const promotionalValue = promotionalSettings?.configuration_value ?? {};
       return {
         status: true,
         message: 'Sync version updated successfully',
         device_id: context.label,
         last_sync_version: version,
-        promotional_images: {
-          enabled: promotionalValue.enabled === true,
-          images: Array.isArray(promotionalValue.images) ? promotionalValue.images : [],
-        },
       };
     });
   }
