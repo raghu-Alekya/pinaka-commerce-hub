@@ -61,6 +61,10 @@ export interface FnbMetaEntry {
 
 export interface FnbCouponLine {
   code: string;
+  /** Raw percent, or the fixed amount per cart or per product. The computed money is stored in `discount`. */
+  value?: number | null;
+  /** Product ids for a `fixed_product` coupon. An empty list applies to every billable line. */
+  product_ids?: string[];
   discount: number | null;
   discount_tax: number | null;
   discount_type: string | null;
@@ -105,6 +109,8 @@ export interface FnbLineItem {
   subtotal_tax: number | null;
   total_tax: number | null;
   tax_class: string | null;
+  tax_rate?: number;
+  priced_at?: string;
   meta_data: FnbMetaEntry[];
   item_status?: 'served' | null;
 }
@@ -125,6 +131,8 @@ export interface FnbKot {
   revision: number;
   status: FnbKotStatus;
   include_in_totals: boolean;
+  kot_subtotal?: number | null;
+  kot_tax_total?: number | null;
   kot_total: number | null;
   kot_created_time: string | null;
   note: string | null;
@@ -138,6 +146,9 @@ export interface FnbRevision {
   kot_id: string | null;
   at: string;
   actor: string | null;
+  previous_kot_subtotal?: number | null;
+  previous_kot_tax_total?: number | null;
+  previous_kot_total?: number | null;
 }
 
 /**
@@ -155,6 +166,7 @@ export interface FnbOrderDocument {
   table_name: string | null;
   zone_id: string | null;
   zone_name: string | null;
+  modifiers_taxable?: boolean;
   guest_count: number | null;
   captain_id: string | null;
   reservation_id: string | null;

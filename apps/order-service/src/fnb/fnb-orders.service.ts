@@ -10,7 +10,18 @@ import {
 } from '@nestjs/common';
 import { OrderRepository } from '../order.repository';
 import { CreateFnbOrderDto } from './dto/create-fnb-order.dto';
-import { FnbValidationError, type FnbKot, type FnbOrderType } from './fnb-order.document';
+import {
+  assertFnbCouponApplicable,
+  couponLineFromRule,
+  couponMatchesBill,
+  fnbHasBillableLines,
+  readIsNc,
+  readMerchantDiscountInput,
+  readServiceChargePercentage,
+  readTipAmount,
+} from './fnb-adjust';
+import { ApplyFnbCouponDto, AddFnbDiscountDto, AddFnbTipDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
+import { FnbValidationError, type FnbKot, type FnbOrderDocument, type FnbOrderType } from './fnb-order.document';
 import { FnbOrderRepository } from './fnb-order.repository';
 import { normalizeFnbCreateOrder, normalizeFnbKot, normalizeFnbKotStatus } from './fnb-order.normalize';
 import { validateParentSnapshot } from './fnb-parent.calculate';
@@ -18,6 +29,7 @@ import { QueryFailedError } from 'typeorm';
 import { UpdateFnbOrderDto } from './dto/update-fnb-order.dto';
 import { AddFnbKotDto } from './dto/add-fnb-kot.dto';
 import { validateKotSnapshot } from './fnb-kot.calculate';
+import { buildPricedFnbKot, readFnbPricingLine } from './fnb-pricing';
 import { UpdateFnbKotDto } from './dto/update-fnb-kot.dto';
 import { UpdateFnbKotStatusDto } from './dto/update-fnb-kot-status.dto';
 import { CancelFnbKotDto } from './dto/cancel-fnb-kot.dto';
@@ -269,15 +281,19 @@ export class FnbOrdersService {
       throw error;
     }
 
-    const snapshot = validateKotSnapshot(kot);
-    if (!snapshot.ok) throw new UnprocessableEntityException(snapshot.message);
-
     try {
       const current = await this.fnbOrders.findParent(storeId, orderId);
       if (!current) throw new NotFoundException(`F&B order '${orderId}' was not found`);
       if (body.zone_id && current.document.zone_id && body.zone_id !== current.document.zone_id) {
         throw new ForbiddenException('Restaurant or Zone ID does not match with order Restaurant or Zone ID.');
       }
+      const priced = await this.priceIncomingLines(storeId, current.document.modifiers_taxable === true, body.line_items);
+      kot.line_items = priced.lineItems;
+      kot.kot_subtotal = priced.kotSubtotal;
+      kot.kot_tax_total = priced.kotTaxTotal;
+      kot.kot_total = priced.kotTotal;
+      const snapshot = validateKotSnapshot(kot);
+      if (!snapshot.ok) throw new UnprocessableEntityException(snapshot.message);
 
       const updated = await this.fnbOrders.addKot({
         storeId,
@@ -318,6 +334,7 @@ export class FnbOrdersService {
       const code = error instanceof QueryFailedError
         ? (error.driverError as { code?: string } | undefined)?.code
         : undefined;
+      if (error instanceof FnbValidationError) throw new UnprocessableEntityException(error.message);
       if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
       throw error;
     }
@@ -378,6 +395,7 @@ export class FnbOrdersService {
     if (body.parent_order_id && body.parent_order_id !== orderId) {
       throw new BadRequestException('parent_order_id does not match the order in the URL');
     }
+    if (body.revision == null) throw new BadRequestException('revision is required');
 
     let parsed;
     try {
@@ -390,23 +408,26 @@ export class FnbOrdersService {
       throw error;
     }
 
-    const snapshot = validateKotSnapshot(parsed);
-    if (!snapshot.ok) throw new UnprocessableEntityException(snapshot.message);
-
     try {
       const current = await this.fnbOrders.findParent(storeId, orderId);
       if (!current) throw new NotFoundException(`F&B order '${orderId}' was not found`);
       if (body.zone_id && current.document.zone_id && body.zone_id !== current.document.zone_id) {
         throw new ForbiddenException('Restaurant or Zone ID does not match with order Restaurant or Zone ID.');
       }
+      const priced = await this.priceIncomingLines(storeId, current.document.modifiers_taxable === true, body.line_items);
+      const snapshot = validateKotSnapshot({ ...parsed, line_items: priced.lineItems, kot_total: priced.kotTotal });
+      if (!snapshot.ok) throw new UnprocessableEntityException(snapshot.message);
 
       const updated = await this.fnbOrders.updateKotLines({
         storeId,
         orderId,
         kotId,
         expectedRevision: body.revision,
-        lineItems: parsed.line_items,
+        lineItems: priced.lineItems,
         note: body.note !== undefined ? parsed.note : undefined,
+        kotSubtotal: priced.kotSubtotal,
+        kotTaxTotal: priced.kotTaxTotal,
+        kotTotal: priced.kotTotal,
         actor: body.captain_id,
       });
       if (!updated) throw new NotFoundException(`F&B order '${orderId}' was not found`);
@@ -419,13 +440,40 @@ export class FnbOrdersService {
       if (!saved) throw new NotFoundException(`KOT '${kotId}' was not found`);
       return toFlutterKot(updated.orderId, updated.document.guest_count, updated.document.captain_id, saved);
     } catch (error) {
-      if (error instanceof FnbValidationError) throw new BadRequestException(error.message);
+      if (error instanceof FnbValidationError) throw new UnprocessableEntityException(error.message);
       const code = error instanceof QueryFailedError
         ? (error.driverError as { code?: string } | undefined)?.code
         : undefined;
       if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
       throw error;
     }
+  }
+
+  private async priceIncomingLines(storeId: string, modifiersTaxable: boolean, rawLines: unknown[]) {
+    if (!Array.isArray(rawLines) || rawLines.length === 0) {
+      throw new FnbValidationError('line_items', 'A KOT requires at least one line item');
+    }
+    const configuration = await this.fnbOrders.findStoreTaxConfiguration(storeId);
+    const lines = [];
+    for (const [index, raw] of rawLines.entries()) {
+      const request = readFnbPricingLine(raw, index);
+      const product = await this.fnbOrders.findCatalogProduct({
+        storeId,
+        productId: request.productId,
+        variationId: request.variationId,
+      });
+      const modifiers = await this.fnbOrders.findCatalogModifiers({
+        storeId,
+        modifiers: request.modifiers,
+      });
+      lines.push({
+        itemId: request.itemId,
+        product,
+        quantity: request.quantity,
+        modifiers,
+      });
+    }
+    return buildPricedFnbKot({ lines, configuration, modifiersTaxable });
   }
 
   async updateKotStatus(storeId: string, orderId: string, kotId: string, body: UpdateFnbKotStatusDto) {
@@ -473,6 +521,7 @@ export class FnbOrdersService {
         ? (error.driverError as { code?: string } | undefined)?.code
         : undefined;
       if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      if (error instanceof FnbValidationError) throw new UnprocessableEntityException(error.message);
       throw error;
     }
   }
@@ -557,7 +606,293 @@ export class FnbOrdersService {
     }
   }
 
+  async updateServiceCharge(storeId: string, body: UpdateFnbServiceChargeDto) {
+    const percentage = this.readAdjustment(() => readServiceChargePercentage(body.service_charge_percentage));
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      document.service_charge = { percentage, amount: null };
+    });
+    return {
+      success: true,
+      order_id: updated.orderId,
+      service_charge_percentage: percentage,
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async deleteServiceCharge(storeId: string, body: FnbOrderIdRevisionDto) {
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      document.service_charge = null;
+    });
+    return {
+      success: true,
+      order_id: updated.orderId,
+      service_charge_percentage: 0,
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async addDiscount(storeId: string, body: AddFnbDiscountDto) {
+    const discount = this.readAdjustment(() => readMerchantDiscountInput({
+      amount: body.amount,
+      type: body.type,
+      value: body.value,
+      isNc: body.is_nc,
+      reason: body.reason,
+    }));
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      if (!fnbHasBillableLines(document)) {
+        throw new BadRequestException('Merchant discount cannot be applied to an empty cart.');
+      }
+      const existing = document.merchant_discount;
+      if (!discount.is_nc && existing && !existing.is_nc && (existing.value ?? 0) > 0) {
+        throw new ConflictException('Merchant discount has already been applied to this order.');
+      }
+      if (discount.is_nc) {
+        document.merchant_discount = {
+          type: existing?.type ?? null,
+          amount: existing?.amount ?? null,
+          value: existing?.value ?? null,
+          reason: discount.reason,
+          is_nc: true,
+        };
+        return;
+      }
+      document.merchant_discount = discount;
+    });
+    const saved = updated.document.merchant_discount;
+    return {
+      status: 'success',
+      success: true,
+      message: discount.is_nc ? 'No charges applied successfully' : 'Discount applied successfully',
+      data: {
+        order_id: updated.orderId,
+        discount_amt: updated.document.summary.merchant_discount ?? 0,
+        is_nocharge: saved?.is_nc ? 'yes' : 'no',
+        discount_reason: saved?.reason ?? '',
+      },
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async removeDiscount(storeId: string, body: RemoveFnbDiscountDto) {
+    const clearNc = readIsNc(body.is_nc);
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      const current = document.merchant_discount;
+      if (!current) return;
+      if (clearNc) {
+        current.is_nc = false;
+        current.reason = null;
+        if (current.value == null && current.amount == null) document.merchant_discount = null;
+        return;
+      }
+      if (current.is_nc) {
+        current.type = null;
+        current.value = null;
+        current.amount = null;
+        return;
+      }
+      document.merchant_discount = null;
+    });
+    return {
+      status: 'success',
+      success: true,
+      message: clearNc ? 'No charges removed successfully' : 'Discount removed successfully',
+      data: {
+        order_id: updated.orderId,
+        is_nocharge: 'no',
+      },
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async addTip(storeId: string, body: AddFnbTipDto) {
+    const amount = this.readAdjustment(() => readTipAmount(body.amount));
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      if (!fnbHasBillableLines(document)) {
+        throw new BadRequestException('Tip cannot be applied to an empty cart.');
+      }
+      if ((document.tip ?? 0) > 0) {
+        throw new ConflictException('Tip already exists for this order.');
+      }
+      document.tip = amount;
+    });
+    return {
+      message: 'Tip was added successfully',
+      order_id: updated.orderId,
+      tip_amount: updated.document.summary.tip ?? amount,
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async removeTip(storeId: string, body: FnbOrderIdRevisionDto) {
+    const updated = await this.adjustParent(storeId, body.order_id, body.revision, (document) => {
+      document.tip = null;
+    });
+    return {
+      status: 'success',
+      message: 'Tip item removed successfully',
+      data: { order_id: updated.orderId },
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  async applyCoupon(storeId: string, orderId: string, body: ApplyFnbCouponDto) {
+    if (!Array.isArray(body.coupon_lines) || body.coupon_lines.length !== 1) {
+      throw new BadRequestException('Only one coupon can be applied.');
+    }
+    const entry = body.coupon_lines[0];
+    if (!entry || typeof entry !== 'object') throw new BadRequestException('Coupon code is required');
+    const source = entry as { code?: unknown; remove?: unknown };
+    const code = String(source.code ?? '').trim();
+    if (!code) throw new BadRequestException('Coupon code is required');
+    const remove = source.remove === true || source.remove === 'true' || source.remove === 1 || source.remove === '1';
+
+    const updated = await this.adjustParent(storeId, orderId, body.revision, async (document, gross) => {
+      if (remove) {
+        const current = document.coupon_lines[0];
+        if (current && current.code.toLowerCase() !== code.toLowerCase()) {
+          throw new FnbValidationError('coupon_lines', 'This coupon is not applicable to this order.');
+        }
+        document.coupon_lines = [];
+        return;
+      }
+      if (!fnbHasBillableLines(document)) {
+        throw new FnbValidationError('coupon_lines', 'A coupon cannot be applied to an empty cart.');
+      }
+      const coupon = await this.fnbOrders.findStoreCoupon(storeId, code);
+      if (!coupon) throw new FnbValidationError('coupon_lines', 'The coupon code is invalid.');
+      const hasSaleItem = coupon.excludeSaleItems ? await this.billHasSaleItem(storeId, document) : false;
+      assertFnbCouponApplicable({
+        coupon,
+        gross,
+        now: new Date(),
+        hasSaleItem,
+        matchesProduct: couponMatchesBill(document, coupon),
+      });
+      document.coupon_lines = [couponLineFromRule(coupon)];
+    });
+    const couponAmount = updated.document.summary.coupon_total ?? 0;
+    return {
+      success: true,
+      message: remove ? 'Coupon removed successfully.' : 'Coupon applied successfully.',
+      coupon_amount: couponAmount,
+      discount_total: couponAmount,
+      coupon_lines: updated.document.coupon_lines,
+      order_id: updated.orderId,
+      revision: updated.document.revisions.length,
+      summary: updated.document.summary,
+    };
+  }
+
+  private readAdjustment<T>(read: () => T): T {
+    try {
+      return read();
+    } catch (error) {
+      if (error instanceof FnbValidationError) throw new BadRequestException(error.message);
+      throw error;
+    }
+  }
+
+  private async billHasSaleItem(storeId: string, document: FnbOrderDocument): Promise<boolean> {
+    for (const kot of document.kots) {
+      if (!kot.include_in_totals) continue;
+      for (const line of kot.line_items) {
+        try {
+          const selected = await this.fnbOrders.findCatalogProduct({
+            storeId,
+            productId: line.product_id,
+            variationId: line.variation_id,
+          });
+          if (selected.onSale) return true;
+        } catch (error) {
+          if (error instanceof FnbValidationError || error instanceof ConflictException) continue;
+          throw error;
+        }
+      }
+    }
+    return false;
+  }
+
+  private async adjustParent(
+    storeId: string,
+    orderId: string,
+    revision: number,
+    change: (document: FnbOrderDocument, gross: number) => void | Promise<void>,
+  ) {
+    try {
+      const updated = await this.fnbOrders.applyParentAdjustment({
+        storeId,
+        orderId,
+        expectedRevision: revision,
+        change,
+      });
+      if (!updated) throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      return updated;
+    } catch (error) {
+      const code = error instanceof QueryFailedError
+        ? (error.driverError as { code?: string } | undefined)?.code
+        : undefined;
+      if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      if (error instanceof FnbValidationError) throw new UnprocessableEntityException(error.message);
+      throw error;
+    }
+  }
+
+    async listKitchen(storeId: string, query: { orderType?: string; zoneId?: string; date?: string }) {
+      const orderType = kitchenOrderType(query.orderType);
+      const zoneId = query.zoneId?.trim() || null;
+      const date = query.date?.trim() || null;
+      if (date && !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+        throw new BadRequestException('date must be YYYY-MM-DD');
+      }
+
+      const parents = await this.fnbOrders.listKitchenDocuments({ storeId, orderType, zoneId, date });
+      const queue = new Set(['pending', 'preparing', 'ready', 'recalled']);
+      const rows = [];
+      for (const parent of parents) {
+        for (const kot of parent.document.kots) {
+          if (!queue.has(kot.status)) continue;
+          const ticket = toFlutterKot(parent.orderId, parent.document.guest_count, parent.document.captain_id, kot);
+          rows.push({
+            order_id: parent.orderId,
+            order_number: parent.orderNumber,
+            order_type: parent.document.order_type,
+            status: parent.status,
+            table_id: parent.document.table_id,
+            table_name: parent.document.table_name,
+            zone_id: parent.document.zone_id,
+            zone_name: parent.document.zone_name,
+            guest_count: parent.document.guest_count,
+            kot_id: ticket.id,
+            kot_number: ticket.kot_number,
+            kot_status: ticket.status,
+            kot_time: ticket.time,
+            kot_total: ticket.total,
+            captain_id: ticket.captain_id,
+            kot_items: ticket.line_items,
+          });
+        }
+      }
+      return rows;
+    }
 }
+
+
+function kitchenOrderType(value?: string): string | null {
+  if (!value || !value.trim()) return null;
+  const key = value.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (key === 'dine_in' || key === 'dinein') return 'dine_in';
+  if (key === 'takeaway' || key === 'takeaways') return 'takeaway';
+  if (key === 'online' || key === 'online_order' || key === 'online_orders' || key === 'delivery') return 'online';
+  throw new BadRequestException('order_type must be dine_in, takeaway, or online');
+}
+
 
 function kotClock(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, '0');

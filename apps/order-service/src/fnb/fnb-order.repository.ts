@@ -1,7 +1,21 @@
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { DataSource } from 'typeorm';
+import { DataSource, type EntityManager } from 'typeorm';
 import { OrderRepository } from '../order.repository';
-import { assertKotEditable, FnbKot, FnbKotStatus, FnbLineItem, FnbOrderDocument, FnbOrderType, includeKotInTotals } from './fnb-order.document';
+import { assertKotEditable, FnbKot, FnbKotStatus, FnbLineItem, FnbOrderDocument, FnbOrderType, FnbValidationError, includeKotInTotals } from './fnb-order.document';
+import {
+  normalizeFnbModifierRequests,
+  readFnbTaxConfiguration,
+  resolveFnbCatalogProduct,
+  resolveFnbModifiers,
+  type FnbCatalogModifier,
+  type FnbCatalogModifierRow,
+  type FnbCatalogProductRow,
+  type FnbCatalogSelection,
+  type FnbModifierRequest,
+  type FnbTaxConfiguration,
+} from './fnb-pricing';
+import { type FnbStoredCoupon } from './fnb-adjust';
+import { calculateFnbParentBill } from './fnb-parent.calculate';
 import { randomUUID } from 'crypto';
 
 export interface InsertFnbParentInput {
@@ -82,6 +96,152 @@ export class FnbOrderRepository {
       throw new ServiceUnavailableException('Order database is unavailable');
     }
     return db;
+  }
+
+  /**
+   * Loads one store catalog product and resolves its price.
+   * A product UUID loads that row. A variation UUID alone finds the parent that owns it.
+   */
+  async findCatalogProduct(input: {
+    storeId: string;
+    productId?: string | null;
+    variationId?: string | null;
+    now?: Date;
+  }): Promise<FnbCatalogSelection> {
+    const db = this.connection();
+    const storeId = catalogUuid(input.storeId, 'store_id', 'store_id must be a PCH UUID');
+    const productId = catalogText(input.productId);
+    const variationId = catalogText(input.variationId);
+    if (!productId && !variationId) {
+      throw new FnbValidationError('product_id', 'product_id or variation_id is required');
+    }
+
+    if (productId) {
+      if (!CATALOG_UUID.test(productId)) {
+        throw new FnbValidationError('product_id', 'product_id must be a PCH UUID');
+      }
+      const rows = await db.query(CATALOG_PRODUCT_SQL, [storeId, productId.toLowerCase()]);
+      return resolveFnbCatalogProduct({
+        storeId,
+        productId,
+        variationId,
+        product: rows[0] ? mapCatalogProductRow(rows[0]) : null,
+        now: input.now,
+      });
+    }
+
+    if (!CATALOG_UUID.test(variationId)) {
+      throw new FnbValidationError('variation_id', 'variation_id must be a PCH UUID');
+    }
+    const matches = await db.query(CATALOG_VARIATION_SQL, [storeId, variationId.toLowerCase()]);
+    if (matches.length > 1) {
+      throw new ConflictException(`Variation '${variationId}' matches more than one product`);
+    }
+    if (!matches.length) {
+      throw new FnbValidationError('variation_id', `Variation '${variationId}' was not found`);
+    }
+    const product = mapCatalogProductRow(matches[0]);
+    return resolveFnbCatalogProduct({
+      storeId,
+      productId: product.id,
+      variationId,
+      product,
+      now: input.now,
+    });
+  }
+
+  /**
+   * Loads the selected modifiers for this store and prices them from the catalog.
+   * A line with no modifiers returns an empty list.
+   */
+  async findCatalogModifiers(input: {
+    storeId: string;
+    modifiers: FnbModifierRequest[];
+  }): Promise<FnbCatalogModifier[]> {
+    const requests = normalizeFnbModifierRequests(input.modifiers);
+    if (!requests.length) return [];
+    const db = this.connection();
+    const storeId = catalogUuid(input.storeId, 'store_id', 'store_id must be a PCH UUID');
+    const rows = await db.query(CATALOG_MODIFIER_SQL, [storeId, requests.map((request) => request.modifierId)]);
+    return resolveFnbModifiers({
+      storeId,
+      requests,
+      rows: (rows as Record<string, unknown>[]).map(mapCatalogModifierRow),
+    });
+  }
+
+  /**
+   * Loads this store's currency and tax settings.
+   * A store with no tax settings is rejected so a KOT is not priced at zero by mistake.
+   */
+  async findStoreTaxConfiguration(storeId: string): Promise<FnbTaxConfiguration> {
+    const db = this.connection();
+    const store = catalogUuid(storeId, 'store_id', 'store_id must be a PCH UUID');
+    let rows: Array<{ configurationValue?: unknown }> = [];
+    try {
+      rows = await db.query(STORE_TAX_SQL, [store]);
+    } catch (error: unknown) {
+      const code = error && typeof error === 'object'
+        ? (error as { driverError?: { code?: string } }).driverError?.code
+        : undefined;
+      if (code === '42P01' || code === '42703') {
+        throw new FnbValidationError('tax', 'Store tax settings are not configured');
+      }
+      throw error;
+    }
+    const value = rows[0]?.configurationValue;
+    const parsed = typeof value === 'string' ? JSON.parse(value) as unknown : value;
+    return readFnbTaxConfiguration(parsed ?? null);
+  }
+
+  async findStoreCoupon(storeId: string, code: string): Promise<FnbStoredCoupon | null> {
+    const db = this.connection();
+    const store = catalogUuid(storeId, 'store_id', 'store_id must be a PCH UUID');
+    const couponCode = code.trim();
+    if (!couponCode) throw new FnbValidationError('coupon_lines', 'Coupon code is required');
+    let rows: Array<Record<string, unknown>> = [];
+    try {
+      rows = await db.query(
+        `SELECT code,
+                amount::text AS amount,
+                discount_type AS "discountType",
+                date_expires AS "dateExpires",
+                product_ids AS "productIds",
+                minimum_amount::text AS "minimumAmount",
+                maximum_amount::text AS "maximumAmount",
+                usage_limit AS "usageLimit",
+                usage_count AS "usageCount",
+                exclude_sale_items AS "excludeSaleItems"
+           FROM public.store_coupons
+          WHERE store_id = $1::uuid
+            AND lower(code) = lower($2)
+            AND deleted_at IS NULL
+          LIMIT 1`,
+        [store, couponCode],
+      );
+    } catch (error: unknown) {
+      const codeValue = error && typeof error === 'object'
+        ? (error as { driverError?: { code?: string } }).driverError?.code
+        : undefined;
+      if (codeValue === '42P01' || codeValue === '42703') {
+        throw new FnbValidationError('coupon_lines', 'The coupon code is invalid.');
+      }
+      throw error;
+    }
+    const row = rows[0];
+    if (!row) return null;
+    return {
+      code: String(row.code),
+      discountType: String(row.discountType ?? 'fixed_cart'),
+      amount: Number(row.amount ?? 0),
+      productIds: textList(row.productIds),
+      dateExpires: row.dateExpires ? new Date(String(row.dateExpires)) : null,
+      minimumAmount: Number(row.minimumAmount ?? 0),
+      maximumAmount: Number(row.maximumAmount ?? 0),
+      usageLimit: row.usageLimit == null ? null : Number(row.usageLimit),
+      usageCount: Number(row.usageCount ?? 0),
+      excludeSaleItems: row.excludeSaleItems === true,
+    };
   }
 
   async insertParent(input: InsertFnbParentInput): Promise<InsertedFnbParent> {
@@ -369,6 +529,87 @@ export class FnbOrderRepository {
         };
       });
     }
+
+    async applyParentAdjustment(input: {
+      storeId: string;
+      orderId: string;
+      expectedRevision: number;
+      actor?: string | null;
+      change: (document: FnbOrderDocument, gross: number) => void | Promise<void>;
+    }): Promise<FnbParentRecord | null> {
+      const db = this.connection();
+      return db.transaction(async (manager) => {
+        const locked = await manager.query(
+          `SELECT sale.order_id::text AS order_id,
+                  sale.order_number,
+                  sale.status,
+                  sale.order_status,
+                  sale.payment_status
+            FROM public.store_orders AS sale
+            WHERE sale.store_id = $1::uuid
+              AND sale.order_id = $2::uuid
+            FOR UPDATE`,
+          [input.storeId, input.orderId],
+        );
+        const row = locked[0] as {
+          order_id: string;
+          order_number: string;
+          status: string;
+          order_status: string;
+          payment_status: string;
+        } | undefined;
+        if (!row) return null;
+        if (row.status === 'completed' || row.status === 'cancelled') {
+          throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+        }
+
+        const meta = await manager.query(
+          `SELECT doc.meta_value AS document
+            FROM public.store_orders_meta AS doc
+            JOIN public.store_orders_meta AS vertical
+              ON vertical.order_id = doc.order_id
+              AND vertical.meta_key = 'order_vertical'
+              AND vertical.meta_value = '"fnb"'::jsonb
+            WHERE doc.order_id = $1::uuid
+              AND doc.meta_key = 'fnb_order'`,
+          [input.orderId],
+        );
+        if (!meta.length) return null;
+        const document = meta[0].document as FnbOrderDocument;
+        if (document.revisions.length !== input.expectedRevision) {
+          throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
+        }
+
+        const configuration = await loadTaxConfiguration(manager, input.storeId);
+        const gross = calculateFnbParentBill({ document, configuration }).grossTotal;
+        await input.change(document, gross);
+
+        document.revisions.push({
+          revision: document.revisions.length + 1,
+          action: 'update_parent',
+          kot_id: null,
+          at: new Date().toISOString(),
+          actor: input.actor ?? document.captain_id,
+        });
+        await syncFnbParentBill(manager, input.storeId, input.orderId, document);
+        await manager.query(
+          `UPDATE public.store_orders_meta
+              SET meta_value = $2::jsonb, updated_at = now()
+            WHERE order_id = $1::uuid
+              AND meta_key = 'fnb_order'`,
+          [input.orderId, JSON.stringify(document)],
+        );
+
+        return {
+          orderId: row.order_id,
+          orderNumber: row.order_number,
+          status: row.status,
+          orderStatus: row.order_status,
+          paymentStatus: row.payment_status,
+          document,
+        };
+      });
+    }
     
     async addKot(input: {
       storeId: string;
@@ -437,6 +678,7 @@ export class FnbOrderRepository {
           actor: input.actor ?? document.captain_id,
         });
 
+        await syncFnbParentBill(manager, input.storeId, input.orderId, document);
         await manager.query(
           `UPDATE public.store_orders_meta
               SET meta_value = $2::jsonb, updated_at = now()
@@ -463,6 +705,8 @@ export class FnbOrderRepository {
     expectedRevision?: number;
     lineItems: FnbLineItem[];
     note?: string | null;
+    kotSubtotal?: number | null;
+    kotTaxTotal?: number | null;
     kotTotal?: number | null;
     actor?: string | null;
   }): Promise<FnbParentRecord | null> {
@@ -521,8 +765,13 @@ export class FnbOrderRepository {
       if (!kot) throw new NotFoundException(`KOT '${input.kotId}' was not found`);
       assertKotEditable(kot.status);
 
+      const previousSubtotal = kot.kot_subtotal ?? null;
+      const previousTax = kot.kot_tax_total ?? null;
+      const previousTotal = kot.kot_total;
       kot.line_items = input.lineItems;
       if (input.note !== undefined) kot.note = input.note;
+      if (input.kotSubtotal !== undefined) kot.kot_subtotal = input.kotSubtotal;
+      if (input.kotTaxTotal !== undefined) kot.kot_tax_total = input.kotTaxTotal;
       if (input.kotTotal !== undefined) kot.kot_total = input.kotTotal;
       kot.revision += 1;
       document.revisions.push({
@@ -531,8 +780,12 @@ export class FnbOrderRepository {
         kot_id: kot.kot_id,
         at: new Date().toISOString(),
         actor: input.actor ?? document.captain_id,
+        previous_kot_subtotal: previousSubtotal,
+        previous_kot_tax_total: previousTax,
+        previous_kot_total: previousTotal,
       });
 
+      await syncFnbParentBill(manager, input.storeId, input.orderId, document);
       await manager.query(
         `UPDATE public.store_orders_meta
             SET meta_value = $2::jsonb, updated_at = now()
@@ -622,6 +875,7 @@ export class FnbOrderRepository {
       }
 
       const previous = kot.status;
+      const includedBefore = kot.include_in_totals;
       kot.status = input.status;
       kot.include_in_totals = includeKotInTotals(input.status);
       kot.revision += 1;
@@ -640,6 +894,9 @@ export class FnbOrderRepository {
         actor: input.actor ?? document.captain_id,
       });
 
+      if (includedBefore !== kot.include_in_totals) {
+        await syncFnbParentBill(manager, input.storeId, input.orderId, document);
+      }
       await manager.query(
         `UPDATE public.store_orders_meta
             SET meta_value = $2::jsonb, updated_at = now()
@@ -783,4 +1040,234 @@ export class FnbOrderRepository {
       return record;
     });
   }
+
+  async listKitchenDocuments(input: {
+      storeId: string;
+      orderType?: string | null;
+      zoneId?: string | null;
+      date?: string | null;
+    }): Promise<FnbParentRecord[]> {
+      const db = this.connection();
+      const rows = await db.query(
+        `SELECT sale.order_id::text AS order_id,
+                sale.order_number,
+                sale.status,
+                sale.order_status,
+                sale.payment_status,
+                doc.meta_value AS document
+          FROM public.store_orders AS sale
+          JOIN public.store_orders_meta AS doc
+            ON doc.order_id = sale.order_id
+            AND doc.meta_key = 'fnb_order'
+          JOIN public.store_orders_meta AS vertical
+            ON vertical.order_id = sale.order_id
+            AND vertical.meta_key = 'order_vertical'
+            AND vertical.meta_value = '"fnb"'::jsonb
+          WHERE sale.store_id = $1::uuid
+            AND sale.status = 'processing'
+            AND ($2::text IS NULL OR doc.meta_value->>'order_type' = $2)
+            AND ($3::text IS NULL OR doc.meta_value->>'zone_id' = $3)
+            AND ($4::date IS NULL OR (sale.created_at AT TIME ZONE sale.timezone)::date = $4::date)
+          ORDER BY sale.created_at DESC`,
+        [input.storeId, input.orderType ?? null, input.zoneId ?? null, input.date ?? null],
+      );
+      return (rows as Array<{
+        order_id: string;
+        order_number: string;
+        status: string;
+        order_status: string;
+        payment_status: string;
+        document: FnbOrderDocument | string;
+      }>).map((row) => ({
+        orderId: row.order_id,
+        orderNumber: row.order_number,
+        status: row.status,
+        orderStatus: row.order_status,
+        paymentStatus: row.payment_status,
+        document: typeof row.document === 'string' ? JSON.parse(row.document) as FnbOrderDocument : row.document,
+      }));
+    }
+}
+
+const CATALOG_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const CATALOG_PRODUCT_COLUMNS = `id::text AS id,
+       store_id::text AS "storeId",
+       name,
+       product_type AS "productType",
+       status,
+       regular_price::text AS "regularPrice",
+       sale_price::text AS "salePrice",
+       COALESCE(is_deleted, false) AS "isDeleted",
+       payload`;
+
+const CATALOG_PRODUCT_SQL = `SELECT ${CATALOG_PRODUCT_COLUMNS}
+  FROM public.store_product_items
+ WHERE store_id = $1::uuid
+   AND id = $2::uuid
+ LIMIT 1`;
+
+const CATALOG_VARIATION_SQL = `SELECT ${CATALOG_PRODUCT_COLUMNS}
+  FROM public.store_product_items
+ WHERE store_id = $1::uuid
+   AND COALESCE(is_deleted, false) = false
+   AND lower(product_type) = 'variable'
+   AND EXISTS (
+     SELECT 1
+       FROM jsonb_array_elements(
+         CASE
+           WHEN jsonb_typeof(payload->'variations') = 'array' THEN payload->'variations'
+           ELSE '[]'::jsonb
+         END
+       ) AS variation
+      WHERE lower(variation->>'id') = $2
+   )
+ LIMIT 2`;
+
+function catalogText(value: string | null | undefined): string {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+function textList(value: unknown): string[] {
+  const parsed = typeof value === 'string' ? safeJson(value) : value;
+  if (!Array.isArray(parsed)) return [];
+  return parsed.map((item) => String(item).trim()).filter(Boolean);
+}
+
+function safeJson(value: string): unknown {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return [];
+  }
+}
+
+function catalogUuid(value: string, field: string, message: string): string {
+  const id = value.trim().toLowerCase();
+  if (!CATALOG_UUID.test(id)) throw new FnbValidationError(field, message);
+  return id;
+}
+
+const STORE_TAX_SQL = `SELECT configuration_value AS "configurationValue"
+  FROM public.store_pos_configurations
+ WHERE store_id = $1::uuid
+   AND configuration_name = 'currency_taxes'
+ LIMIT 1`;
+
+async function syncFnbParentBill(
+  manager: EntityManager,
+  storeId: string,
+  orderId: string,
+  document: FnbOrderDocument,
+): Promise<void> {
+  const configuration = await loadTaxConfiguration(manager, storeId);
+  const bill = calculateFnbParentBill({ document, configuration });
+  document.summary = {
+    gross_total: bill.grossTotal,
+    item_tax: bill.itemTax,
+    coupon_total: bill.couponTotal,
+    merchant_discount: bill.merchantDiscount,
+    service_charge: bill.serviceCharge,
+    tip: bill.tip,
+    round_off: bill.roundOff,
+    net_total: bill.netTotal,
+  };
+  const coupon = document.coupon_lines[0];
+  if (coupon) {
+    coupon.discount = bill.couponTotal;
+    coupon.discount_tax = bill.couponTax;
+  }
+  if (document.merchant_discount) document.merchant_discount.amount = bill.merchantDiscount;
+  if (document.service_charge) document.service_charge.amount = bill.serviceCharge;
+  document.tip = bill.tip;
+  document.round_off = bill.roundOff;
+  await manager.query(
+    `UPDATE public.store_orders
+        SET subtotal = $2,
+            discount_total = $3,
+            fee_total = $4,
+            tax_total = $5,
+            tip_amount = $6,
+            total = $7,
+            grand_total = $7,
+            updated_at = now()
+      WHERE order_id = $1::uuid`,
+    [
+      orderId,
+      bill.grossTotal,
+      bill.couponTotal + bill.merchantDiscount,
+      bill.serviceCharge + bill.tip,
+      bill.itemTax,
+      bill.tip,
+      bill.netTotal,
+    ],
+  );
+}
+
+async function loadTaxConfiguration(manager: EntityManager, storeId: string) {
+  const store = catalogUuid(storeId, 'store_id', 'store_id must be a PCH UUID');
+  let rows: Array<{ configurationValue?: unknown }> = [];
+  try {
+    rows = await manager.query(STORE_TAX_SQL, [store]);
+  } catch (error: unknown) {
+    const code = error && typeof error === 'object'
+      ? (error as { driverError?: { code?: string } }).driverError?.code
+      : undefined;
+    if (code === '42P01' || code === '42703') {
+      throw new FnbValidationError('tax', 'Store tax settings are not configured');
+    }
+    throw error;
+  }
+  const value = rows[0]?.configurationValue;
+  const parsed = typeof value === 'string' ? JSON.parse(value) as unknown : value;
+  return readFnbTaxConfiguration(parsed ?? null);
+}
+
+const CATALOG_MODIFIER_SQL = `SELECT id::text AS id,
+       store_id::text AS "storeId",
+       COALESCE(is_deleted, false) AS "isDeleted",
+       json_data AS "jsonData"
+  FROM public.store_pos_modifiers
+ WHERE store_id = $1::uuid
+   AND id::text = ANY($2::text[])`;
+
+function mapCatalogProductRow(row: Record<string, unknown>): FnbCatalogProductRow {
+  const payload = row.payload;
+  let parsed: Record<string, unknown> = {};
+  if (typeof payload === 'string') {
+    const value = JSON.parse(payload) as unknown;
+    if (value && typeof value === 'object' && !Array.isArray(value)) parsed = value as Record<string, unknown>;
+  } else if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    parsed = payload as Record<string, unknown>;
+  }
+  return {
+    id: String(row.id),
+    storeId: String(row.storeId),
+    name: String(row.name ?? ''),
+    productType: String(row.productType ?? ''),
+    status: String(row.status ?? ''),
+    regularPrice: row.regularPrice == null ? null : String(row.regularPrice),
+    salePrice: row.salePrice == null ? null : String(row.salePrice),
+    isDeleted: row.isDeleted === true || row.isDeleted === 't' || row.isDeleted === 'true',
+    payload: parsed,
+  };
+}
+
+function mapCatalogModifierRow(row: Record<string, unknown>): FnbCatalogModifierRow {
+  return {
+    id: String(row.id),
+    storeId: String(row.storeId),
+    isDeleted: row.isDeleted === true || row.isDeleted === 't' || row.isDeleted === 'true',
+    jsonData: jsonObject(row.jsonData),
+  };
+}
+
+function jsonObject(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    const parsed = JSON.parse(value) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed as Record<string, unknown>;
+    return {};
+  }
+  if (value && typeof value === 'object' && !Array.isArray(value)) return value as Record<string, unknown>;
+  return {};
 }
