@@ -122,6 +122,11 @@ export class LoyaltyService implements OnModuleInit {
     return this.loyalty.transaction(async (manager) => {
       const order = await this.requireOpenOrder(scope, payload.order_id, manager, 'redeem');
       const settings = await this.settings(scope, manager);
+      const configuredRedeemAmount = roundMoney(settings.redeemAmount);
+      if (roundMoney(Number(order.total) || 0) <= configuredRedeemAmount) {
+        throw fail(400, 'order_total_below_redeem_amount',
+          `Order total must be greater than ${configuredRedeemAmount.toFixed(2)} to use loyalty points.`);
+      }
       const lines = asLines(order.line_items);
       const products = settings.mode === 'item' ? flattenCatalog(await this.loyalty.catalog(scope, manager)) : [];
       const itemPoints = settings.mode === 'item' ? taggedItemPoints(lines, products, settings.loyaltyTag) : 0;
@@ -255,6 +260,19 @@ export class LoyaltyService implements OnModuleInit {
       if (!(settings.redeemAmount > 0)) {
         throw fail(400, 'invalid_amount_unit', `Invalid "Amount per Unit" setting detected. Please set a valid value in Loyalty Settings. (Current: ${settings.redeemAmount})`);
       }
+      const orderTotal = roundMoney(Number(order.total) || 0);
+      const configuredRedeemAmount = roundMoney(settings.redeemAmount);
+      if (orderTotal <= configuredRedeemAmount) {
+        throw fail(400, 'order_total_below_redeem_amount',
+          `Order total must be greater than ${configuredRedeemAmount.toFixed(2)} to redeem loyalty points.`);
+      }
+      const amount = Number.isFinite(redeemAmount) && redeemAmount > 0
+        ? redeemAmount
+        : configuredRedeemAmount;
+      if (orderTotal <= amount) {
+        throw fail(400, 'redeem_amount_not_below_order_total',
+          'Order total must be greater than the redeem amount.');
+      }
       const customer = await this.customerForOrder(scope, order, contact, manager);
       const availableBeforeRedemption = customer ? await this.availablePoints(scope, customer.id, manager) : 0;
       // Match WooCommerce: only points actually available in the FIFO ledger
@@ -263,9 +281,6 @@ export class LoyaltyService implements OnModuleInit {
       // The POS may send redeem_points without redeem_amount. In that case
       // use the configured value for one redemption unit; otherwise the
       // points ledger is updated while the order shows $0.00 used.
-      const amount = Number.isFinite(redeemAmount) && redeemAmount > 0
-        ? redeemAmount
-        : roundMoney(settings.redeemAmount);
       const nextLines = upsertLoyaltyLine(lines, loyaltyProduct, amount, order.order_id);
       const priced = priceOrder(order, nextLines);
       order.line_items = nextLines;

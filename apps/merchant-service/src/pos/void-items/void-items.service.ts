@@ -43,11 +43,11 @@ export class VoidItemsService {
     await this.ensureSchema(source);
     const [event] = await source.query(`
       INSERT INTO public.pos_void_items_events
-        (store_id, merchant_id, offline_orderid, shift_id, item_id, item_qty,
+        (store_id, merchant_id, client_order_id, shift_id, item_id, item_qty,
          item_total, event_timestamp, deleted_by, created_by)
       VALUES ($1::uuid,$2::uuid,$3,$4,$5,$6::numeric,$7::numeric,$8,$9,$10)
       RETURNING id::text AS id
-    `, [store.id, store.merchantId, body.offline_orderid, body.shift_id, body.item_id,
+    `, [store.id, store.merchantId, body.client_order_id, body.shift_id, body.item_id,
       body.item_qty, body.item_total, body.timestamp, session.employee_id, session.employee_id]);
 
     return {
@@ -74,7 +74,7 @@ export class VoidItemsService {
     );
     const rows = await source.query(`
       SELECT event.id::text AS id,
-             event.offline_orderid AS "offlineOrderId",
+             event.client_order_id AS "clientOrderId",
              event.shift_id AS "shiftId",
              COALESCE(shift_name.name, NULLIF(to_jsonb(matched_shift)->>'shift_name',''),
                       NULLIF(to_jsonb(matched_shift)->>'name',''), NULLIF(to_jsonb(matched_shift)->>'title',''),
@@ -160,7 +160,7 @@ export class VoidItemsService {
           id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
           store_id uuid NOT NULL REFERENCES public.stores(id) ON DELETE RESTRICT,
           merchant_id uuid NOT NULL REFERENCES public.merchants(id) ON DELETE RESTRICT,
-          offline_orderid varchar(120) NOT NULL,
+          client_order_id varchar(120) NOT NULL,
           shift_id varchar(120) NOT NULL,
           item_id varchar(120) NOT NULL,
           item_qty numeric(14,3) NOT NULL CHECK (item_qty >= 0),
@@ -172,8 +172,21 @@ export class VoidItemsService {
         );
         CREATE INDEX IF NOT EXISTS pos_void_items_events_store_created_idx
           ON public.pos_void_items_events(store_id, created_at DESC);
+      `);
+      await manager.query(`
+        DO $$ BEGIN
+          IF EXISTS (SELECT 1 FROM information_schema.columns
+                      WHERE table_schema='public' AND table_name='pos_void_items_events'
+                        AND column_name='offline_orderid')
+             AND NOT EXISTS (SELECT 1 FROM information_schema.columns
+                              WHERE table_schema='public' AND table_name='pos_void_items_events'
+                                AND column_name='client_order_id') THEN
+            ALTER TABLE public.pos_void_items_events
+              RENAME COLUMN offline_orderid TO client_order_id;
+          END IF;
+        END $$;
         CREATE INDEX IF NOT EXISTS pos_void_items_events_store_order_idx
-          ON public.pos_void_items_events(store_id, offline_orderid);
+          ON public.pos_void_items_events(store_id, client_order_id);
       `);
       // Earlier versions stored the employee's display name in deleted_by while
       // created_by already held the authenticated employee UUID. Normalize those
