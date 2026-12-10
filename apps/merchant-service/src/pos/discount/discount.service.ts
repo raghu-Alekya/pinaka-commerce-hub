@@ -607,8 +607,22 @@ export class DiscountService implements OnModuleInit {
       canonicalPayload[group] = (Array.isArray(payload[group]) ? payload[group] : [])
         .map(record => this.canonicalizeRecord(record));
     }
-    await manager.query(`INSERT INTO public.store_discounts (store_id,payload) VALUES ($1::uuid,$2::jsonb)
-      ON CONFLICT (store_id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=now(),is_deleted=false`, [storeId, JSON.stringify(canonicalPayload)]);
+    // Serialize snapshot writes per store, then update or insert without assuming a
+    // particular unique-index definition on existing installations.
+    await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [storeId]);
+    const updated = await manager.query(
+      `UPDATE public.store_discounts
+          SET payload=$2::jsonb,updated_at=now(),is_deleted=false
+        WHERE store_id=$1::uuid
+        RETURNING id`,
+      [storeId, JSON.stringify(canonicalPayload)],
+    );
+    if (!updated.length) {
+      await manager.query(
+        `INSERT INTO public.store_discounts (store_id,payload) VALUES ($1::uuid,$2::jsonb)`,
+        [storeId, JSON.stringify(canonicalPayload)],
+      );
+    }
   }
 
   async syncStoreDiscountsFromWordPress(_params: { storeId: string; wordpressUrl: string; wordpressJwt: string }) {
