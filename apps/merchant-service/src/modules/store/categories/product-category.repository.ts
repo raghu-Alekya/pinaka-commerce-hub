@@ -40,6 +40,16 @@ export class ProductCategoryRepository {
 
   private toCatalogPayload(category: ProductCategoryEntity, data: Record<string, any>) {
     const image = Object.hasOwn(data, 'category_image') ? data.category_image : data.image;
+    // Prefer the canonical request field so a new taxClass value replaces the
+    // legacy POS field already stored in the category payload.
+    const taxClassValue = data.tax_class ?? data.taxClass ?? data.pos_tax_class ?? data.posTaxClass ?? '';
+    const taxClass = taxClassValue && typeof taxClassValue === 'object'
+      ? taxClassValue.slug ?? taxClassValue.name ?? taxClassValue.label ?? ''
+      : taxClassValue;
+    const taxPercentValue = data.tax_percent ?? data.taxPercent ?? data.pos_tax_percent ?? data.posTaxPercent
+      ?? (taxClassValue && typeof taxClassValue === 'object'
+        ? taxClassValue.rate ?? taxClassValue.percent ?? taxClassValue.taxRate ?? ''
+        : '');
     const collection = '/connector/api/v1/stores/' + category.storeId + '/product-categories';
     return {
       id: category.id,
@@ -61,6 +71,8 @@ export class ProductCategoryRepository {
       menu_order: data.menu_order ?? 0,
       count: data.count ?? 0,
       child_count: data.child_count ?? 0,
+      pos_tax_class: taxClass === '[object Object]' ? '' : String(taxClass ?? ''),
+      pos_tax_percent: String(taxPercentValue ?? ''),
       _links: {
         self: [{
           href: collection + '/' + category.id,

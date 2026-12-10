@@ -6,6 +6,7 @@ const requestFields = {
   category_name: 'categoryName',
   parent_category_id: 'parentCategoryId',
   tax_class: 'taxClass',
+  tax_percent: 'taxPercent',
   category_image: 'categoryImage',
   tag_name: 'tagName',
   created_by: 'createdBy',
