@@ -1808,6 +1808,17 @@ export class MerchantRepository implements OnModuleInit {
     if (!this.deviceRepo) {
       throw new ServiceUnavailableException('Database not connected');
     }
+    const serialNumber = data.serialNumber?.trim() || null;
+    if (serialNumber) {
+      const [duplicate] = await this.dataSource.query(
+        `SELECT 1 FROM public.devices
+         WHERE merchant_id::text = $1 AND COALESCE(is_deleted, false) = false
+           AND lower(btrim(serial_number)) = lower($2)
+         LIMIT 1`,
+        [data.merchantId, serialNumber],
+      );
+      if (duplicate) throw new ConflictException('Device serial number already exists for this merchant');
+    }
     const entity = this.deviceRepo.create({
       id: data.id,
       deviceName: data.deviceName || 'Unnamed device',
@@ -1817,7 +1828,7 @@ export class MerchantRepository implements OnModuleInit {
       deviceType: data.deviceType || 'Other',
       merchantId: data.merchantId,
       merchantName: data.merchantName || data.merchantId,
-      serialNumber: data.serialNumber,
+      serialNumber,
       deviceActiveCode: (data as any).deviceActiveCode || `PK-${Math.floor(100000 + Math.random() * 900000)}`,
       status: data.status || 'Active',
       createdAt: data.createdAt || new Date(),
@@ -1865,6 +1876,19 @@ export class MerchantRepository implements OnModuleInit {
     try {
       const current = await this.deviceRepo.findOne({ where: { id } });
       if (!current) throw new NotFoundException('Device not found');
+      const serialNumber = fields.serialNumber?.trim() || null;
+      const merchantId = fields.merchantId ?? current.merchantId;
+      if (serialNumber) {
+        const [duplicate] = await this.dataSource.query(
+          `SELECT 1 FROM public.devices
+           WHERE merchant_id::text = $1 AND id <> $2 AND COALESCE(is_deleted, false) = false
+             AND lower(btrim(serial_number)) = lower($3)
+           LIMIT 1`,
+          [merchantId, id, serialNumber],
+        );
+        if (duplicate) throw new ConflictException('Device serial number already exists for this merchant');
+      }
+      if (fields.serialNumber !== undefined) fields.serialNumber = serialNumber;
       return await this.deviceRepo.save(Object.assign(current, fields));
     } catch (error: any) {
       if (error instanceof NotFoundException) throw error;
