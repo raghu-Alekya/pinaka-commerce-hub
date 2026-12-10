@@ -40,11 +40,13 @@ export class ProductCategoryRepository {
 
   private toCatalogPayload(category: ProductCategoryEntity, data: Record<string, any>) {
     const image = Object.hasOwn(data, 'category_image') ? data.category_image : data.image;
-    const taxClassValue = data.pos_tax_class ?? data.posTaxClass ?? data.tax_class ?? data.taxClass ?? '';
+    // Prefer the canonical request field so a new taxClass value replaces the
+    // legacy POS field already stored in the category payload.
+    const taxClassValue = data.tax_class ?? data.taxClass ?? data.pos_tax_class ?? data.posTaxClass ?? '';
     const taxClass = taxClassValue && typeof taxClassValue === 'object'
       ? taxClassValue.slug ?? taxClassValue.name ?? taxClassValue.label ?? ''
       : taxClassValue;
-    const taxPercentValue = data.pos_tax_percent ?? data.posTaxPercent ?? data.tax_percent ?? data.taxPercent
+    const taxPercentValue = data.tax_percent ?? data.taxPercent ?? data.pos_tax_percent ?? data.posTaxPercent
       ?? (taxClassValue && typeof taxClassValue === 'object'
         ? taxClassValue.rate ?? taxClassValue.percent ?? taxClassValue.taxRate ?? ''
         : '');

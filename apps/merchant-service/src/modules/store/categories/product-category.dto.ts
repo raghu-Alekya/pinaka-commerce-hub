@@ -37,6 +37,10 @@ export class CreateProductCategoryDto extends AuditInputDto {
   taxClass?: Record<string, any> | null;
 
   @IsOptional()
+  @Allow()
+  taxPercent?: string | number | null;
+
+  @IsOptional()
   @IsObject()
   categoryImage?: Record<string, any> | null;
 }
@@ -67,6 +71,10 @@ export class UpdateProductCategoryDto extends AuditInputDto {
   @IsOptional()
   @Allow()
   taxClass?: Record<string, any> | null;
+
+  @IsOptional()
+  @Allow()
+  taxPercent?: string | number | null;
 
   @IsOptional()
   @Allow()
