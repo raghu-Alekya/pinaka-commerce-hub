@@ -101,31 +101,6 @@ export function isMerchandiseLine(line: PosLineItem): boolean {
   return !NON_MERCHANDISE.has(name) && !lineTypes.some((type) => NON_MERCHANDISE.has(type));
 }
 
-/**
- * A simple product keeps the parent catalog tax. A variation does not inherit a
- * non-taxable parent: its own tax settings win, otherwise the tax status and
- * class sent on that line.
- */
-export function catalogTaxForSaleLine(
-  line: { variation_id?: unknown; variationId?: unknown; tax_status?: unknown; tax_class?: unknown },
-  product: { tax_status?: unknown; tax_class?: unknown; variations?: Array<Record<string, unknown>> },
-): { taxable: boolean; taxClass: unknown } {
-  const parentTaxable = String(product?.tax_status || '').trim().toLowerCase() === 'taxable';
-  const variationId = String(line?.variation_id ?? line?.variationId ?? '').trim();
-  if (!variationId) return { taxable: parentTaxable, taxClass: product?.tax_class };
-  const variation = (Array.isArray(product?.variations) ? product.variations : [])
-    .find((entry) => String(entry?.id ?? '') === variationId);
-  if (variation?.useParentTax === false) {
-    return {
-      taxable: String(variation.tax_status ?? '').trim().toLowerCase() === 'taxable',
-      taxClass: variation.tax_class,
-    };
-  }
-  const lineStatus = String(line?.tax_status ?? '').trim().toLowerCase();
-  if (lineStatus) return { taxable: lineStatus === 'taxable', taxClass: line.tax_class };
-  return { taxable: parentTaxable, taxClass: product?.tax_class };
-}
-
 export function toMinor(value: unknown, places = 2): number {
   const factor = 10 ** places;
   const numeric = typeof value === 'string' ? Number(value.trim()) : Number(value);
