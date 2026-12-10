@@ -230,6 +230,7 @@ function readCouponLines(value: unknown): FnbCouponLine[] {
     }
     return {
       code,
+      value: readMoney(source.value, `coupon_lines[${index}].value`, false),
       discount: readMoney(source.discount ?? source.discount_amount, `coupon_lines[${index}].discount`, false),
       discount_tax: readMoney(source.discount_tax ?? source.discountTax, `coupon_lines[${index}].discount_tax`, false),
       discount_type: readText(source.discount_type ?? source.discountType),
