@@ -204,6 +204,27 @@ export class DeviceActivationController {
             throw new NotFoundException('No active store found for merchant');
           }
 
+          // Serialize activations for this merchant/serial pair so concurrent
+          // requests cannot assign the same serial to two devices.
+          await manager.query(
+            `SELECT pg_advisory_xact_lock(hashtext($1), hashtext(lower(btrim($2))))`,
+            [String(associatedMerchant.id), targetSerialNumber],
+          );
+          const [serialOwner] = await manager.query(
+            `SELECT id FROM public.devices
+             WHERE merchant_id::text = $1
+               AND id::text <> $2
+               AND lower(btrim(serial_number)) = lower(btrim($3))
+               AND COALESCE(is_deleted, false) = false
+             LIMIT 1`,
+            [String(associatedMerchant.id), String(found.id), targetSerialNumber],
+          );
+          if (serialOwner) {
+            throw new ConflictException(
+              'This serial number is already assigned to another device for this merchant',
+            );
+          }
+
           const isUnassignedDeviceId = !found.deviceId || found.deviceId === found.deviceCode || ['UNASSIGNED', 'NONE', 'N/A', ''].includes(String(found.deviceId).toUpperCase());
           const isUnassignedSerial = !found.serialNumber || ['SN-UNASSIGNED', 'UNASSIGNED', 'NONE', 'N/A', ''].includes(String(found.serialNumber).toUpperCase());
           const deviceIdMatches = Boolean(found.deviceId && found.deviceId === targetDeviceId);
