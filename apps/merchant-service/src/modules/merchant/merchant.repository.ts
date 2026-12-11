@@ -186,10 +186,12 @@ async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
     await manager.query('SELECT pg_advisory_xact_lock(724621, 61)');
     await manager.query(`
       CREATE TABLE IF NOT EXISTS public.pos_data_sync_snapshots (
-        store_id uuid PRIMARY KEY, payload jsonb NOT NULL DEFAULT '[]'::jsonb
+        store_id uuid PRIMARY KEY, payload jsonb NOT NULL DEFAULT '[]'::jsonb,
+        categories_payload jsonb NOT NULL DEFAULT '[]'::jsonb
       );
       CREATE TABLE IF NOT EXISTS public.pos_data_sync_events (
         event_id bigserial PRIMARY KEY, store_id uuid NOT NULL, post_id text NOT NULL,
+        post_type varchar(20) NOT NULL DEFAULT 'product',
         event_type varchar(20) NOT NULL, payload jsonb,
         created_at timestamptz NOT NULL DEFAULT now()
       );
@@ -201,6 +203,10 @@ async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
         PRIMARY KEY(store_id,device_id)
       );
     `);
+    await manager.query(`ALTER TABLE public.pos_data_sync_snapshots
+      ADD COLUMN IF NOT EXISTS categories_payload jsonb NOT NULL DEFAULT '[]'::jsonb`);
+    await manager.query(`ALTER TABLE public.pos_data_sync_events
+      ADD COLUMN IF NOT EXISTS post_type varchar(20) NOT NULL DEFAULT 'product'`);
     // An existing table is not altered by CREATE TABLE IF NOT EXISTS. Older
     // installations have these tables without keys, which breaks the upserts.
     await manager.query(`
@@ -3524,18 +3530,29 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       const records = [...rawProducts.values()].filter(product => product.type !== 'variation' && !product.parent_id);
       const [taxConfiguration, categoryRows, tagRows, attributeRows, termRows] = await Promise.all([
         this.getStoreProductTaxConfiguration(context.storeId),
-        manager.query(`SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,'')) AS value
-          FROM public.store_product_categories WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]),
+        manager.query(`SELECT category.id::text AS id,category.name,category.slug,category.parent::text AS parent,category.payload,
+            (SELECT COUNT(*)::int FROM public.store_product_categories child WHERE child.store_id=category.store_id
+              AND child.parent=category.id AND COALESCE(child.is_deleted,false)=false) AS child_count,
+            (SELECT COUNT(*)::int FROM public.store_product_items product WHERE product.store_id=category.store_id
+              AND COALESCE(product.is_deleted,false)=false AND (product.payload->>'categoryId'=category.id::text
+                OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(product.payload->'categories')='array'
+                  THEN product.payload->'categories' ELSE '[]'::jsonb END) assigned WHERE assigned->>'id'=category.id::text))) AS product_count
+          FROM public.store_product_categories category WHERE category.store_id=$1::uuid AND COALESCE(category.is_deleted,false)=false
+          ORDER BY category.created_at,category.id`, [context.storeId]),
         manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_tags
           WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]),
         manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_attributes
-          WHERE store_id=$1::uuid`, [context.storeId]),
+          WHERE store_id=$1::uuid ORDER BY created_at,id`, [context.storeId]),
         manager.query(`SELECT term.id::text AS id,term.attribute_id::text AS attribute_id,term.name,term.slug
           FROM public.store_product_attribute_terms term
           JOIN public.store_product_attributes attribute ON attribute.id=term.attribute_id
-          WHERE attribute.store_id=$1::uuid`, [context.storeId]),
+          WHERE attribute.store_id=$1::uuid ORDER BY term.menu_order,term.name,term.id`, [context.storeId]),
       ]);
-      const categoriesById = new Map<string, Record<string, unknown>>(categoryRows.map((row: { value: Record<string, unknown> }) => [String(row.value.id), row.value]));
+      const categories = categoryRows.map((row: Record<string, unknown>) =>
+        this.presentStoreCategory(context.storeId, row));
+      const categoriesById = new Map<string, Record<string, unknown>>(
+        categories.map((category: Record<string, unknown>) => [String(category.id), category]),
+      );
       const tagsById = new Map<string, Record<string, unknown>>(tagRows.map((row: Record<string, unknown>) => [String(row.id), row]));
       const attributesById = new Map<string, Record<string, unknown>>(attributeRows.map((row: Record<string, unknown>) => [String(row.id), row]));
       const termsById = new Map<string, Record<string, unknown>>(termRows.map((row: Record<string, unknown>) => [String(row.id), row]));
@@ -3648,34 +3665,47 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
           dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId });
       }
       const current = this.productDataSyncProducts(formatted);
-      const [snapshot] = await manager.query('SELECT payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
+      const [snapshot] = await manager.query('SELECT payload,categories_payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
       const uuidProductId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
       const previous = new Map(
         [...this.productDataSyncProducts(snapshot?.payload ?? [])].filter(([id]) => uuidProductId.test(id)),
       );
-      const pendingEvents: Array<{ post_id: string; event_type: string; payload: Record<string, unknown> | null }> = [];
+      const previousCategories = this.productDataSyncProducts(snapshot?.categories_payload ?? []);
+      const currentCategories = this.productDataSyncProducts(categories as Array<Record<string, unknown> & { id: string }>);
+      const pendingEvents: Array<{ post_id: string; post_type: 'product' | 'category'; event_type: string; payload: Record<string, unknown> | null }> = [];
       for (const [id, product] of current) {
         if (!previous.has(id) || stableDataSyncJson(previous.get(id)) !== stableDataSyncJson(product)) {
-          pendingEvents.push({ post_id: id, event_type: previous.has(id) ? 'updated' : 'created', payload: product });
+          pendingEvents.push({ post_id: id, post_type: 'product', event_type: previous.has(id) ? 'updated' : 'created', payload: product });
         }
       }
       for (const id of previous.keys()) {
-        if (!current.has(id)) pendingEvents.push({ post_id: id, event_type: 'deleted', payload: null });
+        if (!current.has(id)) pendingEvents.push({ post_id: id, post_type: 'product', event_type: 'deleted', payload: null });
+      }
+      for (const [id, category] of currentCategories) {
+        if (!previousCategories.has(id) || stableDataSyncJson(previousCategories.get(id)) !== stableDataSyncJson(category)) {
+          pendingEvents.push({ post_id: id, post_type: 'category', event_type: previousCategories.has(id) ? 'updated' : 'created', payload: category });
+        }
+      }
+      for (const id of previousCategories.keys()) {
+        if (!currentCategories.has(id)) pendingEvents.push({ post_id: id, post_type: 'category', event_type: 'deleted', payload: null });
       }
       for (let start = 0; start < pendingEvents.length; start += 500) {
         await manager.query(`
-          INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload)
-          SELECT $1::uuid, event->>'post_id', event->>'event_type', event->'payload'
+          INSERT INTO public.pos_data_sync_events(store_id,post_id,post_type,event_type,payload)
+          SELECT $1::uuid, event->>'post_id', event->>'post_type', event->>'event_type', event->'payload'
           FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS batch(event, position)
           ORDER BY position
         `, [context.storeId, JSON.stringify(pendingEvents.slice(start, start + 500))]);
       }
-      await manager.query('INSERT INTO public.pos_data_sync_snapshots(store_id,payload) VALUES ($1::uuid,$2::jsonb) ON CONFLICT(store_id) DO UPDATE SET payload=EXCLUDED.payload', [context.storeId,JSON.stringify(formatted)]);
+      await manager.query(`INSERT INTO public.pos_data_sync_snapshots(store_id,payload,categories_payload)
+        VALUES ($1::uuid,$2::jsonb,$3::jsonb)
+        ON CONFLICT(store_id) DO UPDATE SET payload=EXCLUDED.payload,categories_payload=EXCLUDED.categories_payload`,
+      [context.storeId,JSON.stringify(formatted),JSON.stringify(categories)]);
       await manager.query('INSERT INTO public.pos_data_sync_devices(store_id,device_id) VALUES ($1::uuid,$2::uuid) ON CONFLICT DO NOTHING', [context.storeId,context.deviceId]);
       const [device] = await manager.query('SELECT last_sync_version FROM public.pos_data_sync_devices WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId]);
       const rows = await manager.query(`
         SELECT * FROM (
-          SELECT DISTINCT ON(post_id) event_id,event_type,post_id,payload
+          SELECT DISTINCT ON(post_id) event_id,event_type,post_id,post_type,payload
           FROM public.pos_data_sync_events
           WHERE store_id=$1::uuid AND event_id>$2::bigint
             AND post_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
@@ -3685,7 +3715,7 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       const changes = rows.map((row: any) => {
         const version = Number(row.event_id);
         if (!Number.isSafeInteger(version)) throw new ConflictException('Sync version exceeds supported integer range');
-        return { event_version: version, event_type: row.event_type, post_id: String(row.post_id), post_type: 'product', data: row.payload };
+        return { event_version: version, event_type: row.event_type, post_id: String(row.post_id), post_type: row.post_type, data: row.payload };
       });
       const lastVersion = Number(device.last_sync_version);
       if (!Number.isSafeInteger(lastVersion)) throw new ConflictException('Sync version exceeds supported integer range');
@@ -4628,13 +4658,29 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const base = this.presentStoreProduct({ ...variation, id, type: 'variation',
       price: variation.price ?? (salePrice || regularPrice) }, null, taxConfiguration);
     const collection = `/api/v1/stores/${storeId}/products/${parent.id}/variations`;
+    const optionText = (value: unknown): string | null => {
+      const record = this.asRecord(value);
+      if (record) {
+        for (const key of ['option', 'name', 'value', 'slug']) {
+          const resolved = optionText(record[key]);
+          if (resolved) return resolved;
+        }
+        return null;
+      }
+      const text = this.textOrNull(value);
+      return text && text !== '[object Object]' ? text : null;
+    };
     const options = Array.isArray(variation.attributes) ? variation.attributes.map((attribute) =>
-      this.textOrNull(this.asRecord(attribute)?.option ?? this.asRecord(attribute)?.value ?? attribute)).filter(Boolean) : [];
+      optionText(this.asRecord(attribute)?.option ?? this.asRecord(attribute)?.value ?? attribute)).filter(Boolean) : [];
+    const savedName = this.textOrNull(variation.name);
+    const variationName = savedName && !savedName.includes('[object Object]')
+      ? savedName
+      : [parent.name, options.join(' / ') || variation.sku || 'Variation'].filter(Boolean).join(' - ');
     const result: Record<string, unknown> = {
       ...base,
       id,
       type: 'variation',
-      name: variation.name || [parent.name, options.join(' / ') || variation.sku || 'Variation'].filter(Boolean).join(' - '),
+      name: variationName,
       parent_id: String(parent.id),
       price: variation.price == null || variation.price === '' ? salePrice || regularPrice : String(variation.price),
       regular_price: regularPrice,
