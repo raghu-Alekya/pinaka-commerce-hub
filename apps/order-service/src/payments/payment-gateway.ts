@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { logPayrocPayment } from './payment-log';
+import { logPayrocPayment, payrocLogValue } from './payment-log';
 
 /**
  * Kickback follows Pinaka_Payments_Api_Controller::payment_create_callback.
@@ -846,9 +846,22 @@ async function requestPayroc(
   init: RequestInit,
   fetchImpl: FetchLike,
 ): Promise<{ ok: true; status: number; raw: string } | { ok: false; outcome: GatewayOutcome }> {
+  const method = String(init.method || 'GET').toUpperCase();
+  logPayrocPayment('payroc_http_request', {
+    method,
+    url,
+    idempotencyKey: new Headers(init.headers).get('idempotency-key') || undefined,
+    body: payrocLoggedBody(init.body),
+  });
   try {
     const response = await fetchImpl(url, init);
     const raw = await response.text();
+    logPayrocPayment('payroc_http_response', {
+      method,
+      url,
+      httpStatus: response.status,
+      body: payrocLoggedBody(raw),
+    });
     if (response.status >= 400) {
       const parsed = safeJson(raw);
       const record = asRecord(parsed);
@@ -872,8 +885,17 @@ async function requestPayroc(
     }
     return { ok: true, status: response.status, raw };
   } catch (error: unknown) {
-    return { ok: false, outcome: transportFailure(error, 'Payroc payment failed') };
+    const failure = transportFailure(error, 'Payroc payment failed');
+    logPayrocPayment('payroc_http_error', { method, url, message: failure.message, uncertain: failure.uncertain });
+    return { ok: false, outcome: failure };
   }
+}
+
+function payrocLoggedBody(value: unknown): unknown {
+  if (value == null || value === '') return undefined;
+  if (typeof value !== 'string') return payrocLogValue(sanitizeGatewayPayload(value));
+  const parsed = safeJson(value);
+  return payrocLogValue(sanitizeGatewayPayload(parsed ?? (value.length > 8000 ? `${value.slice(0, 8000)}…` : value)));
 }
 
 function readPayrocInstruction(raw: string, httpStatus: number): PayrocInstructionView {
@@ -1063,6 +1085,7 @@ async function payrocToken(apiKey: string, identityUrl: string, fetchImpl: Fetch
   const cached = cache.get(cacheKey);
   if (cached && Date.now() < cached.expiresAt) return cached.token;
   try {
+    logPayrocPayment('payroc_http_request', { method: 'POST', url: identityUrl });
     const response = await fetchImpl(identityUrl, {
       method: 'POST',
       headers: {
@@ -1071,14 +1094,24 @@ async function payrocToken(apiKey: string, identityUrl: string, fetchImpl: Fetch
       },
       signal: AbortSignal.timeout(60_000),
     });
-    const parsed = asRecord(safeJson(await response.text()));
+    const raw = await response.text();
+    const parsed = asRecord(safeJson(raw));
     const token = typeof parsed?.access_token === 'string'
       ? parsed.access_token
       : typeof parsed?.token === 'string' ? parsed.token : '';
+    logPayrocPayment('payroc_http_response', {
+      method: 'POST',
+      url: identityUrl,
+      httpStatus: response.status,
+      tokenReceived: Boolean(token),
+      ...(token ? {} : { body: payrocLoggedBody(raw) }),
+    });
     if (!token) return '';
     cache.set(cacheKey, { token, expiresAt: Date.now() + 3_500_000 });
     return token;
-  } catch {
+  } catch (error: unknown) {
+    const message = error instanceof Error ? error.message : 'Unable to obtain Payroc token';
+    logPayrocPayment('payroc_http_error', { method: 'POST', url: identityUrl, message });
     return '';
   }
 }
