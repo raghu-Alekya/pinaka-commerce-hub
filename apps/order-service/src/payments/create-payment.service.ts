@@ -12,7 +12,7 @@ import { QueryFailedError } from 'typeorm';
 import { OrderStatus } from '../entities/order.entity';
 import { OrderRepository } from '../order.repository';
 import { PaymentGatewayClient } from './payment-gateway.client';
-import { logPayrocPayment, payrocPaymentLogPath } from './payment-log';
+import { logPayrocPayment, payrocLogValue, payrocPaymentLogPath } from './payment-log';
 import {
   isPhpEmpty,
   payrocCardTerminalDeviceId,
@@ -467,26 +467,42 @@ export class CreatePaymentService {
       gatewayResponse,
     });
     await this.collapseDuplicateCardTenders(tender.order.order_id, tender.amount, tender.paymentMethod);
+    const send = <T extends CreatePaymentSuccess | CreatePaymentDecline | CreatePaymentPending>(body: T): T => {
+      logPayrocPayment('pch_payment_response', {
+        orderId: tender.order.order_id,
+        clientOrderId: tender.requestedOrderId,
+        paymentId: attempt.id,
+        localId,
+        response: payrocLogValue(body),
+      });
+      return body;
+    };
     if (approved) {
       const fullyPaid = Math.round(totalPaid * 100) >= Math.round(payable * 100);
       const orderStatus = await this.applyOrderStatus(tender.order, fullyPaid, tender.userId);
-      return this.successBody(tender, attempt.id, transactionId, details, totalPaid, remaining, payable, orderStatus);
+      return send(this.successBody(tender, attempt.id, transactionId, details, totalPaid, remaining, payable, orderStatus));
     }
     if (pending) {
       const message = outcome.kind === 'failed' ? outcome.message : outcome.kind === 'pending' ? outcome.message : 'Payment is in progress';
-      return {
+      return send({
         success: false,
         status: 'pending',
         message,
         payment_id: attempt.id,
         transaction_id: transactionId || null,
         local_id: localId,
-      };
+      });
     }
     if (outcome.kind === 'declined') {
       console.error(`[Payment] ${gateway} declined for order ${tender.order.order_id}: ${outcome.message}`);
-      return declineBody(outcome);
+      return send(declineBody(outcome));
     }
+    logPayrocPayment('pch_payment_response', {
+      orderId: tender.order.order_id,
+      paymentId: attempt.id,
+      localId,
+      response: { success: false, status: 'failed', message: outcome.message },
+    });
     throw new HttpException(outcome.message, outcome.statusCode);
   }
 
