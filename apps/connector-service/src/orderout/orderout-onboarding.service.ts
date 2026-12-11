@@ -320,9 +320,9 @@ export class OrderoutOnboardingService {
       ? await this.getStoreMappingByOrderOutRestaurantId(reference.restaurant_id)
       : await this.getStoreMappingByPosUuid(reference.pos_uuid!);
 
-    if (reference.pos_uuid && mapping.store_id !== reference.pos_uuid) {
-      throw new BadRequestException('OrderOut restaurant id does not match the POS store id in the webhook');
-    }
+    // if (reference.pos_uuid && mapping.store_id !== reference.pos_uuid) {
+    //   throw new BadRequestException('OrderOut restaurant id does not match the POS store id in the webhook');
+    // }
 
     const merchant = await this.getMerchantByStoreId(mapping.store_id);
     if (merchant.merchant_id !== mapping.merchant_id) {
