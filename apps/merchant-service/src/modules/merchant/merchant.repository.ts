@@ -3484,12 +3484,12 @@ private async productDataSyncContext(deviceId: string | undefined, merchantId: s
         AND s.merchant_id::text=$2 AND s.id::text=$3
     `, [deviceId.trim(), merchantId!.trim(), storeId!.trim()]);
     if (!rows.length) throw new NotFoundException('Device has no active mapping for the specified merchant_id and store_id');
-    const uniqueRows = new Map(rows.map(row => [
+    const uniqueRows = new Map<string, { id: string; store_id: string; device_code?: string; legacy_device_code?: string; device_id?: string }>(rows.map((row: { id: string; store_id: string; device_code?: string; legacy_device_code?: string; device_id?: string }) => [
       `${String(row.id)}:${String(row.store_id)}`,
       row,
     ]));
     if (uniqueRows.size > 1) throw new ConflictException('Device has ambiguous store mappings');
-    const row = uniqueRows.values().next().value;
+    const row = uniqueRows.values().next().value!;
     if (actor.role !== 'OWNER') {
       if (actor.storeId !== row.store_id) throw new ForbiddenException('Device does not belong to your store');
       if (actor.deviceId && ![row.id,row.device_code,row.legacy_device_code,row.device_id].filter(value => typeof value === 'string').map(value => value.trim()).includes(actor.deviceId.trim())) throw new ForbiddenException('Device does not match the authenticated session');
@@ -3501,7 +3501,7 @@ private productDataSyncProducts(payload: unknown): Map<string, DataSyncProduct> 
     if (!Array.isArray(payload)) throw new BadRequestException('Store product payload must be a JSON array');
     const products = new Map<string, DataSyncProduct>();
     for (const product of payload) {
-      if (!product || typeof product !== 'object' || !['string', 'number'].includes(typeof product.id) || String(product.id).trim() === '') throw new BadRequestException('Invalid product in store_products payload');
+      if (!product || typeof product !== 'object' || !['string', 'number'].includes(typeof product.id) || String(product.id).trim() === '') throw new BadRequestException('Invalid product in store_product_items sync payload');
       products.set(String(product.id), product);
     }
     return products;
@@ -3522,8 +3522,89 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
         FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]);
       const rawProducts = this.productDataSyncProducts(saved.payload);
       const records = [...rawProducts.values()].filter(product => product.type !== 'variation' && !product.parent_id);
-      const { taxConfiguration, categoriesById } = await this.loadStoreProductTaxContext(context.storeId, records);
-      const pricedProducts = await this.priceStoreProducts(context.storeId, records, taxConfiguration);
+      const [taxConfiguration, categoryRows, tagRows, attributeRows, termRows] = await Promise.all([
+        this.getStoreProductTaxConfiguration(context.storeId),
+        manager.query(`SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,'')) AS value
+          FROM public.store_product_categories WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]),
+        manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_tags
+          WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]),
+        manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_attributes
+          WHERE store_id=$1::uuid`, [context.storeId]),
+        manager.query(`SELECT term.id::text AS id,term.attribute_id::text AS attribute_id,term.name,term.slug
+          FROM public.store_product_attribute_terms term
+          JOIN public.store_product_attributes attribute ON attribute.id=term.attribute_id
+          WHERE attribute.store_id=$1::uuid`, [context.storeId]),
+      ]);
+      const categoriesById = new Map<string, Record<string, unknown>>(categoryRows.map((row: { value: Record<string, unknown> }) => [String(row.value.id), row.value]));
+      const tagsById = new Map<string, Record<string, unknown>>(tagRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const attributesById = new Map<string, Record<string, unknown>>(attributeRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const termsById = new Map<string, Record<string, unknown>>(termRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const termsByAttribute = new Map<string, Array<Record<string, unknown>>>();
+      for (const term of termRows as Array<Record<string, unknown>>) {
+        const key = String(term.attribute_id);
+        const terms = termsByAttribute.get(key) ?? [];
+        terms.push(term);
+        termsByAttribute.set(key, terms);
+      }
+      const findRef = (value: unknown, byId: Map<string, Record<string, unknown>>) => {
+        const item = this.asRecord(value);
+        const id = String(item?.id ?? value ?? '');
+        if (byId.has(id)) return byId.get(id);
+        const slug = String(item?.slug ?? '').trim().toLowerCase();
+        if (slug) {
+          const match = [...byId.values()].find(row => String(row.slug ?? '').trim().toLowerCase() === slug);
+          if (match) return match;
+        }
+        const name = String(item?.name ?? '').trim().toLowerCase();
+        return name ? [...byId.values()].find(row => String(row.name ?? '').trim().toLowerCase() === name) : undefined;
+      };
+      const resolveAttributes = (value: unknown) => (Array.isArray(value) ? value : []).flatMap((entry: unknown) => {
+        const raw = this.asRecord(entry);
+        const attribute = findRef(entry, attributesById);
+        if (!raw || !attribute) return [];
+        const terms = termsByAttribute.get(String(attribute.id)) ?? [];
+        const resolveTerm = (option: unknown) => {
+          const optionId = this.asRecord(option)?.id ?? option;
+          const byId = termsById.get(String(optionId ?? ''));
+          if (byId && String(byId.attribute_id) === String(attribute.id)) return byId;
+          const name = String(this.asRecord(option)?.name ?? option ?? '').trim().toLowerCase();
+          return terms.find((term: Record<string, unknown>) => String(term.name ?? '').trim().toLowerCase() === name);
+        };
+        const selected = (Array.isArray(raw.term_ids) && raw.term_ids.length ? raw.term_ids : Array.isArray(raw.options) ? raw.options : raw.option !== undefined ? [raw.term_id ?? raw.option] : [])
+          .map(resolveTerm).filter(Boolean) as Array<Record<string, unknown>>;
+        return [{ ...raw, id: attribute.id, name: attribute.name,
+          ...(Object.prototype.hasOwnProperty.call(raw, 'slug') ? { slug: attribute.slug } : {}),
+          ...(Object.prototype.hasOwnProperty.call(raw, 'option') ? { option: selected[0]?.name ?? '' } : {}),
+          ...(Object.prototype.hasOwnProperty.call(raw, 'term_id') ? { term_id: selected[0]?.id ?? null } : {}),
+          ...(Array.isArray(raw.options) ? { options: selected.map(term => term.name) } : {}),
+          ...(Array.isArray(raw.term_ids) ? { term_ids: selected.map(term => term.id) } : {}) }];
+      });
+      const resolveTaxonomies = (product: Record<string, unknown>) => {
+        const categories = (Array.isArray(product.categories) ? product.categories : []).flatMap((entry: unknown) => {
+          const category = findRef(entry, categoriesById);
+          return category ? [{ id: category.id, name: category.name, slug: category.slug }] : [];
+        });
+        const directCategory = findRef({ id: product.categoryId, name: product.categoryName }, categoriesById);
+        if (!categories.length && directCategory) {
+          categories.push({ id: directCategory.id, name: directCategory.name, slug: directCategory.slug });
+        }
+        return { ...product,
+          ...(Object.prototype.hasOwnProperty.call(product, 'categoryId')
+            ? { categoryId: directCategory?.id ?? categories[0]?.id ?? null } : {}),
+          ...(Object.prototype.hasOwnProperty.call(product, 'categoryName')
+            ? { categoryName: directCategory?.name ?? categories[0]?.name ?? null } : {}),
+          categories,
+          tags: Array.isArray(product.tags) ? product.tags.flatMap((entry: unknown) => {
+            const tag = findRef(entry, tagsById);
+            return tag ? [{ ...(this.asRecord(entry) ?? {}), id: tag.id, name: tag.name, slug: tag.slug }] : [];
+          }) : product.tags,
+          attributes: Array.isArray(product.attributes) ? resolveAttributes(product.attributes) : product.attributes,
+          default_attributes: Array.isArray(product.default_attributes) ? resolveAttributes(product.default_attributes) : product.default_attributes,
+        };
+      };
+      const pricedProducts = await this.priceStoreProducts(
+        context.storeId, records.map(resolveTaxonomies), taxConfiguration,
+      );
       const variableIds = pricedProducts.filter(({ product }) => product.type === 'variable')
         .map(({ product }) => String(product.id));
       const childRows: Array<Record<string, unknown>> = variableIds.length
@@ -3559,7 +3640,8 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
                   price: String(child.sale_price ?? child.regular_price ?? ''),
                   date_modified: child.updated_at } : {}),
               };
-              return [this.presentStoreVariation(context.storeId, product, variation, taxConfiguration)];
+              const localVariation = resolveTaxonomies(variation);
+              return [this.presentStoreVariation(context.storeId, product, localVariation, taxConfiguration)];
             });
         }
         formatted.push({ ...response, base_price: basePrice, effective_price: result.price,
@@ -3567,14 +3649,26 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       }
       const current = this.productDataSyncProducts(formatted);
       const [snapshot] = await manager.query('SELECT payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
-      const previous = this.productDataSyncProducts(snapshot?.payload ?? []);
+      const uuidProductId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const previous = new Map(
+        [...this.productDataSyncProducts(snapshot?.payload ?? [])].filter(([id]) => uuidProductId.test(id)),
+      );
+      const pendingEvents: Array<{ post_id: string; event_type: string; payload: Record<string, unknown> | null }> = [];
       for (const [id, product] of current) {
         if (!previous.has(id) || stableDataSyncJson(previous.get(id)) !== stableDataSyncJson(product)) {
-          await manager.query('INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload) VALUES ($1::uuid,$2,$3,$4::jsonb)', [context.storeId,id,previous.has(id) ? 'updated' : 'created',JSON.stringify(product)]);
+          pendingEvents.push({ post_id: id, event_type: previous.has(id) ? 'updated' : 'created', payload: product });
         }
       }
       for (const id of previous.keys()) {
-        if (!current.has(id)) await manager.query("INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload) VALUES ($1::uuid,$2,'deleted',NULL)", [context.storeId,id]);
+        if (!current.has(id)) pendingEvents.push({ post_id: id, event_type: 'deleted', payload: null });
+      }
+      for (let start = 0; start < pendingEvents.length; start += 500) {
+        await manager.query(`
+          INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload)
+          SELECT $1::uuid, event->>'post_id', event->>'event_type', event->'payload'
+          FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS batch(event, position)
+          ORDER BY position
+        `, [context.storeId, JSON.stringify(pendingEvents.slice(start, start + 500))]);
       }
       await manager.query('INSERT INTO public.pos_data_sync_snapshots(store_id,payload) VALUES ($1::uuid,$2::jsonb) ON CONFLICT(store_id) DO UPDATE SET payload=EXCLUDED.payload', [context.storeId,JSON.stringify(formatted)]);
       await manager.query('INSERT INTO public.pos_data_sync_devices(store_id,device_id) VALUES ($1::uuid,$2::uuid) ON CONFLICT DO NOTHING', [context.storeId,context.deviceId]);
@@ -3582,15 +3676,16 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       const rows = await manager.query(`
         SELECT * FROM (
           SELECT DISTINCT ON(post_id) event_id,event_type,post_id,payload
-          FROM public.pos_data_sync_events WHERE store_id=$1::uuid AND event_id>$2::bigint
+          FROM public.pos_data_sync_events
+          WHERE store_id=$1::uuid AND event_id>$2::bigint
+            AND post_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           ORDER BY post_id,event_id DESC
         ) latest ORDER BY event_id
       `, [context.storeId,device.last_sync_version]);
       const changes = rows.map((row: any) => {
         const version = Number(row.event_id);
         if (!Number.isSafeInteger(version)) throw new ConflictException('Sync version exceeds supported integer range');
-        const numericId = Number(row.post_id);
-        return { event_version: version, event_type: row.event_type, post_id: Number.isSafeInteger(numericId) ? numericId : row.post_id, post_type: 'product', data: row.payload };
+        return { event_version: version, event_type: row.event_type, post_id: String(row.post_id), post_type: 'product', data: row.payload };
       });
       const lastVersion = Number(device.last_sync_version);
       if (!Number.isSafeInteger(lastVersion)) throw new ConflictException('Sync version exceeds supported integer range');
