@@ -360,6 +360,9 @@ export function interpretKickback(raw: string): GatewayOutcome {
 const PAYROC_INSTRUCTION_PENDING = new Set(['inprogress', 'in_progress', 'pending', 'processing', 'sent', 'received']);
 const PAYROC_INSTRUCTION_DONE = new Set(['completed', 'complete', 'success', 'successful']);
 const PAYROC_INSTRUCTION_STOP = new Set(['failure', 'failed', 'canceled', 'cancelled', 'declined', 'error']);
+/** The terminal can take about a minute. Poll that window instead of returning after a few immediate reads. */
+const PAYROC_DEVICE_POLL_LIMIT = 30;
+const PAYROC_DEVICE_POLL_INTERVAL_MS = 2_000;
 
 /** Stable Payroc Idempotency-Key for one payment attempt. Payroc accepts only UUID v4. */
 export function payrocIdempotencyKey(seed: string): string {
@@ -582,7 +585,7 @@ export async function chargePayroc(
   input: PayrocChargeInput,
   fetchImpl: FetchLike,
   cache: PayrocTokenCache = payrocTokens,
-  options?: { maxPolls?: number },
+  options?: { maxPolls?: number; pollIntervalMs?: number },
 ): Promise<GatewayOutcome> {
   const endpoints = payrocCallEndpoints(input.identityUrl, input.apiOrigin);
   if (!endpoints) {
@@ -617,7 +620,16 @@ export async function chargePayroc(
     gateway_submitted: false,
   };
   if (input.instructionId) {
-    return finishPayrocInstruction(input.instructionId, token, endpoints.apiOrigin, fetchImpl, context, options?.maxPolls ?? 4);
+    return finishPayrocInstruction(
+      input.instructionId,
+      token,
+      endpoints.apiOrigin,
+      fetchImpl,
+      context,
+      options?.maxPolls ?? PAYROC_DEVICE_POLL_LIMIT,
+      undefined,
+      options?.pollIntervalMs ?? PAYROC_DEVICE_POLL_INTERVAL_MS,
+    );
   }
   const paymentUrl = `${endpoints.apiOrigin}/v1/devices/${encodeURIComponent(input.deviceId)}/payment-instructions`;
   logPayrocPayment('payroc_request', {
@@ -656,7 +668,7 @@ export async function chargePayroc(
     ...submittedContext,
     instruction: instruction.body,
     paymentInstructionId: instruction.id,
-  }, options?.maxPolls ?? 4, instruction);
+  }, options?.maxPolls ?? PAYROC_DEVICE_POLL_LIMIT, instruction, options?.pollIntervalMs ?? PAYROC_DEVICE_POLL_INTERVAL_MS);
 }
 
 /** Read an instruction that was already submitted. This does not create a charge. */
@@ -689,7 +701,7 @@ export async function continuePayroc(
     provider: 'payroc',
     gateway_submitted: true,
     paymentInstructionId: input.instructionId,
-  }, 1);
+  }, PAYROC_DEVICE_POLL_LIMIT, undefined, PAYROC_DEVICE_POLL_INTERVAL_MS);
 }
 
 function payrocCallEndpoints(identityUrl: string, apiOrigin: string): { identityUrl: string; apiOrigin: string } | null {
@@ -716,11 +728,13 @@ async function finishPayrocInstruction(
   context: PayrocContext,
   maxPolls: number,
   initial?: PayrocInstructionView,
+  pollIntervalMs = PAYROC_DEVICE_POLL_INTERVAL_MS,
 ): Promise<GatewayOutcome> {
   let current = initial;
   let fetches = 0;
   const limit = Math.max(1, maxPolls);
   while (instructionNeedsPayment(current, apiOrigin) && fetches < limit && instructionId) {
+    if (fetches > 0) await pause(pollIntervalMs);
     fetches += 1;
     const loaded = await requestPayroc(
       `${apiOrigin}/v1/payment-instructions/${encodeURIComponent(instructionId)}`,
@@ -748,7 +762,7 @@ async function finishPayrocInstruction(
     current = readPayrocInstruction(loaded.raw, loaded.status);
     if (!current.id) current = { ...current, id: instructionId };
   }
-  if (!current || current.type === 'pending' || (current.type === 'completed' && !payrocPaymentTarget(current.body, apiOrigin))) {
+  if (!current || current.type === 'pending') {
     return attachPayrocContext({
       kind: 'pending',
       transactionId: current?.id || instructionId,
@@ -791,6 +805,11 @@ async function finishPayrocInstruction(
   const outcome = await readPayrocPayment(target.id, token, onSelectedHost, fetchImpl, withInstruction);
   if (!paymentNotFound(outcome) || target.url === onSelectedHost) return outcome;
   return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
+}
+
+function pause(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function paymentNotFound(outcome: GatewayOutcome): boolean {
