@@ -4351,7 +4351,13 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
   }> {
     const [rows, taxConfiguration] = await Promise.all([
       this.dataSource.query(
-        `SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,''),'parent',COALESCE(parent::text,'0')) AS category
+        `SELECT (CASE WHEN jsonb_typeof(payload) = 'object' THEN payload ELSE '{}'::jsonb END)
+                  || jsonb_build_object(
+                       'id',id::text,
+                       'name',name,
+                       'slug',COALESCE(slug,''),
+                       'parent',COALESCE(parent::text,'0')
+                     ) AS category
          FROM public.store_product_categories
          WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
          ORDER BY created_at,id`,
