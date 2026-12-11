@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { logPayrocPayment, payrocLogValue } from './payment-log';
+import { logPayrocPayment } from './payment-log';
 
 /**
  * Kickback follows Pinaka_Payments_Api_Controller::payment_create_callback.
@@ -360,9 +360,6 @@ export function interpretKickback(raw: string): GatewayOutcome {
 const PAYROC_INSTRUCTION_PENDING = new Set(['inprogress', 'in_progress', 'pending', 'processing', 'sent', 'received']);
 const PAYROC_INSTRUCTION_DONE = new Set(['completed', 'complete', 'success', 'successful']);
 const PAYROC_INSTRUCTION_STOP = new Set(['failure', 'failed', 'canceled', 'cancelled', 'declined', 'error']);
-/** The terminal can take about a minute. Poll that window instead of returning after a few immediate reads. */
-const PAYROC_DEVICE_POLL_LIMIT = 30;
-const PAYROC_DEVICE_POLL_INTERVAL_MS = 2_000;
 
 /** Stable Payroc Idempotency-Key for one payment attempt. Payroc accepts only UUID v4. */
 export function payrocIdempotencyKey(seed: string): string {
@@ -577,15 +574,13 @@ export interface PayrocChargeInput {
 }
 
 /**
- * Card-present sale: POST the instruction, poll until it leaves inProgress,
- * then read the payment. A timeout does not submit another instruction.
- * The same Idempotency-Key resumes the original instruction.
+ * Card-present sale: POST the instruction. Read it once when that answer is still
+ * in progress. Read the payment only after Payroc says the instruction is completed.
  */
 export async function chargePayroc(
   input: PayrocChargeInput,
   fetchImpl: FetchLike,
   cache: PayrocTokenCache = payrocTokens,
-  options?: { maxPolls?: number; pollIntervalMs?: number },
 ): Promise<GatewayOutcome> {
   const endpoints = payrocCallEndpoints(input.identityUrl, input.apiOrigin);
   if (!endpoints) {
@@ -620,16 +615,7 @@ export async function chargePayroc(
     gateway_submitted: false,
   };
   if (input.instructionId) {
-    return finishPayrocInstruction(
-      input.instructionId,
-      token,
-      endpoints.apiOrigin,
-      fetchImpl,
-      context,
-      options?.maxPolls ?? PAYROC_DEVICE_POLL_LIMIT,
-      undefined,
-      options?.pollIntervalMs ?? PAYROC_DEVICE_POLL_INTERVAL_MS,
-    );
+    return finishPayrocInstruction(input.instructionId, token, endpoints.apiOrigin, fetchImpl, context);
   }
   const paymentUrl = `${endpoints.apiOrigin}/v1/devices/${encodeURIComponent(input.deviceId)}/payment-instructions`;
   logPayrocPayment('payroc_request', {
@@ -668,7 +654,7 @@ export async function chargePayroc(
     ...submittedContext,
     instruction: instruction.body,
     paymentInstructionId: instruction.id,
-  }, options?.maxPolls ?? PAYROC_DEVICE_POLL_LIMIT, instruction, options?.pollIntervalMs ?? PAYROC_DEVICE_POLL_INTERVAL_MS);
+  }, instruction);
 }
 
 /** Read an instruction that was already submitted. This does not create a charge. */
@@ -701,7 +687,7 @@ export async function continuePayroc(
     provider: 'payroc',
     gateway_submitted: true,
     paymentInstructionId: input.instructionId,
-  }, PAYROC_DEVICE_POLL_LIMIT, undefined, PAYROC_DEVICE_POLL_INTERVAL_MS);
+  });
 }
 
 function payrocCallEndpoints(identityUrl: string, apiOrigin: string): { identityUrl: string; apiOrigin: string } | null {
@@ -726,16 +712,12 @@ async function finishPayrocInstruction(
   apiOrigin: string,
   fetchImpl: FetchLike,
   context: PayrocContext,
-  maxPolls: number,
   initial?: PayrocInstructionView,
-  pollIntervalMs = PAYROC_DEVICE_POLL_INTERVAL_MS,
 ): Promise<GatewayOutcome> {
   let current = initial;
-  let fetches = 0;
-  const limit = Math.max(1, maxPolls);
-  while (instructionNeedsPayment(current, apiOrigin) && fetches < limit && instructionId) {
-    if (fetches > 0) await pause(pollIntervalMs);
-    fetches += 1;
+  // The create call often answers inProgress. Read the instruction once.
+  // Do not poll again unless a later, explicit request asks for this instruction.
+  if ((!current || current.type === 'pending') && instructionId) {
     const loaded = await requestPayroc(
       `${apiOrigin}/v1/payment-instructions/${encodeURIComponent(instructionId)}`,
       {
@@ -807,11 +789,6 @@ async function finishPayrocInstruction(
   return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
 }
 
-function pause(ms: number): Promise<void> {
-  if (ms <= 0) return Promise.resolve();
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 function paymentNotFound(outcome: GatewayOutcome): boolean {
   if (outcome.kind !== 'declined') return false;
   const record = asRecord(outcome.response);
@@ -846,22 +823,9 @@ async function requestPayroc(
   init: RequestInit,
   fetchImpl: FetchLike,
 ): Promise<{ ok: true; status: number; raw: string } | { ok: false; outcome: GatewayOutcome }> {
-  const method = String(init.method || 'GET').toUpperCase();
-  logPayrocPayment('payroc_http_request', {
-    method,
-    url,
-    idempotencyKey: new Headers(init.headers).get('idempotency-key') || undefined,
-    body: payrocLoggedBody(init.body),
-  });
   try {
     const response = await fetchImpl(url, init);
     const raw = await response.text();
-    logPayrocPayment('payroc_http_response', {
-      method,
-      url,
-      httpStatus: response.status,
-      body: payrocLoggedBody(raw),
-    });
     if (response.status >= 400) {
       const parsed = safeJson(raw);
       const record = asRecord(parsed);
@@ -885,17 +849,8 @@ async function requestPayroc(
     }
     return { ok: true, status: response.status, raw };
   } catch (error: unknown) {
-    const failure = transportFailure(error, 'Payroc payment failed');
-    logPayrocPayment('payroc_http_error', { method, url, message: failure.message, uncertain: failure.uncertain });
-    return { ok: false, outcome: failure };
+    return { ok: false, outcome: transportFailure(error, 'Payroc payment failed') };
   }
-}
-
-function payrocLoggedBody(value: unknown): unknown {
-  if (value == null || value === '') return undefined;
-  if (typeof value !== 'string') return payrocLogValue(sanitizeGatewayPayload(value));
-  const parsed = safeJson(value);
-  return payrocLogValue(sanitizeGatewayPayload(parsed ?? (value.length > 8000 ? `${value.slice(0, 8000)}…` : value)));
 }
 
 function readPayrocInstruction(raw: string, httpStatus: number): PayrocInstructionView {
@@ -933,11 +888,6 @@ function attachPayrocContext(outcome: GatewayOutcome, context: PayrocContext): G
   if (outcome.kind === 'pending') return { ...outcome, details };
   if (outcome.kind === 'declined') return { ...outcome, details };
   return { ...outcome, details };
-}
-
-function instructionNeedsPayment(view: PayrocInstructionView | undefined, apiOrigin: string): boolean {
-  if (!view || view.type === 'pending') return true;
-  return view.type === 'completed' && !payrocPaymentTarget(view.body, apiOrigin);
 }
 
 /** Payment id from a completed instruction. Payroc returns it as link.rel = payment. */
@@ -1085,7 +1035,6 @@ async function payrocToken(apiKey: string, identityUrl: string, fetchImpl: Fetch
   const cached = cache.get(cacheKey);
   if (cached && Date.now() < cached.expiresAt) return cached.token;
   try {
-    logPayrocPayment('payroc_http_request', { method: 'POST', url: identityUrl });
     const response = await fetchImpl(identityUrl, {
       method: 'POST',
       headers: {
@@ -1094,24 +1043,14 @@ async function payrocToken(apiKey: string, identityUrl: string, fetchImpl: Fetch
       },
       signal: AbortSignal.timeout(60_000),
     });
-    const raw = await response.text();
-    const parsed = asRecord(safeJson(raw));
+    const parsed = asRecord(safeJson(await response.text()));
     const token = typeof parsed?.access_token === 'string'
       ? parsed.access_token
       : typeof parsed?.token === 'string' ? parsed.token : '';
-    logPayrocPayment('payroc_http_response', {
-      method: 'POST',
-      url: identityUrl,
-      httpStatus: response.status,
-      tokenReceived: Boolean(token),
-      ...(token ? {} : { body: payrocLoggedBody(raw) }),
-    });
     if (!token) return '';
     cache.set(cacheKey, { token, expiresAt: Date.now() + 3_500_000 });
     return token;
-  } catch (error: unknown) {
-    const message = error instanceof Error ? error.message : 'Unable to obtain Payroc token';
-    logPayrocPayment('payroc_http_error', { method: 'POST', url: identityUrl, message });
+  } catch {
     return '';
   }
 }

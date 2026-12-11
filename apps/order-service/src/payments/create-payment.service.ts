@@ -12,7 +12,7 @@ import { QueryFailedError } from 'typeorm';
 import { OrderStatus } from '../entities/order.entity';
 import { OrderRepository } from '../order.repository';
 import { PaymentGatewayClient } from './payment-gateway.client';
-import { logPayrocPayment, payrocLogValue, payrocPaymentLogPath } from './payment-log';
+import { logPayrocPayment, payrocPaymentLogPath } from './payment-log';
 import {
   isPhpEmpty,
   payrocCardTerminalDeviceId,
@@ -192,8 +192,7 @@ export class CreatePaymentService {
     // The order save writes a second card row titled POS-CARD. Reuse that row,
     // or the row already charged for this amount, instead of inserting another.
     let attempt = existing.find((row) => row.local_id === localId)
-      ?? adoptableCardPayment(existing, tender.amount, tender.paymentMethod)
-      ?? pendingCardInstruction(existing, tender.amount, tender.paymentMethod);
+      ?? adoptableCardPayment(existing, tender.amount, tender.paymentMethod);
     const capturedBefore = paidTotal(existing.filter((row) => row.id !== attempt?.id));
     if (attempt && countsAsCaptured(attempt) && hasGatewayResult(attempt)) {
       await this.collapseDuplicateCardTenders(tender.order.order_id, tender.amount, tender.paymentMethod);
@@ -468,45 +467,26 @@ export class CreatePaymentService {
       gatewayResponse,
     });
     await this.collapseDuplicateCardTenders(tender.order.order_id, tender.amount, tender.paymentMethod);
-    const deliver = <T extends CreatePaymentSuccess | CreatePaymentDecline | CreatePaymentPending>(body: T): T => {
-      logPayrocPayment('pch_payment_response', {
-        orderId: tender.order.order_id,
-        clientOrderId: tender.requestedOrderId,
-        paymentId: attempt.id,
-        localId,
-        payrocOutcome: outcome.kind,
-        response: payrocLogValue(body),
-      });
-      return body;
-    };
     if (approved) {
       const fullyPaid = Math.round(totalPaid * 100) >= Math.round(payable * 100);
       const orderStatus = await this.applyOrderStatus(tender.order, fullyPaid, tender.userId);
-      return deliver(this.successBody(tender, attempt.id, transactionId, details, totalPaid, remaining, payable, orderStatus));
+      return this.successBody(tender, attempt.id, transactionId, details, totalPaid, remaining, payable, orderStatus);
     }
     if (pending) {
       const message = outcome.kind === 'failed' ? outcome.message : outcome.kind === 'pending' ? outcome.message : 'Payment is in progress';
-      return deliver({
+      return {
         success: false,
         status: 'pending',
         message,
         payment_id: attempt.id,
         transaction_id: transactionId || null,
         local_id: localId,
-      });
+      };
     }
     if (outcome.kind === 'declined') {
       console.error(`[Payment] ${gateway} declined for order ${tender.order.order_id}: ${outcome.message}`);
-      return deliver(declineBody(outcome));
+      return declineBody(outcome);
     }
-    logPayrocPayment('pch_payment_response', {
-      orderId: tender.order.order_id,
-      clientOrderId: tender.requestedOrderId,
-      paymentId: attempt.id,
-      localId,
-      payrocOutcome: outcome.kind,
-      response: { success: false, status: 'failed', message: outcome.message },
-    });
     throw new HttpException(outcome.message, outcome.statusCode);
   }
 
@@ -1142,20 +1122,6 @@ function hasGatewayResult(row: PaymentRow): boolean {
  * row sitting next to that shell. A finished attempt with its own local id
  * is left alone so a later attempt can insert its own row.
  */
-/** A card prompt that already reached Payroc must be resumed, not charged again. */
-function pendingCardInstruction(rows: PaymentRow[], amount: number, method: string): PaymentRow | undefined {
-  const family = tenderFamily(method);
-  const pending = rows.filter((row) => (
-    tenderFamily(row.payment_method) === family
-    && family !== null
-    && !row.is_void
-    && String(row.status || '').trim().toLowerCase() === 'pending'
-    && sameMoney(row.amount, amount)
-    && gatewayAlreadySubmitted(row)
-  ));
-  return pending.length === 1 ? pending[0] : undefined;
-}
-
 function adoptableCardPayment(rows: PaymentRow[], amount: number, method: string): PaymentRow | undefined {
   const family = tenderFamily(method);
   const cards = rows.filter((row) => tenderFamily(row.payment_method) === family && family !== null && !row.is_void && sameMoney(row.amount, amount));
