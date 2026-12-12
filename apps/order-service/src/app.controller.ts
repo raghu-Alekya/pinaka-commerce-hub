@@ -218,6 +218,11 @@ export class AppController {
     }
 
     await this.orderRepository.saveOrderOutPayload(result.order.id, original);
+    await this.notifyOrderOutCreated({
+      order_id: result.order.id,
+      merchant_id: result.order.merchantId,
+      store_id: result.order.storeId,
+    });
     const request = storedOrderRequest(result.order.requestPayload || posOrder, result.storeOrder);
     await this.websiteSync.syncCreatedOrder({
       orderId: result.order.id,
@@ -248,6 +253,46 @@ export class AppController {
       && timingSafeEqual(expectedBuffer, receivedBuffer);
     if (!matches) throw new UnauthorizedException('OrderOut ingest key was rejected');
   }
+
+  private async notifyOrderOutCreated(order: {
+      order_id: string;
+      merchant_id?: string | null;
+      store_id: string;
+    }): Promise<void> {
+      const key = process.env.NOTIFICATION_INTERNAL_KEY?.trim();
+      if (!key) {
+        console.error('[order-notification] NOTIFICATION_INTERNAL_KEY is not set');
+        return;
+      }
+      const base = (process.env.NOTIFICATION_SERVICE_URL || 'http://127.0.0.1:3008').replace(/\/$/, '');
+      try {
+        const response = await fetch(`${base}/api/v1/notifications/orders`, {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'x-notification-key': key,
+          },
+          body: JSON.stringify({
+            event: 'order.created',
+            order_id: order.order_id,
+            merchant_id: String(order.merchant_id || '').trim(),
+            store_id: order.store_id,
+            source: 'orderout',
+            timestamp: new Date().toISOString(),
+          }),
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!response.ok) {
+          const body = await response.text();
+          console.error(`[order-notification] publish failed status=${response.status} body=${body}`);
+          return;
+        }
+        console.log(`[order-notification] published order=${order.order_id} store=${order.store_id}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error(`[order-notification] publish failed: ${message}`);
+      }
+    }
 
   // --- 2. Get All Orders for Store ---
   @Get()
