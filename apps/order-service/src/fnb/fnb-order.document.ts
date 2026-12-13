@@ -142,7 +142,7 @@ export interface FnbKot {
 
 export interface FnbRevision {
   revision: number;
-  action: 'create_parent' |  'update_parent' | 'create_kot' | 'update_kot'  | 'update_kot_status' | 'serve_kot_item';
+  action: 'create_parent' |  'update_parent' | 'create_kot' | 'update_kot'  | 'update_kot_status' | 'serve_kot_item' | 'complete_parent' | 'cancel_parent';
   kot_id: string | null;
   at: string;
   actor: string | null;

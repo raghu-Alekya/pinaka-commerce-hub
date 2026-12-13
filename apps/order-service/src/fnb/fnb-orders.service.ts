@@ -21,6 +21,7 @@ import {
   readTipAmount,
 } from './fnb-adjust';
 import { ApplyFnbCouponDto, AddFnbDiscountDto, AddFnbTipDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
+import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
 import { FnbValidationError, type FnbKot, type FnbOrderDocument, type FnbOrderType } from './fnb-order.document';
 import { FnbOrderRepository } from './fnb-order.repository';
 import { normalizeFnbCreateOrder, normalizeFnbKot, normalizeFnbKotStatus } from './fnb-order.normalize';
@@ -740,6 +741,90 @@ export class FnbOrdersService {
       revision: updated.document.revisions.length,
       summary: updated.document.summary,
     };
+  }
+
+  async cancelParent(storeId: string, orderId: string, body: CompleteFnbOrderDto) {
+    const flag = body.flag_type?.trim();
+    const mode = flag === 'cancel_parent_order'
+      ? 'parent'
+      : flag === 'cancel_takeaway_order'
+        ? 'takeaway'
+        : flag === 'cancel_completed_order'
+          ? 'completed'
+          : null;
+    if (!mode) {
+      throw new BadRequestException('flag_type must be cancel_parent_order, cancel_takeaway_order, or cancel_completed_order');
+    }
+    const parentId = body.parent_order_id ?? body.order_id;
+    if (parentId && parentId !== orderId) {
+      throw new BadRequestException('parent_order_id does not match the order in the URL');
+    }
+    try {
+      const updated = await this.fnbOrders.cancelParent({
+        storeId,
+        orderId,
+        expectedRevision: body.revision,
+        mode,
+        actor: body.captain_id,
+        zoneId: body.zone_id,
+      });
+      if (!updated) throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      return {
+        success: true,
+        message: 'Order cancelled.',
+        order_id: updated.orderId,
+        order_number: updated.orderNumber,
+        status: updated.status,
+        order_status: updated.orderStatus,
+        payment_status: updated.paymentStatus,
+        revision: updated.document.revisions.length,
+        summary: updated.document.summary,
+      };
+    } catch (error) {
+      const code = error instanceof QueryFailedError
+        ? (error.driverError as { code?: string } | undefined)?.code
+        : undefined;
+      if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      throw error;
+    }
+  }
+
+  async completeParent(storeId: string, orderId: string, body: CompleteFnbOrderDto) {
+    const flag = body.flag_type?.trim();
+    if (flag !== 'complete_parent_order' && flag !== 'complete_takeaway_order') {
+      throw new BadRequestException('flag_type must be complete_parent_order or complete_takeaway_order');
+    }
+    const parentId = body.parent_order_id ?? body.order_id;
+    if (parentId && parentId !== orderId) {
+      throw new BadRequestException('parent_order_id does not match the order in the URL');
+    }
+    try {
+      const updated = await this.fnbOrders.completeParent({
+        storeId,
+        orderId,
+        expectedRevision: body.revision,
+        actor: body.captain_id,
+        zoneId: body.zone_id,
+      });
+      if (!updated) throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      return {
+        success: true,
+        message: 'All KOTs have been completed.',
+        order_id: updated.orderId,
+        order_number: updated.orderNumber,
+        status: updated.status,
+        order_status: updated.orderStatus,
+        payment_status: updated.paymentStatus,
+        revision: updated.document.revisions.length,
+        summary: updated.document.summary,
+      };
+    } catch (error) {
+      const code = error instanceof QueryFailedError
+        ? (error.driverError as { code?: string } | undefined)?.code
+        : undefined;
+      if (code === '22P02') throw new NotFoundException(`F&B order '${orderId}' was not found`);
+      throw error;
+    }
   }
 
   async applyCoupon(storeId: string, orderId: string, body: ApplyFnbCouponDto) {
