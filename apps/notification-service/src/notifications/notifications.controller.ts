@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Headers, HttpCode, Post, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Headers, HttpCode, Inject, Post, Req, UnauthorizedException } from '@nestjs/common';
 import { timingSafeEqual } from 'node:crypto';
 import type { Request } from 'express';
 import { NotificationDispatcher } from './notification.dispatcher';
@@ -6,7 +6,10 @@ import { assertOrderCreatedNotification, type OrderCreatedNotification } from '.
 
 @Controller('api/v1/notifications')
 export class NotificationsController {
-  constructor(private readonly dispatcher: NotificationDispatcher) {}
+  constructor(
+    @Inject(NotificationDispatcher)
+    private readonly dispatcher: NotificationDispatcher,
+  ) {}
 
   @Post('orders')
   @HttpCode(200)
