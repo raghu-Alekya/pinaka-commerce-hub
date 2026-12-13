@@ -193,6 +193,10 @@ function readOrderType(source: Record<string, unknown>): FnbOrderType {
   const createdVia = readText(source.created_via ?? source.createdVia)?.toLowerCase();
   if (createdVia === 'takeaway') return 'takeaway';
   if (createdVia === 'online') return 'online';
+  const flag = readText(source.flag_type ?? source.flagType)?.toLowerCase();
+  if (flag === 'parent_takeaway_order') return 'takeaway';
+  if (flag === 'parent_online_order') return 'online';
+  if (flag === 'parent_order') return 'dine_in';
   return 'dine_in';
 }
 

@@ -58,11 +58,36 @@ export class AddFnbTipDto extends FnbOrderIdRevisionDto {
 }
 
 export class ApplyFnbCouponDto {
+  @IsOptional()
+  @IsString()
+  flag_type?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => asText(value))
+  @IsString()
+  order_id?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => asText(value))
+  @IsString()
+  zone_id?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => asText(value))
+  @IsString()
+  restaurant_id?: string;
+
+  @IsOptional()
+  @Transform(({ value }) => asText(value))
+  @IsString()
+  captain_id?: string;
+
   @Type(() => Number)
   @IsInt({ message: 'revision is required' })
   @Min(1, { message: 'revision is required' })
   revision!: number;
 
+  @IsOptional()
   @IsArray()
-  coupon_lines!: unknown[];
+  coupon_lines?: unknown[];
 }

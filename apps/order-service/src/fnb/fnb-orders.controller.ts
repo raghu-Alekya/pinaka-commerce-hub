@@ -25,6 +25,7 @@ import { UpdateFnbKotStatusDto } from './dto/update-fnb-kot-status.dto';
 import { CancelFnbKotDto } from './dto/cancel-fnb-kot.dto';
 import { ServeFnbKotItemsDto } from './dto/serve-fnb-kot-items.dto';
 import { AddFnbDiscountDto, AddFnbTipDto, ApplyFnbCouponDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
+import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
 
 @Controller(['api/v1/fnb', 'connector/api/v1/fnb'])
 export class FnbOrdersController {
@@ -401,6 +402,21 @@ export class FnbOrdersController {
     return this.fnbOrders.removeTip(this.authorizedStore(authorization, storeHeader, merchantHeader), body);
   }
 
+  @Post('orders/:orderId')
+  @HttpCode(HttpStatus.OK)
+  async completeOrder(
+    @Param('orderId') orderId: string,
+    @Body() body: CompleteFnbOrderDto,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    const storeId = this.authorizedStore(authorization, storeHeader, merchantHeader);
+    const flag = body.flag_type?.trim() ?? '';
+    if (flag.startsWith('cancel_')) return this.fnbOrders.cancelParent(storeId, orderId.trim(), body);
+    return this.fnbOrders.completeParent(storeId, orderId.trim(), body);
+  }
+
   @Put('orders/:orderId')
   async applyCoupon(
     @Param('orderId') orderId: string,
@@ -409,11 +425,12 @@ export class FnbOrdersController {
     @Headers('x-store-id') storeHeader?: string,
     @Headers('x-merchant-id') merchantHeader?: string,
   ) {
-    return this.fnbOrders.applyCoupon(
-      this.authorizedStore(authorization, storeHeader, merchantHeader),
-      orderId.trim(),
-      body,
-    );
+    const storeId = this.authorizedStore(authorization, storeHeader, merchantHeader);
+    const id = orderId.trim();
+    const flag = body.flag_type?.trim() ?? '';
+    if (flag.startsWith('cancel_')) return this.fnbOrders.cancelParent(storeId, id, body);
+    if (flag.startsWith('complete_')) return this.fnbOrders.completeParent(storeId, id, body);
+    return this.fnbOrders.applyCoupon(storeId, id, body);
   }
 
   @Get('kitchen/orders')

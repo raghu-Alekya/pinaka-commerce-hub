@@ -3,6 +3,8 @@ import test from 'node:test';
 import { FnbValidationError, type FnbOrderDocument } from './fnb-order.document';
 import {
   assertFnbCouponApplicable,
+  fnbParentCancelBlocker,
+  fnbParentCompleteBlocker,
   readMerchantDiscountInput,
   readServiceChargePercentage,
   type FnbStoredCoupon,
@@ -77,6 +79,24 @@ test('an expired, too-small, or sale-item coupon is rejected', () => {
     }),
     (error: unknown) => error instanceof FnbValidationError && /sale items/i.test(error.message),
   );
+});
+
+test('a parent completes only when every ticket is completed or cancelled', () => {
+  const order = document();
+  order.kots[0].status = 'served';
+  assert.equal(fnbParentCompleteBlocker(order), 'Cannot complete parent order. All KOT Orders not completed');
+  order.kots[0].status = 'completed';
+  assert.equal(fnbParentCompleteBlocker(order), null);
+  order.kots.push({ ...order.kots[0], kot_id: 'kot-2', status: 'cancelled' });
+  assert.equal(fnbParentCompleteBlocker(order), null);
+});
+
+test('a dine-in check cancels only when every ticket is already cancelled', () => {
+  const order = document();
+  order.kots[0].status = 'preparing';
+  assert.equal(fnbParentCancelBlocker(order), 'This Order contains KOT child orders and cannot be canceled.');
+  order.kots[0].status = 'cancelled';
+  assert.equal(fnbParentCancelBlocker(order), null);
 });
 
 test('a fixed product coupon multiplies the stored amount by the matching quantity', () => {

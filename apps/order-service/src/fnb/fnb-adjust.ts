@@ -15,6 +15,18 @@ export interface FnbStoredCoupon {
   excludeSaleItems: boolean;
 }
 
+/** A parent can close only when every ticket is completed or cancelled. Served stays open. */
+export function fnbParentCompleteBlocker(document: FnbOrderDocument): string | null {
+  const open = document.kots.some((kot) => kot.status !== 'completed' && kot.status !== 'cancelled');
+  return open ? 'Cannot complete parent order. All KOT Orders not completed' : null;
+}
+
+/** A dine-in check can be cancelled only after every ticket is already cancelled. */
+export function fnbParentCancelBlocker(document: FnbOrderDocument): string | null {
+  const open = document.kots.some((kot) => kot.status !== 'cancelled');
+  return open ? 'This Order contains KOT child orders and cannot be canceled.' : null;
+}
+
 export function fnbHasBillableLines(document: FnbOrderDocument): boolean {
   return document.kots.some((kot) => kot.include_in_totals && kot.line_items.length > 0);
 }

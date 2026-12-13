@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, type EntityManager } from 'typeorm';
 import { OrderRepository } from '../order.repository';
 import { assertKotEditable, FnbKot, FnbKotStatus, FnbLineItem, FnbOrderDocument, FnbOrderType, FnbValidationError, includeKotInTotals } from './fnb-order.document';
@@ -14,7 +14,7 @@ import {
   type FnbModifierRequest,
   type FnbTaxConfiguration,
 } from './fnb-pricing';
-import { type FnbStoredCoupon } from './fnb-adjust';
+import { fnbParentCancelBlocker, fnbParentCompleteBlocker, type FnbStoredCoupon } from './fnb-adjust';
 import { calculateFnbParentBill } from './fnb-parent.calculate';
 import { randomUUID } from 'crypto';
 
@@ -605,6 +605,219 @@ export class FnbOrderRepository {
           orderNumber: row.order_number,
           status: row.status,
           orderStatus: row.order_status,
+          paymentStatus: row.payment_status,
+          document,
+        };
+      });
+    }
+
+    async completeParent(input: {
+      storeId: string;
+      orderId: string;
+      expectedRevision: number;
+      actor?: string | null;
+      zoneId?: string | null;
+    }): Promise<FnbParentRecord | null> {
+      const db = this.connection();
+      return db.transaction(async (manager) => {
+        const locked = await manager.query(
+          `SELECT sale.order_id::text AS order_id,
+                  sale.order_number,
+                  sale.status,
+                  sale.order_status,
+                  sale.payment_status
+            FROM public.store_orders AS sale
+            WHERE sale.store_id = $1::uuid
+              AND sale.order_id = $2::uuid
+            FOR UPDATE`,
+          [input.storeId, input.orderId],
+        );
+        const row = locked[0] as {
+          order_id: string;
+          order_number: string;
+          status: string;
+          order_status: string;
+          payment_status: string;
+        } | undefined;
+        if (!row) return null;
+        if (row.status === 'completed' || row.status === 'cancelled') {
+          throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+        }
+
+        const meta = await manager.query(
+          `SELECT doc.meta_value AS document
+            FROM public.store_orders_meta AS doc
+            JOIN public.store_orders_meta AS vertical
+              ON vertical.order_id = doc.order_id
+              AND vertical.meta_key = 'order_vertical'
+              AND vertical.meta_value = '"fnb"'::jsonb
+            WHERE doc.order_id = $1::uuid
+              AND doc.meta_key = 'fnb_order'`,
+          [input.orderId],
+        );
+        if (!meta.length) return null;
+        const document = meta[0].document as FnbOrderDocument;
+        if (document.revisions.length !== input.expectedRevision) {
+          throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
+        }
+        if (input.zoneId && document.zone_id && input.zoneId !== document.zone_id) {
+          throw new ForbiddenException('Restaurant or Zone ID does not match with order Restaurant or Zone ID.');
+        }
+        const blocked = fnbParentCompleteBlocker(document);
+        if (blocked) throw new BadRequestException(blocked);
+
+        const at = new Date().toISOString();
+        document.revisions.push({
+          revision: document.revisions.length + 1,
+          action: 'complete_parent',
+          kot_id: null,
+          at,
+          actor: input.actor ?? document.captain_id,
+        });
+        await manager.query(
+          `UPDATE public.store_orders_meta
+              SET meta_value = $2::jsonb, updated_at = now()
+            WHERE order_id = $1::uuid
+              AND meta_key = 'fnb_order'`,
+          [input.orderId, JSON.stringify(document)],
+        );
+        await manager.query(
+          `UPDATE public.store_orders
+              SET status = 'completed',
+                  order_status = 'COMPLETED',
+                  status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb,
+                  updated_at = now()
+            WHERE order_id = $1::uuid`,
+          [input.orderId, JSON.stringify([{ from: row.order_status, to: 'COMPLETED', at, reason: 'F&B parent completed' }])],
+        );
+        const couponCode = document.coupon_lines[0]?.code?.trim();
+        if (couponCode) await countCouponUse(manager, input.storeId, couponCode);
+
+        return {
+          orderId: row.order_id,
+          orderNumber: row.order_number,
+          status: 'completed',
+          orderStatus: 'COMPLETED',
+          paymentStatus: row.payment_status,
+          document,
+        };
+      });
+    }
+
+    async cancelParent(input: {
+      storeId: string;
+      orderId: string;
+      expectedRevision: number;
+      mode: 'parent' | 'takeaway' | 'completed';
+      actor?: string | null;
+      zoneId?: string | null;
+    }): Promise<FnbParentRecord | null> {
+      const db = this.connection();
+      return db.transaction(async (manager) => {
+        const locked = await manager.query(
+          `SELECT sale.order_id::text AS order_id,
+                  sale.order_number,
+                  sale.status,
+                  sale.order_status,
+                  sale.payment_status
+            FROM public.store_orders AS sale
+            WHERE sale.store_id = $1::uuid
+              AND sale.order_id = $2::uuid
+            FOR UPDATE`,
+          [input.storeId, input.orderId],
+        );
+        const row = locked[0] as {
+          order_id: string;
+          order_number: string;
+          status: string;
+          order_status: string;
+          payment_status: string;
+        } | undefined;
+        if (!row) return null;
+        if (row.status === 'cancelled') {
+          throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+        }
+        if (input.mode !== 'completed' && row.status === 'completed') {
+          throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+        }
+
+        const meta = await manager.query(
+          `SELECT doc.meta_value AS document
+            FROM public.store_orders_meta AS doc
+            JOIN public.store_orders_meta AS vertical
+              ON vertical.order_id = doc.order_id
+              AND vertical.meta_key = 'order_vertical'
+              AND vertical.meta_value = '"fnb"'::jsonb
+            WHERE doc.order_id = $1::uuid
+              AND doc.meta_key = 'fnb_order'`,
+          [input.orderId],
+        );
+        if (!meta.length) return null;
+        const document = meta[0].document as FnbOrderDocument;
+        if (document.revisions.length !== input.expectedRevision) {
+          throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
+        }
+        if (input.zoneId && document.zone_id && input.zoneId !== document.zone_id) {
+          throw new ForbiddenException('Restaurant or Zone ID does not match with order Restaurant or Zone ID.');
+        }
+        if (input.mode === 'parent' && document.order_type === 'takeaway') {
+          throw new ForbiddenException('Please select valid parent order id.');
+        }
+        if (input.mode === 'takeaway' && document.order_type !== 'takeaway') {
+          throw new ForbiddenException('Please select valid parent order id.');
+        }
+        if (input.mode === 'parent') {
+          const blocked = fnbParentCancelBlocker(document);
+          if (blocked) throw new ForbiddenException(blocked);
+        }
+        if (input.mode === 'completed') {
+          const at = new Date().toISOString();
+          for (const kot of document.kots) {
+            if (kot.status === 'cancelled') continue;
+            const previous = kot.status;
+            kot.status = 'cancelled';
+            kot.include_in_totals = includeKotInTotals('cancelled');
+            kot.revision += 1;
+            kot.status_history.push({
+              from: previous,
+              to: 'cancelled',
+              at,
+              actor: input.actor ?? document.captain_id,
+              reason: 'Parent order cancelled',
+            });
+          }
+        }
+
+        const at = new Date().toISOString();
+        document.revisions.push({
+          revision: document.revisions.length + 1,
+          action: 'cancel_parent',
+          kot_id: null,
+          at,
+          actor: input.actor ?? document.captain_id,
+        });
+        await manager.query(
+          `UPDATE public.store_orders_meta
+              SET meta_value = $2::jsonb, updated_at = now()
+            WHERE order_id = $1::uuid
+              AND meta_key = 'fnb_order'`,
+          [input.orderId, JSON.stringify(document)],
+        );
+        await manager.query(
+          `UPDATE public.store_orders
+              SET status = 'cancelled',
+                  order_status = 'CANCELLED',
+                  status_history = COALESCE(status_history, '[]'::jsonb) || $2::jsonb,
+                  updated_at = now()
+            WHERE order_id = $1::uuid`,
+          [input.orderId, JSON.stringify([{ from: row.order_status, to: 'CANCELLED', at, reason: 'F&B parent cancelled' }])],
+        );
+
+        return {
+          orderId: row.order_id,
+          orderNumber: row.order_number,
+          status: 'cancelled',
+          orderStatus: 'CANCELLED',
           paymentStatus: row.payment_status,
           document,
         };
@@ -1202,6 +1415,26 @@ async function syncFnbParentBill(
       bill.netTotal,
     ],
   );
+}
+
+async function countCouponUse(manager: EntityManager, storeId: string, code: string): Promise<void> {
+  try {
+    await manager.query(
+      `UPDATE public.store_coupons
+          SET usage_count = COALESCE(usage_count, 0) + 1,
+              updated_at = now()
+        WHERE store_id = $1::uuid
+          AND lower(code) = lower($2)
+          AND deleted_at IS NULL`,
+      [storeId, code],
+    );
+  } catch (error: unknown) {
+    const driverCode = error && typeof error === 'object'
+      ? (error as { driverError?: { code?: string } }).driverError?.code
+      : undefined;
+    if (driverCode === '42P01' || driverCode === '42703') return;
+    throw error;
+  }
 }
 
 async function loadTaxConfiguration(manager: EntityManager, storeId: string) {
