@@ -112,7 +112,7 @@ export interface FnbLineItem {
   tax_rate?: number;
   priced_at?: string;
   meta_data: FnbMetaEntry[];
-  item_status?: 'served' | null;
+  item_status?: 'served' | 'cancelled' | null;
 }
 
 export interface FnbKotStatusEvent {
@@ -142,8 +142,9 @@ export interface FnbKot {
 
 export interface FnbRevision {
   revision: number;
-  action: 'create_parent' |  'update_parent' | 'create_kot' | 'update_kot'  | 'update_kot_status' | 'serve_kot_item' | 'complete_parent' | 'cancel_parent';
+  action: 'create_parent' | 'update_parent' | 'create_kot' | 'update_kot' | 'update_kot_status' | 'serve_kot_item' | 'cancel_kot_item' | 'complete_parent' | 'cancel_parent';
   kot_id: string | null;
+  item_ids?: string[];
   at: string;
   actor: string | null;
   previous_kot_subtotal?: number | null;

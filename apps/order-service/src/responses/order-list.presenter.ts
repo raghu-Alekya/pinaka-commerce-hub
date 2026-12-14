@@ -107,6 +107,7 @@ export class OrderListPresenter {
     );
     return {
       id: this.clientOrderId(order, storeOrder),
+      order_id: storeOrder?.orderId ?? null,
       woo_order_id: Number.isSafeInteger(orderNumber) && orderNumber > 0 ? orderNumber : null,
       status,
       date_created: this.listDate(order.createdAt, timeZone),

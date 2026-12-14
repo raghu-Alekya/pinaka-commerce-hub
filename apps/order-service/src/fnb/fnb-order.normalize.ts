@@ -95,7 +95,7 @@ export function normalizeFnbKotStatus(value: unknown): FnbKotStatus {
   if (value === undefined || value === null || String(value).trim() === '') {
     throw new FnbValidationError('status', 'status is required');
   }
-  const key = String(value).trim().toLowerCase();
+  const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, '-');
   const status = KOT_STATUS_ALIASES[key];
   if (!status) throw new FnbValidationError('status', `Unknown KOT status '${String(value)}'`);
   return status;
@@ -213,7 +213,7 @@ function readCreatableKotStatus(value: unknown): FnbKotStatus {
 
 function readKotStatus(value: unknown): FnbKotStatus {
   if (value === undefined || value === null || value === '') return 'pending';
-  const key = String(value).trim().toLowerCase();
+  const key = String(value).trim().toLowerCase().replace(/[\s_]+/g, '-');
   const status = KOT_STATUS_ALIASES[key];
   if (!status) {
     throw new FnbValidationError('status', `Unknown KOT status '${String(value)}'`);

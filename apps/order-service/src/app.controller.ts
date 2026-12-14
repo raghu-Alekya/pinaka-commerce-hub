@@ -168,6 +168,9 @@ export class AppController {
     );
     normalized.storeId = this.storeId(normalized.storeId);
     normalized.merchantId = String(posOrder.merchant_id || '').trim() || undefined;
+    if (String(posOrder.status || '').trim().toLowerCase() === 'accepted') {
+      normalized.orderStatus = OrderStatus.CONFIRMED;
+    }
     const clientOrderId = String(normalized.clientOrderId || '').trim();
     if (String(posOrder.status || '').trim().toLowerCase() === 'cancelled') {
       if (!clientOrderId) throw new BadRequestException('OrderOut webhook is missing source.externalReferenceId');
