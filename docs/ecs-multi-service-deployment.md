@@ -11,21 +11,21 @@ The 12 non-merchant ECR repositories have immutable images built for `linux/arm6
 | ECS service | State | Task definition | Image tag |
 | --- | --- | --- | --- |
 | `pinaka-admin-api` | Running, healthy | `pinaka-admin-api:1` | `ecs-20261214-001` |
-| `pinaka-analytics-service` | Deployment failed: missing database table | `pinaka-analytics-service:1` | `ecs-20261214-001` |
+| `pinaka-analytics-service` | Running, healthy | `pinaka-analytics-service:2` | `ecs-20261214-001` |
 | `pinaka-auth-service` | Running, healthy | `pinaka-auth-service:1` | `ecs-20261214-001` |
 | `pinaka-connector-service` | Running, healthy | `pinaka-connector-service:1` | `ecs-20261214-001` |
 | `pinaka-gateway` | Running, healthy | `pinaka-gateway:1` | `ecs-20261214-001` |
-| `pinaka-inventory-service` | Deployment failed: missing database table | `pinaka-inventory-service:1` | `ecs-20261214-001` |
-| `pinaka-loyalty-service` | Deployment failed: missing database table | `pinaka-loyalty-service:1` | `ecs-20261214-001` |
-| `pinaka-menu-service` | Deployment failed: missing database table | `pinaka-menu-service:1` | `ecs-20261214-001` |
+| `pinaka-inventory-service` | Running, healthy | `pinaka-inventory-service:2` | `ecs-20261214-001` |
+| `pinaka-loyalty-service` | Running, healthy | `pinaka-loyalty-service:2` | `ecs-20261214-001` |
+| `pinaka-menu-service` | Running, healthy | `pinaka-menu-service:2` | `ecs-20261214-001` |
 | `pinaka-notification-service` | Running, healthy | `pinaka-notification-service:1` | `ecs-20261214-001` |
 | `pinaka-order-service` | Running, healthy; schema setup is disabled | `pinaka-order-service:2` | `ecs-20261214-002` |
 | `pinaka-pos-integration-service` | Running, healthy | `pinaka-pos-integration-service:1` | `ecs-20261214-001` |
-| `pinaka-staff-service` | Deployment failed: missing database table | `pinaka-staff-service:1` | `ecs-20261214-001` |
+| `pinaka-staff-service` | Running, healthy | `pinaka-staff-service:2` | `ecs-20261214-001` |
 
-The five failed services need their service-owned PostgreSQL tables created. Their task definitions keep TypeORM schema synchronization disabled. An attempt to register task definitions with synchronization enabled was rejected by automatic approval review because it could change existing tables, indexes, and foreign keys in the shared database. Use a reviewed migration or obtain explicit approval before enabling schema synchronization. The repository's database helper has migration and legacy-schema behavior beyond simply creating empty tables.
+The five services initially failed with missing-table errors. After explicit approval on 2026-12-15, task-definition revision 2 enabled `TYPEORM_SYNCHRONIZE=true` for those services. Their repository database helper created the service-owned tables and seeded development rows; all five tasks now report healthy. Synchronization remains enabled in these task definitions, so a future task restart can run the schema synchronization again. Keep this development-only and review schema changes before using the same setting in production.
 
-Order-service was redeployed with its missing `src/config/runtime-flags.ts` module included. Its ECS task requires PostgreSQL and has startup schema changes disabled; its health check passes, but order APIs that depend on absent order tables are not ready for use.
+Order-service was redeployed with its missing `src/config/runtime-flags.ts` module included. Its ECS task requires PostgreSQL and keeps `ORDER_SERVICE_SCHEMA_ON_STARTUP=false`; the container health check passes, but order data endpoints have not been validated against the database schema.
 
 ## Network and access
 
