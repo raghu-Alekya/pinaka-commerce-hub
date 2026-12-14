@@ -103,6 +103,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       this.redisClient = new Redis({
         host: process.env.REDIS_HOST || 'localhost',
         port: Number(process.env.REDIS_PORT) || 6379,
+        password: process.env.REDIS_PASSWORD || undefined,
         lazyConnect: true,
         connectTimeout: Number(process.env.REDIS_CONNECT_TIMEOUT_MS) || 3000,
         maxRetriesPerRequest: 1,
