@@ -205,6 +205,7 @@ function billableParts(document: FnbOrderDocument, places: number): Array<{ mino
   for (const kot of document.kots) {
     if (!kot.include_in_totals) continue;
     for (const line of kot.line_items) {
+      if (line.item_status === 'cancelled') continue;
       const product = Math.max(0, minor(line.subtotal ?? line.total ?? 0, places));
       const modifier = Math.max(0, modifierAmount(line, places));
       const rate = line.tax_rate ?? 0;
@@ -242,6 +243,7 @@ function fixedProductMinor(document: FnbOrderDocument, coupon: FnbCouponLine, pl
   for (const kot of document.kots) {
     if (!kot.include_in_totals) continue;
     for (const line of kot.line_items) {
+      if (line.item_status === 'cancelled') continue;
       const productId = line.product_id.trim().toLowerCase();
       const variationId = line.variation_id?.trim().toLowerCase() ?? '';
       if (ids.size && !ids.has(productId) && !ids.has(variationId)) continue;

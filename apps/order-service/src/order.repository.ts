@@ -1829,6 +1829,114 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     });
   }
 
+  async updateOrderOutStatus(input: {
+    orderId?: string;
+    clientOrderId: string;
+    storeId: string;
+    status: string;
+    changedBy: string;
+    reason?: string;
+  }): Promise<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string } | null> {
+    const requested = input.status.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const nextStatus = requested === 'accept' ? 'accepted'
+      : requested === 'reject' || requested === 'rejected' ? 'cancelled'
+        : requested;
+    const orderStatuses: Record<string, OrderStatus> = {
+      accepted: OrderStatus.CONFIRMED,
+      preparing: OrderStatus.IN_PREPARATION,
+      ready: OrderStatus.READY_FOR_DISPATCH,
+      handed_off: OrderStatus.DISPATCHED,
+      completed: OrderStatus.COMPLETED,
+      cancelled: OrderStatus.CANCELLED,
+    };
+    if (!orderStatuses[nextStatus]) {
+      throw new BadRequestException('status must be accepted, preparing, ready, handed_off, completed, or rejected');
+    }
+    const db = this.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    return db.transaction(async (manager) => {
+      const rows = await manager.query(
+        `SELECT order_id::text AS order_id, client_order_id, order_number, store_id::text AS store_id,
+                status, order_status
+           FROM public.store_orders
+          WHERE client_order_id = $1 AND store_id = $2::uuid
+            AND ($3::uuid IS NULL OR order_id = $3::uuid)
+            AND orderout_order_payload IS NOT NULL
+          FOR UPDATE`,
+        [input.clientOrderId, input.storeId, input.orderId || null],
+      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string }>;
+      const row = rows[0];
+      if (!row) return null;
+      const rawCurrent = String(row.status || '').toLowerCase().replace(/_/g, '-');
+      const current = rawCurrent === 'confirmed' ? 'accepted'
+        : rawCurrent === 'in-preparation' ? 'preparing'
+          : rawCurrent === 'ready-for-dispatch' ? 'ready'
+            : rawCurrent === 'dispatched' || rawCurrent === 'handed-off' ? 'handed_off'
+              : rawCurrent === 'served' || rawCurrent === 'completed' ? 'completed' : rawCurrent;
+      if (current === nextStatus) return { ...row, status: nextStatus };
+      const allowed: Record<string, string[]> = {
+        processing: ['accepted', 'cancelled'],
+        created: ['accepted', 'cancelled'],
+        pending: ['accepted', 'cancelled'],
+        received: ['accepted', 'cancelled'],
+        accepted: ['preparing', 'cancelled'],
+        preparing: ['ready'],
+        ready: ['handed_off'],
+        handed_off: ['completed'],
+      };
+      if (!allowed[current]?.includes(nextStatus)) {
+        throw new ConflictException(`OrderOut order cannot change from '${current}' to '${nextStatus}'`);
+      }
+      const nextOrderStatus = orderStatuses[nextStatus];
+      const event = {
+        id: `HST-${randomUUID()}`,
+        orderId: row.order_id,
+        fromStatus: row.order_status,
+        toStatus: nextOrderStatus,
+        changedBy: input.changedBy,
+        reason: input.reason || `OrderOut status changed to ${nextStatus}`,
+        createdAt: new Date().toISOString(),
+      };
+      await manager.query(
+        `UPDATE public.store_orders
+            SET status = $3,
+                order_status = $4,
+                request_payload = COALESCE(request_payload, '{}'::jsonb) || jsonb_build_object('status', $3::varchar),
+                status_history = COALESCE(status_history, '[]'::jsonb) || $5::jsonb,
+                updated_at = now()
+          WHERE order_id = $1::uuid AND store_id = $2::uuid`,
+        [row.order_id, input.storeId, nextStatus, nextOrderStatus, JSON.stringify([event])],
+      );
+      await manager.getRepository(OrderStatusHistoryEntity).save(manager.getRepository(OrderStatusHistoryEntity).create({
+        id: event.id,
+        orderId: row.order_id,
+        fromStatus: event.fromStatus,
+        toStatus: event.toStatus,
+        changedBy: event.changedBy,
+        reason: event.reason,
+        createdAt: new Date(event.createdAt),
+      }));
+      if (nextStatus === 'completed' || nextStatus === 'cancelled') {
+        await manager.query(
+          `UPDATE public.store_pos_payments
+              SET remaining = 0, updated_at = now()
+            WHERE order_id = $1::uuid
+              AND entry_type = 'payment'
+              AND deleted_at IS NULL`,
+          [row.order_id],
+        );
+      }
+      return {
+        order_id: row.order_id,
+        client_order_id: row.client_order_id,
+        order_number: row.order_number,
+        store_id: row.store_id,
+        status: nextStatus,
+        order_status: nextOrderStatus,
+      };
+    });
+  }
+
   async updateOrderStatus(orderId: string, toStatus: OrderStatus, changedBy: string, reason?: string): Promise<OrderEntity | null> {
     const normalizedStatus = String(toStatus || '').trim().replace(/-/g, '_').toUpperCase() as OrderStatus;
     if (!Object.values(OrderStatus).includes(normalizedStatus)) {

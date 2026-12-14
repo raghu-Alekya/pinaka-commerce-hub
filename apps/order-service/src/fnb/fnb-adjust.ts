@@ -130,6 +130,7 @@ export function couponMatchesBill(document: FnbOrderDocument, coupon: FnbStoredC
   if (!coupon.productIds.length) return fnbHasBillableLines(document);
   const ids = new Set(coupon.productIds.map((id) => id.toLowerCase()));
   return document.kots.some((kot) => kot.include_in_totals && kot.line_items.some((line) => {
+    if (line.item_status === 'cancelled') return false;
     const productId = line.product_id.trim().toLowerCase();
     const variationId = line.variation_id?.trim().toLowerCase() ?? '';
     return ids.has(productId) || ids.has(variationId);

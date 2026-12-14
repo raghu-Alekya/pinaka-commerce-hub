@@ -1201,6 +1201,9 @@ export class FnbOrderRepository {
             || (Number.isInteger(indexNumber) && indexNumber === index + 1);
           if (!hit) return;
           matched = true;
+          if (line.item_status === 'cancelled') {
+            throw new ConflictException('Cancelled KOT items cannot be marked served');
+          }
           if (line.item_status !== 'served') {
             line.item_status = 'served';
             changed = true;
@@ -1221,7 +1224,8 @@ export class FnbOrderRepository {
 
       const actor = input.actor ?? document.captain_id;
       const at = new Date().toISOString();
-      const allServed = kot.line_items.every((line) => line.item_status === 'served');
+      const remainingLines = kot.line_items.filter((line) => line.item_status !== 'cancelled');
+      const allServed = remainingLines.length > 0 && remainingLines.every((line) => line.item_status === 'served');
       if (allServed && kot.status !== 'served' && kot.status !== 'completed') {
         const previous = kot.status;
         kot.status = 'served';
@@ -1251,6 +1255,135 @@ export class FnbOrderRepository {
         [input.orderId, JSON.stringify(document)],
       );
       return record;
+    });
+  }
+
+  async cancelKotItems(input: {
+    storeId: string;
+    orderId: string;
+    kotId: string;
+    itemIds: string[];
+    expectedRevision?: number;
+    actor?: string | null;
+  }): Promise<FnbParentRecord | null> {
+    if (!input.itemIds.length) throw new BadRequestException('items is required');
+    const db = this.connection();
+    return db.transaction(async (manager) => {
+      const locked = await manager.query(
+        `SELECT sale.order_id::text AS order_id,
+                sale.order_number,
+                sale.status,
+                sale.order_status,
+                sale.payment_status
+          FROM public.store_orders AS sale
+          WHERE sale.store_id = $1::uuid
+            AND sale.order_id = $2::uuid
+          FOR UPDATE`,
+        [input.storeId, input.orderId],
+      );
+      const row = locked[0] as {
+        order_id: string;
+        order_number: string;
+        status: string;
+        order_status: string;
+        payment_status: string;
+      } | undefined;
+      if (!row) return null;
+      if (row.status === 'completed' || row.status === 'cancelled') {
+        throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+      }
+
+      const meta = await manager.query(
+        `SELECT doc.meta_value AS document
+          FROM public.store_orders_meta AS doc
+          JOIN public.store_orders_meta AS vertical
+            ON vertical.order_id = doc.order_id
+            AND vertical.meta_key = 'order_vertical'
+            AND vertical.meta_value = '"fnb"'::jsonb
+          WHERE doc.order_id = $1::uuid
+            AND doc.meta_key = 'fnb_order'`,
+        [input.orderId],
+      );
+      if (!meta.length) return null;
+      const document = meta[0].document as FnbOrderDocument;
+      if (input.expectedRevision != null && document.revisions.length !== input.expectedRevision) {
+        throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
+      }
+
+      const key = input.kotId.trim().toLowerCase();
+      const kot = document.kots.find((item) =>
+        String(item.kot_number) === input.kotId.trim()
+        || item.kot_label.toLowerCase() === key
+        || item.kot_id.toLowerCase() === key,
+      );
+      if (!kot) throw new NotFoundException(`KOT '${input.kotId}' was not found`);
+      if (kot.status === 'cancelled') throw new ConflictException(`KOT '${input.kotId}' is cancelled`);
+
+      const requested = [...new Set(input.itemIds.map((id) => id.trim().toLowerCase()).filter(Boolean))];
+      const selected = kot.line_items.filter((line) => line.item_id != null && requested.includes(line.item_id.toLowerCase()));
+      if (!selected.length) throw new NotFoundException('KOT item was not found');
+      const selectedIds = new Set(selected.map((line) => line.item_id!.toLowerCase()));
+      const missingIds = requested.filter((id) => !selectedIds.has(id));
+      if (missingIds.length) throw new NotFoundException(`KOT item(s) not found: ${missingIds.join(', ')}`);
+      if (selected.some((line) => line.item_status === 'served')) {
+        throw new ConflictException('Served KOT items cannot be cancelled');
+      }
+      const changed = selected.filter((line) => line.item_status !== 'cancelled');
+      if (!changed.length) {
+        return {
+          orderId: row.order_id,
+          orderNumber: row.order_number,
+          status: row.status,
+          orderStatus: row.order_status,
+          paymentStatus: row.payment_status,
+          document,
+        };
+      }
+
+      for (const line of changed) line.item_status = 'cancelled';
+      const actor = input.actor ?? document.captain_id;
+      const at = new Date().toISOString();
+      const remaining = kot.line_items.filter((line) => line.item_status !== 'cancelled');
+      const cents = (value: unknown) => Math.round((Number(value) || 0) * 100);
+      const kotSubtotalCents = remaining.reduce((sum, line) => sum + cents(line.subtotal ?? line.total) + cents(fnbLineModifierAmount(line)), 0);
+      const kotTaxCents = remaining.reduce((sum, line) => sum + cents(line.total_tax ?? line.subtotal_tax), 0);
+      kot.kot_subtotal = kotSubtotalCents / 100;
+      kot.kot_tax_total = kotTaxCents / 100;
+      kot.kot_total = (kotSubtotalCents + kotTaxCents) / 100;
+      kot.revision += 1;
+
+      if (remaining.length === 0) {
+        const previous = kot.status;
+        kot.status = 'cancelled';
+        kot.include_in_totals = false;
+        kot.status_history.push({ from: previous, to: 'cancelled', at, actor, reason: 'All KOT items cancelled' });
+      }
+      document.revisions.push({
+        revision: document.revisions.length + 1,
+        action: 'cancel_kot_item',
+        kot_id: kot.kot_id,
+        item_ids: changed.map((line) => line.item_id!).sort(),
+        at,
+        actor,
+      });
+
+      await syncFnbParentBill(manager, input.storeId, input.orderId, document);
+      await manager.query(
+        `UPDATE public.store_orders_meta
+            SET meta_value = $2::jsonb, updated_at = now()
+          WHERE order_id = $1::uuid
+            AND meta_key = 'fnb_order'`,
+        [input.orderId, JSON.stringify(document)],
+      );
+
+      return {
+        orderId: row.order_id,
+        orderNumber: row.order_number,
+        status: row.status,
+        orderStatus: row.order_status,
+        paymentStatus: row.payment_status,
+        document,
+      };
     });
   }
 
@@ -1366,6 +1499,22 @@ const STORE_TAX_SQL = `SELECT configuration_value AS "configurationValue"
  WHERE store_id = $1::uuid
    AND configuration_name = 'currency_taxes'
  LIMIT 1`;
+
+function fnbLineModifierAmount(line: FnbLineItem): number {
+  const recorded = line.meta_data.find((entry) => entry.key === '_extra_modifier_amount')?.value;
+  if (typeof recorded === 'number' && Number.isFinite(recorded)) return recorded;
+  if (typeof recorded === 'string' && Number.isFinite(Number(recorded))) return Number(recorded);
+  return line.meta_data
+    .filter((entry) => entry.key === '_addons' || entry.key === '_modifiers')
+    .reduce((sum, entry) => {
+      if (!Array.isArray(entry.value)) return sum;
+      return sum + entry.value.reduce((amount, raw) => {
+        if (!raw || typeof raw !== 'object') return amount;
+        const total = (raw as { total?: unknown }).total;
+        return amount + (typeof total === 'number' && Number.isFinite(total) ? total : 0);
+      }, 0);
+    }, 0);
+}
 
 async function syncFnbParentBill(
   manager: EntityManager,

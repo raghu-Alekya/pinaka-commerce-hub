@@ -692,7 +692,7 @@ export class OrderoutOnboardingService {
   private mapOrderOutStatus(event: unknown): string {
     const text = (this.identifierText(event) ?? 'received').toLowerCase();
     if (text === 'cancelled' || text === 'canceled') return 'cancelled';
-    return 'processing';
+    return 'accepted';
   }
 
   private mapOrderOutOrderType(value: unknown): 'ONLINE_WEB' | 'ONLINE_DELIVERY' | 'DINE_IN' {
