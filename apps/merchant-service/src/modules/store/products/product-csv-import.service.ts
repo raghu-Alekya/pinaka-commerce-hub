@@ -115,6 +115,26 @@ export class ProductCsvImportService {
             warnings.push({ row: product.row, sku: product.record.SKU, field: 'Tax class', message: `Tax class '${requestedTaxClass}' is not configured for this store; it was not assigned` });
           }
         }
+        for (const variation of mapped.dto.variations ?? []) {
+          const requestedVariationClass = variation.tax_class?.trim();
+          if (!requestedVariationClass) continue;
+          const configuredTaxClass = taxClasses.get(requestedVariationClass.toLowerCase());
+          if (configuredTaxClass) variation.tax_class = configuredTaxClass;
+          else {
+            delete variation.tax_class;
+            warnings.push({ row: product.row, sku: variation.sku, field: 'Tax class', message: `Variation tax class '${requestedVariationClass}' is not configured for this store; it was not assigned` });
+          }
+        }
+        if (existing && mapped.dto.variations?.length) {
+          const savedBySku = new Map<string, string>(
+            (existing.payload.variations ?? []).filter(variation => variation.sku && variation.id)
+              .map(variation => [variation.sku!.trim().toLowerCase(), String(variation.id)] as const),
+          );
+          for (const variation of mapped.dto.variations) {
+            const savedId = savedBySku.get(variation.sku?.trim().toLowerCase() ?? '');
+            if (savedId) (variation as typeof variation & { id: string }).id = savedId;
+          }
+        }
         try {
           if (existing) {
             await this.products.update(storeId, existing.id, mapped.dto, createdBy);

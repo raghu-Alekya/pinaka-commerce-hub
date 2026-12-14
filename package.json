@@ -57,6 +57,7 @@
     "class-validator": "^0.14.4",
     "csv-parse": "^7.0.3",
     "ioredis": "^5.11.1",
+    "mqtt": "^5.17.0",
     "multer": "2.2.0",
     "pg": "^8.23.0",
     "react": "^19.3.0",

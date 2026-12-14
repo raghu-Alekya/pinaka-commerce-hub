@@ -16,6 +16,28 @@ export class CouponService implements OnModuleInit {
       this.dataSource = new DataSource({ ...postgresConnectionOptions([StoreCouponEntity]), synchronize: true });
       await this.dataSource.initialize();
       await this.dataSource.query(`
+        UPDATE public.store_coupons AS coupon
+           SET required_product_ids = (
+            SELECT meta->'value' AS value
+              FROM jsonb_array_elements(CASE
+                WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
+                  THEN coupon.woocommerce_payload->'meta_data'
+                ELSE '[]'::jsonb END) AS meta
+             WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
+               AND jsonb_typeof(meta->'value') = 'array'
+             LIMIT 1
+          )
+         WHERE coupon.required_product_ids = '[]'::jsonb
+           AND EXISTS (
+             SELECT 1 FROM jsonb_array_elements(CASE
+               WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
+                 THEN coupon.woocommerce_payload->'meta_data'
+               ELSE '[]'::jsonb END) AS meta
+              WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
+                AND jsonb_typeof(meta->'value') = 'array'
+           )
+      `);
+      await this.dataSource.query(`
         DO $$ DECLARE constraint_kind "char"; BEGIN
           SELECT c.contype INTO constraint_kind FROM pg_constraint c
            WHERE c.conrelid='public.store_coupons'::regclass AND c.conname='uq_store_coupons_store_code';
@@ -55,6 +77,7 @@ export class CouponService implements OnModuleInit {
     await this.assertCodeAvailable(input.storeId, input.code, id);
     const localInput = {
       ...input,
+      requiredProductIds: input.requiredProductIds ?? coupon.requiredProductIds,
       meta_data: input.meta_data ?? coupon.woocommercePayload?.meta_data as Record<string, unknown>[] | undefined,
     };
     Object.assign(coupon, this.fromInput(localInput), {
@@ -178,6 +201,7 @@ export class CouponService implements OnModuleInit {
       merchantId: input.merchantId, storeId: input.storeId, code: this.code(input.code), amount: input.amount,
       discountType: input.discountType, description: input.description || '', dateExpires: expiry,
       individualUse: !!input.individualUse, productIds: (input.productIds || []).map(String),
+      requiredProductIds,
       excludedProductIds: (input.excludedProductIds || []).map(String), usageLimit: input.usageLimit ?? null,
       usageLimitPerUser: input.usageLimitPerUser ?? null, limitUsageToXItems: input.limitUsageToXItems ?? null,
       freeShipping: !!input.freeShipping, productCategories: (input.productCategories || []).map(String),

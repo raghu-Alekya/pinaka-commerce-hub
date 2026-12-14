@@ -16,10 +16,16 @@ async function main() {
     deviceId: null,
     status: 'ACTIVE',
   };
+  let serialOwnedByAnotherDevice = false;
   const dataSource = {
     transaction: async (callback: (manager: any) => Promise<any>) =>
       callback({
         query: async (sql: string, parameters: unknown[] = []) => {
+          if (sql.includes('lower(btrim(serial_number))')) {
+            return serialOwnedByAnotherDevice && parameters[0] === deviceRecord.merchantId
+              ? [{ id: 'another-device-uuid' }]
+              : [];
+          }
           if (sql.includes('FROM public.devices')) {
             return parameters[0] === deviceRecord.deviceActiveCode
               ? [{ ...deviceRecord }]
@@ -92,6 +98,16 @@ async function main() {
   });
   assert.equal(deviceRecord.deviceId, 'SUNMI-D3-ABC123');
   assert.equal(repairedRepeat.message, 'This device is already activated');
+
+  serialOwnedByAnotherDevice = true;
+  await assert.rejects(
+    () => controller.activate({
+      activationCode: 'PK-123456',
+      serialNumber: 'SERIAL-USED-ON-ANOTHER-DEVICE',
+    }),
+    ConflictException,
+  );
+  serialOwnedByAnotherDevice = false;
 
   deviceRecord.deviceId = 'OTHER-DEVICE';
   await assert.rejects(

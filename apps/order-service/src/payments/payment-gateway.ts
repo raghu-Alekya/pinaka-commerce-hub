@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { logPayrocPayment } from './payment-log';
+import { logPayrocPayment, payrocLogValue } from './payment-log';
 
 /**
  * Kickback follows Pinaka_Payments_Api_Controller::payment_create_callback.
@@ -573,16 +573,19 @@ export interface PayrocChargeInput {
   instructionId?: string;
 }
 
+/** How long one card sale waits while the customer is still paying on the terminal. */
+const PAYROC_SALE_WAIT_MS = 90_000;
+const PAYROC_SALE_POLL_MS = 2_000;
+
 /**
- * Card-present sale: POST the instruction, poll until it leaves inProgress,
- * then read the payment. A timeout does not submit another instruction.
- * The same Idempotency-Key resumes the original instruction.
+ * Card-present sale: POST the instruction, keep reading it until Payroc says
+ * completed, then read the payment once and return that result.
  */
 export async function chargePayroc(
   input: PayrocChargeInput,
   fetchImpl: FetchLike,
   cache: PayrocTokenCache = payrocTokens,
-  options?: { maxPolls?: number },
+  options?: { maxWaitMs?: number; pollIntervalMs?: number },
 ): Promise<GatewayOutcome> {
   const endpoints = payrocCallEndpoints(input.identityUrl, input.apiOrigin);
   if (!endpoints) {
@@ -617,7 +620,7 @@ export async function chargePayroc(
     gateway_submitted: false,
   };
   if (input.instructionId) {
-    return finishPayrocInstruction(input.instructionId, token, endpoints.apiOrigin, fetchImpl, context, options?.maxPolls ?? 4);
+    return finishPayrocInstruction(input.instructionId, token, endpoints.apiOrigin, fetchImpl, context, undefined, options);
   }
   const paymentUrl = `${endpoints.apiOrigin}/v1/devices/${encodeURIComponent(input.deviceId)}/payment-instructions`;
   logPayrocPayment('payroc_request', {
@@ -656,7 +659,7 @@ export async function chargePayroc(
     ...submittedContext,
     instruction: instruction.body,
     paymentInstructionId: instruction.id,
-  }, options?.maxPolls ?? 4, instruction);
+  }, instruction, options);
 }
 
 /** Read an instruction that was already submitted. This does not create a charge. */
@@ -674,7 +677,13 @@ export async function continuePayroc(
     return { kind: 'failed', statusCode: 500, message: 'Unable to obtain Payroc token', uncertain: false };
   }
   if (input.paymentId && !input.instructionId) {
-    return readPayrocPayment(input.paymentId, token, endpoints.apiOrigin, fetchImpl, { gateway_submitted: true, provider: 'payroc' });
+    return readPayrocPayment(
+      input.paymentId,
+      token,
+      `${endpoints.apiOrigin}/v1/payments/${encodeURIComponent(input.paymentId)}`,
+      fetchImpl,
+      { gateway_submitted: true, provider: 'payroc' },
+    );
   }
   if (!input.instructionId) {
     return { kind: 'failed', statusCode: 400, message: 'Payroc payment identifier is required', uncertain: false };
@@ -683,7 +692,7 @@ export async function continuePayroc(
     provider: 'payroc',
     gateway_submitted: true,
     paymentInstructionId: input.instructionId,
-  }, 1);
+  });
 }
 
 function payrocCallEndpoints(identityUrl: string, apiOrigin: string): { identityUrl: string; apiOrigin: string } | null {
@@ -708,14 +717,26 @@ async function finishPayrocInstruction(
   apiOrigin: string,
   fetchImpl: FetchLike,
   context: PayrocContext,
-  maxPolls: number,
   initial?: PayrocInstructionView,
+  options?: { maxWaitMs?: number; pollIntervalMs?: number },
 ): Promise<GatewayOutcome> {
+  const maxWaitMs = options?.maxWaitMs ?? PAYROC_SALE_WAIT_MS;
+  const pollIntervalMs = options?.pollIntervalMs ?? PAYROC_SALE_POLL_MS;
+  const started = Date.now();
+  const readLimit = Math.max(
+    1,
+    pollIntervalMs > 0 ? Math.floor(maxWaitMs / pollIntervalMs) + 1 : Math.floor(maxWaitMs / 1000) + 1,
+  );
   let current = initial;
-  let fetches = 0;
-  const limit = Math.max(1, maxPolls);
-  while ((!current || current.type === 'pending') && fetches < limit && instructionId) {
-    fetches += 1;
+  let reads = 0;
+  // inProgress means the customer is still on the terminal. Keep this request
+  // open and read again until Payroc says completed, then return that payment.
+  while ((!current || current.type === 'pending') && instructionId && reads < readLimit) {
+    if (reads > 0) {
+      if (Date.now() - started >= maxWaitMs) break;
+      await pause(pollIntervalMs);
+    }
+    reads += 1;
     const loaded = await requestPayroc(
       `${apiOrigin}/v1/payment-instructions/${encodeURIComponent(instructionId)}`,
       {
@@ -726,18 +747,21 @@ async function finishPayrocInstruction(
       fetchImpl,
     );
     if (!loaded.ok) {
-      return attachPayrocContext({
-        kind: 'pending',
-        transactionId: instructionId,
-        message: 'Payroc payment is in progress',
-        details: {
-          paymentInstructionId: instructionId,
-          poll_error: loaded.outcome.kind === 'approved' || loaded.outcome.kind === 'pending'
-            ? 'Payroc payment is in progress'
-            : loaded.outcome.message,
-          uncertain: true,
-        },
-      }, { ...context, gateway_submitted: true });
+      if (Date.now() - started >= maxWaitMs || reads >= readLimit) {
+        return attachPayrocContext({
+          kind: 'pending',
+          transactionId: instructionId,
+          message: 'Payroc payment is in progress',
+          details: {
+            paymentInstructionId: instructionId,
+            poll_error: loaded.outcome.kind === 'approved' || loaded.outcome.kind === 'pending'
+              ? 'Payroc payment is in progress'
+              : loaded.outcome.message,
+            uncertain: true,
+          },
+        }, { ...context, gateway_submitted: true });
+      }
+      continue;
     }
     current = readPayrocInstruction(loaded.raw, loaded.status);
     if (!current.id) current = { ...current, id: instructionId };
@@ -768,8 +792,12 @@ async function finishPayrocInstruction(
       details: { instruction: current.body, paymentInstructionId: current.id || instructionId },
     }, withInstruction);
   }
-  const paymentId = payrocLinkedPaymentId(current.body, apiOrigin);
-  if (!paymentId) {
+  const target = payrocPaymentTarget(current.body, apiOrigin);
+  if (!target) {
+    logPayrocPayment('payroc_instruction_without_payment', {
+      instructionId: current.id || instructionId,
+      status: current.type,
+    });
     return attachPayrocContext({
       kind: 'pending',
       transactionId: current.id || instructionId,
@@ -777,18 +805,33 @@ async function finishPayrocInstruction(
       details: { instruction: current.body, paymentInstructionId: current.id || instructionId },
     }, withInstruction);
   }
-  return readPayrocPayment(paymentId, token, apiOrigin, fetchImpl, withInstruction);
+  const onSelectedHost = `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
+  const outcome = await readPayrocPayment(target.id, token, onSelectedHost, fetchImpl, withInstruction);
+  if (!paymentNotFound(outcome) || target.url === onSelectedHost) return outcome;
+  return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
+}
+
+function pause(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function paymentNotFound(outcome: GatewayOutcome): boolean {
+  if (outcome.kind !== 'declined') return false;
+  const record = asRecord(outcome.response);
+  if (Number(record?.status) === 404) return true;
+  return /not found/i.test(outcome.message);
 }
 
 async function readPayrocPayment(
   paymentId: string,
   token: string,
-  apiOrigin: string,
+  paymentUrl: string,
   fetchImpl: FetchLike,
   context: PayrocContext,
 ): Promise<GatewayOutcome> {
   const loaded = await requestPayroc(
-    `${apiOrigin}/v1/payments/${encodeURIComponent(paymentId)}`,
+    paymentUrl,
     {
       method: 'GET',
       headers: { Authorization: `Bearer ${token}` },
@@ -807,9 +850,12 @@ async function requestPayroc(
   init: RequestInit,
   fetchImpl: FetchLike,
 ): Promise<{ ok: true; status: number; raw: string } | { ok: false; outcome: GatewayOutcome }> {
+  const method = String(init.method || 'GET').toUpperCase();
+  logPayrocPayment('payroc_http_request', { method, url, body: payrocLoggedBody(init.body) });
   try {
     const response = await fetchImpl(url, init);
     const raw = await response.text();
+    logPayrocPayment('payroc_http_response', { method, url, httpStatus: response.status, body: payrocLoggedBody(raw) });
     if (response.status >= 400) {
       const parsed = safeJson(raw);
       const record = asRecord(parsed);
@@ -833,8 +879,17 @@ async function requestPayroc(
     }
     return { ok: true, status: response.status, raw };
   } catch (error: unknown) {
-    return { ok: false, outcome: transportFailure(error, 'Payroc payment failed') };
+    const failure = transportFailure(error, 'Payroc payment failed');
+    logPayrocPayment('payroc_http_error', { method, url, message: failure.message });
+    return { ok: false, outcome: failure };
   }
+}
+
+function payrocLoggedBody(value: unknown): unknown {
+  if (value == null || value === '') return undefined;
+  if (typeof value !== 'string') return payrocLogValue(sanitizeGatewayPayload(value));
+  const parsed = safeJson(value);
+  return payrocLogValue(sanitizeGatewayPayload(parsed ?? value));
 }
 
 function readPayrocInstruction(raw: string, httpStatus: number): PayrocInstructionView {
@@ -874,22 +929,48 @@ function attachPayrocContext(outcome: GatewayOutcome, context: PayrocContext): G
   return { ...outcome, details };
 }
 
-function payrocLinkedPaymentId(instruction: Record<string, unknown>, apiOrigin: string): string {
+/** Payment id from a completed instruction. Payroc returns it as link.rel = payment. */
+function payrocPaymentTarget(instruction: Record<string, unknown>, apiOrigin: string): { id: string; url: string } | null {
+  const hal = asRecord(instruction._links);
+  const links = [
+    instruction.link,
+    ...(Array.isArray(instruction.link) ? instruction.link : []),
+    ...(Array.isArray(instruction.links) ? instruction.links : []),
+    hal?.payment,
+  ];
+  const found = links
+    .map((entry) => paymentTargetFromLink(entry, apiOrigin))
+    .filter((target): target is { id: string; url: string } => Boolean(target));
   const allowedHost = httpsOrigin(apiOrigin) ? new URL(apiOrigin).host : '';
-  const links = [instruction.link, ...(Array.isArray(instruction.links) ? instruction.links : [])];
-  for (const entry of links) {
-    const link = asRecord(entry);
-    if (!link || String(link.rel || '') !== 'payment' || typeof link.href !== 'string') continue;
+  const onOrigin = found.find((target) => {
     try {
-      const url = new URL(link.href);
-      if (!allowedHost || url.host !== allowedHost) continue;
-      const match = url.pathname.match(/\/v1\/payments\/([^/]+)$/);
-      if (match) return decodeURIComponent(match[1]);
+      return new URL(target.url).host === allowedHost;
     } catch {
-      continue;
+      return false;
     }
+  });
+  if (onOrigin) return onOrigin;
+  if (found[0]) return found[0];
+  const paymentId = textValue(instruction.paymentId);
+  if (!paymentId || !httpsOrigin(apiOrigin)) return null;
+  return { id: paymentId, url: `${apiOrigin}/v1/payments/${encodeURIComponent(paymentId)}` };
+}
+
+function paymentTargetFromLink(entry: unknown, apiOrigin: string): { id: string; url: string } | null {
+  const link = asRecord(entry);
+  const href = typeof link?.href === 'string' ? link.href : typeof link?.url === 'string' ? link.url : '';
+  if (!link || !href) return null;
+  const rel = String(link.rel || '').trim().toLowerCase();
+  if (rel && rel !== 'payment' && !rel.endsWith('/payment')) return null;
+  try {
+    const url = new URL(href, apiOrigin);
+    if (url.protocol !== 'https:' || !/(^|\.)payroc\.com$/i.test(url.hostname)) return null;
+    const match = url.pathname.replace(/\/+$/, '').match(/\/v1\/payments\/([^/]+)$/);
+    if (!match) return null;
+    return { id: decodeURIComponent(match[1]), url: `${url.origin}${url.pathname.replace(/\/+$/, '')}` };
+  } catch {
+    return null;
   }
-  return '';
 }
 
 function payrocPaymentApproved(code: string, status: string): boolean {

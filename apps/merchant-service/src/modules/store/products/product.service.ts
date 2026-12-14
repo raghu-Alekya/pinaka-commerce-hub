@@ -78,8 +78,8 @@ export class ProductService {
         payload: {
           ...variation,
           attributes: [],
-          tax_status: parent.tax_status,
-          tax_class: parent.tax_class,
+          tax_status: variation.useParentTax === false ? (variation.tax_status ?? parent.tax_status) : parent.tax_status,
+          tax_class: variation.useParentTax === false ? (variation.tax_class ?? parent.tax_class) : parent.tax_class,
           virtual: parent.virtual,
           images: variation.image ? [variation.image] : [],
         },
@@ -92,6 +92,9 @@ export class ProductService {
         tags: parent.tags,
         _links: { self: [], collection: parent._links.self },
         selected_attributes: variation.attributes ?? [],
+        useParentTax: variation.useParentTax !== false,
+        useParentSku: variation.useParentSku === true,
+        useParentImage: variation.useParentImage === true,
       };
     }));
     const activeVariations = variationDetails.filter(variation => variation.status === 'active');

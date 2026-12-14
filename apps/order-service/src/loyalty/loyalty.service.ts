@@ -255,6 +255,20 @@ export class LoyaltyService implements OnModuleInit {
       if (!(settings.redeemAmount > 0)) {
         throw fail(400, 'invalid_amount_unit', `Invalid "Amount per Unit" setting detected. Please set a valid value in Loyalty Settings. (Current: ${settings.redeemAmount})`);
       }
+      const configuredRedeemAmount = roundMoney(settings.redeemAmount);
+      const amount = Number.isFinite(redeemAmount) && redeemAmount > 0
+        ? redeemAmount
+        : configuredRedeemAmount;
+      // Cashback is a line item, but it is not merchandise available for
+      // redemption. Negative payout and merchant-discount lines stay included.
+      const eligibleSubtotal = fromMinor(lines.reduce((sum, line) =>
+        sum + (lineMatchesProduct(line, 'cashback', settings.cashbackProductIds)
+          ? 0 : toMinor(line.subtotal ?? line.total ?? 0)), 0));
+      if (toMinor(eligibleSubtotal) <= toMinor(configuredRedeemAmount)
+        || toMinor(eligibleSubtotal) <= toMinor(amount)) {
+        throw fail(400, 'order_total_below_redeem_amount',
+          `Line-item subtotal excluding cashback must be greater than both the configured redeem amount (${configuredRedeemAmount.toFixed(2)}) and the requested redeem amount (${roundMoney(amount).toFixed(2)}).`);
+      }
       const customer = await this.customerForOrder(scope, order, contact, manager);
       const availableBeforeRedemption = customer ? await this.availablePoints(scope, customer.id, manager) : 0;
       // Match WooCommerce: only points actually available in the FIFO ledger
@@ -263,9 +277,6 @@ export class LoyaltyService implements OnModuleInit {
       // The POS may send redeem_points without redeem_amount. In that case
       // use the configured value for one redemption unit; otherwise the
       // points ledger is updated while the order shows $0.00 used.
-      const amount = Number.isFinite(redeemAmount) && redeemAmount > 0
-        ? redeemAmount
-        : roundMoney(settings.redeemAmount);
       const nextLines = upsertLoyaltyLine(lines, loyaltyProduct, amount, order.order_id);
       const priced = priceOrder(order, nextLines);
       order.line_items = nextLines;

@@ -13,6 +13,6 @@ import { MediaLibraryRepository } from '../media-library.repository';
   imports: [MerchantModule],
   controllers: [ProductController, StoreUploadImageController, StoreProductCatalogController, MediaController],
   providers: [ProductService, ProductRepository, ProductCsvImportService, MediaLibraryRepository],
-  exports: [MediaLibraryRepository],
+  exports: [ProductService, ProductRepository, MediaLibraryRepository],
 })
 export class ProductModule {}

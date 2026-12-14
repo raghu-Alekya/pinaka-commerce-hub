@@ -31,7 +31,7 @@ function mapAutoRule(record: Record<string, unknown>): DiscountRule {
   return {
     ruleId: `AUTO_${ruleKey(record)}`,
     ruleType: 'auto',
-    productIds: productIds(record.product_id ?? record.product_label),
+    productIds: productIdsFrom(record, 'product_id', 'productId', 'product_ids', 'productIds', 'products', 'product', 'main_product_id', 'product_label'),
     bundlePrice: amount(record.coupon_amount ?? record.amount ?? record.discount),
     requiredQty: 0,
     bundlePriceType: record.discount_type === 'fixed_cart' || record.discount_type === 'price' ? 'price' : 'percentage',
@@ -44,11 +44,11 @@ function mapAutoRule(record: Record<string, unknown>): DiscountRule {
 }
 
 function mapMixMatchRule(record: Record<string, unknown>): DiscountRule {
-  const required = firstId(record.required_product_ids ?? record.required_products ?? record.required_product_id ?? record.product_id);
+  const required = firstIdFrom(record, 'required_product_ids', 'requiredProductIds', 'required_products', 'requiredProducts', 'required_product_id', 'requiredProductId', 'product_id', 'productId');
   return {
     ruleId: `MM_${ruleKey(record)}`,
     ruleType: 'mixmatch',
-    productIds: productIds(record.discount_product_ids ?? record.product_ids),
+    productIds: productIdsFrom(record, 'discount_product_ids', 'discountProductIds', 'discounted_products', 'discountedProducts', 'discount_products', 'discountProducts', 'product_ids', 'productIds', 'products'),
     requiredProductIds: required,
     requiredQty: 0,
     bundlePrice: amount(record.coupon_amount ?? record.amount ?? record.discount),
@@ -64,7 +64,7 @@ function mapMultipackRule(record: Record<string, unknown>, index: number): Disco
   return {
     ruleId: `MP_${record.id ?? record.wordpressId ?? index}`,
     ruleType: 'multipack',
-    productIds: productIds(record.product_id ?? record.main_product_id),
+    productIds: productIdsFrom(record, 'product_id', 'productId', 'product_ids', 'productIds', 'products', 'product', 'main_product_id', 'mainProductId'),
     requiredQty: wholeNumber(record.qty ?? record.quantity ?? record.required_quantity),
     bundlePrice: amount(rawDiscount),
     bundlePriceType: percentage ? 'percentage' : 'price',
@@ -81,11 +81,29 @@ function ruleKey(record: Record<string, unknown>): string | number {
 
 function productIds(value: unknown): string[] {
   const values = Array.isArray(value) ? value : value === undefined || value === null || value === '' ? [] : [value];
-  return [...new Set(values.map(item => uuid(item)).filter((item): item is string => item !== null))];
+  return [...new Set(values.flatMap(item => {
+    if (typeof item === 'string' && item.includes(',')) return item.split(',').map(uuid).filter((id): id is string => id !== null);
+    if (item && typeof item === 'object') {
+      const candidate = item as Record<string, unknown>;
+      return productIds(candidate.id ?? candidate.product_id ?? candidate.productId ?? candidate.product_ids ?? candidate.productIds);
+    }
+    const id = uuid(item);
+    return id ? [id] : [];
+  }))];
 }
 
 function firstId(value: unknown): string | undefined {
   return productIds(value)[0];
+}
+
+function productIdsFrom(record: Record<string, unknown>, ...keys: string[]): string[] {
+  const nested = asRecord(record.payload);
+  return [...new Set([...keys, ...keys.map(key => key.replace(/_([a-z])/g, (_, char: string) => char.toUpperCase()))]
+    .flatMap(key => productIds(record[key] ?? nested[key])))];
+}
+
+function firstIdFrom(record: Record<string, unknown>, ...keys: string[]): string | undefined {
+  return productIdsFrom(record, ...keys)[0];
 }
 
 function uuid(value: unknown): string | null {

@@ -181,72 +181,17 @@ function stableDataSyncJson(value: unknown): string {
   return JSON.stringify(value);
 }
 
-type DataSyncRow = Record<string, any>;
-
-const object = (value: unknown): DataSyncRow => value && typeof value === 'object' && !Array.isArray(value) ? value as DataSyncRow : {};
-
-const array = (value: unknown): any[] => Array.isArray(value) ? value : [];
-
-const dataSyncFlag = (value: unknown): boolean => value === true || value === 1 || value === '1' || value === 'yes';
-
-function formatDataSyncProduct(product: DataSyncRow, configuration: DataSyncRow = {}) {
-  const existingTax = object(product.tax);
-  const taxClass = String(product.tax_class ?? existingTax.tax_class ?? '');
-  const taxStatus = String(product.tax_status ?? existingTax.tax_status ?? '');
-  const taxable = configuration.taxEnabled === false ? false
-    : typeof existingTax.taxable === 'boolean' ? existingTax.taxable : taxStatus === 'taxable';
-  const selectedClass = array(configuration.taxClasses).find(item => item?.slug === (taxClass || 'standard'));
-  const rates = !taxable ? [] : Array.isArray(existingTax.tax_rates) ? existingTax.tax_rates : array(selectedClass?.rates);
-  const terms = (value: unknown) => array(value).map(term => ({ name: String(term?.name ?? ''), slug: String(term?.slug ?? ''), id: term?.id ?? term?.term_id ?? 0 }));
-  return {
-    id: product.id,
-    name: String(product.name ?? ''),
-    sku: String(product.sku ?? ''),
-    price: String(product.price ?? ''),
-    regular_price: String(product.regular_price ?? ''),
-    sale_price: String(product.sale_price ?? ''),
-    categories: terms(product.categories),
-    tags: terms(product.tags),
-    images: array(product.images).map(image => typeof image === 'string' ? image : image?.src).filter(image => typeof image === 'string' && image.length > 0),
-    attributes: array(product.attributes).map(attribute => ({
-      name: String(attribute?.name ?? ''),
-      values: array(attribute?.values ?? attribute?.options),
-      visible: Boolean(attribute?.visible),
-      variation: Boolean(attribute?.variation),
-    })),
-    meta_data: array(product.meta_data).filter(meta => ['_pinaka_discount_amount_auto_apply', '_discount_amount'].includes(meta?.key)).map(meta => ({ id: meta.id ?? 0, key: meta.key, value: meta.value })),
-    variations: product.type === 'variable' ? array(product.variations).map(item => typeof item === 'object' ? item?.id : item).filter(id => id !== undefined && id !== null) : [],
-    type: String(product.type ?? 'simple'),
-    tax: {
-      taxable,
-      tax_class: taxClass,
-      tax_status: taxStatus,
-      tax_rates: rates.map(rate => ({
-        id: rate?.id ?? rate?.rate_id ?? '',
-        label: String(rate?.label ?? rate?.name ?? ''),
-        rate: rate?.rate ?? '',
-        compound: dataSyncFlag(rate?.compound),
-        shipping: dataSyncFlag(rate?.shipping),
-        priority: rate?.priority ?? '',
-        country: rate?.country ?? '',
-        state: rate?.state ?? '',
-        postcode: rate?.postcode ?? '',
-        city: rate?.city ?? '',
-      })),
-    },
-  };
-}
-//
-
 async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
   await db.transaction(async manager => {
     await manager.query('SELECT pg_advisory_xact_lock(724621, 61)');
     await manager.query(`
       CREATE TABLE IF NOT EXISTS public.pos_data_sync_snapshots (
-        store_id uuid PRIMARY KEY, payload jsonb NOT NULL DEFAULT '[]'::jsonb
+        store_id uuid PRIMARY KEY, payload jsonb NOT NULL DEFAULT '[]'::jsonb,
+        categories_payload jsonb NOT NULL DEFAULT '[]'::jsonb
       );
       CREATE TABLE IF NOT EXISTS public.pos_data_sync_events (
         event_id bigserial PRIMARY KEY, store_id uuid NOT NULL, post_id text NOT NULL,
+        post_type varchar(20) NOT NULL DEFAULT 'product',
         event_type varchar(20) NOT NULL, payload jsonb,
         created_at timestamptz NOT NULL DEFAULT now()
       );
@@ -257,6 +202,36 @@ async function ensurePosDataSyncSchema(db: DataSource): Promise<void> {
         delivered_version bigint NOT NULL DEFAULT 0,
         PRIMARY KEY(store_id,device_id)
       );
+    `);
+    await manager.query(`ALTER TABLE public.pos_data_sync_snapshots
+      ADD COLUMN IF NOT EXISTS categories_payload jsonb NOT NULL DEFAULT '[]'::jsonb`);
+    await manager.query(`ALTER TABLE public.pos_data_sync_events
+      ADD COLUMN IF NOT EXISTS post_type varchar(20) NOT NULL DEFAULT 'product'`);
+    // An existing table is not altered by CREATE TABLE IF NOT EXISTS. Older
+    // installations have these tables without keys, which breaks the upserts.
+    await manager.query(`
+      DELETE FROM public.pos_data_sync_snapshots older
+      USING public.pos_data_sync_snapshots newer
+      WHERE older.store_id = newer.store_id AND older.ctid < newer.ctid;
+      CREATE UNIQUE INDEX IF NOT EXISTS pos_data_sync_snapshots_store_id_uq
+        ON public.pos_data_sync_snapshots (store_id);
+
+      WITH ranked AS (
+        SELECT ctid, max(last_sync_version) OVER (PARTITION BY store_id, device_id) AS last_version,
+               max(delivered_version) OVER (PARTITION BY store_id, device_id) AS delivered_version,
+               row_number() OVER (PARTITION BY store_id, device_id ORDER BY ctid DESC) AS row_number
+        FROM public.pos_data_sync_devices
+      )
+      UPDATE public.pos_data_sync_devices device
+      SET last_sync_version = ranked.last_version,
+          delivered_version = ranked.delivered_version
+      FROM ranked WHERE device.ctid = ranked.ctid AND ranked.row_number = 1;
+      DELETE FROM public.pos_data_sync_devices older
+      USING public.pos_data_sync_devices newer
+      WHERE older.store_id = newer.store_id AND older.device_id = newer.device_id
+        AND older.ctid < newer.ctid;
+      CREATE UNIQUE INDEX IF NOT EXISTS pos_data_sync_devices_store_device_uq
+        ON public.pos_data_sync_devices (store_id, device_id);
     `);
   });
 }
@@ -1839,6 +1814,17 @@ export class MerchantRepository implements OnModuleInit {
     if (!this.deviceRepo) {
       throw new ServiceUnavailableException('Database not connected');
     }
+    const serialNumber = data.serialNumber?.trim() || null;
+    if (serialNumber) {
+      const [duplicate] = await this.dataSource.query(
+        `SELECT 1 FROM public.devices
+         WHERE merchant_id::text = $1 AND COALESCE(is_deleted, false) = false
+           AND lower(btrim(serial_number)) = lower($2)
+         LIMIT 1`,
+        [data.merchantId, serialNumber],
+      );
+      if (duplicate) throw new ConflictException('Device serial number already exists for this merchant');
+    }
     const entity = this.deviceRepo.create({
       id: data.id,
       deviceName: data.deviceName || 'Unnamed device',
@@ -1848,7 +1834,7 @@ export class MerchantRepository implements OnModuleInit {
       deviceType: data.deviceType || 'Other',
       merchantId: data.merchantId,
       merchantName: data.merchantName || data.merchantId,
-      serialNumber: data.serialNumber,
+      serialNumber,
       deviceActiveCode: (data as any).deviceActiveCode || `PK-${Math.floor(100000 + Math.random() * 900000)}`,
       status: data.status || 'Active',
       createdAt: data.createdAt || new Date(),
@@ -1896,6 +1882,19 @@ export class MerchantRepository implements OnModuleInit {
     try {
       const current = await this.deviceRepo.findOne({ where: { id } });
       if (!current) throw new NotFoundException('Device not found');
+      const serialNumber = fields.serialNumber?.trim() || null;
+      const merchantId = fields.merchantId ?? current.merchantId;
+      if (serialNumber) {
+        const [duplicate] = await this.dataSource.query(
+          `SELECT 1 FROM public.devices
+           WHERE merchant_id::text = $1 AND id <> $2 AND COALESCE(is_deleted, false) = false
+             AND lower(btrim(serial_number)) = lower($3)
+           LIMIT 1`,
+          [merchantId, id, serialNumber],
+        );
+        if (duplicate) throw new ConflictException('Device serial number already exists for this merchant');
+      }
+      if (fields.serialNumber !== undefined) fields.serialNumber = serialNumber;
       return await this.deviceRepo.save(Object.assign(current, fields));
     } catch (error: any) {
       if (error instanceof NotFoundException) throw error;
@@ -3489,11 +3488,14 @@ private async productDataSyncContext(deviceId: string | undefined, merchantId: s
       WHERE (d.id::text=$1 OR to_jsonb(d)->>'device_code'=$1 OR to_jsonb(d)->>'deviceCode'=$1 OR d.device_id=$1)
         AND COALESCE(d.is_deleted,false)=false AND m.is_deleted=false AND m.is_mapped=true
         AND s.merchant_id::text=$2 AND s.id::text=$3
-      LIMIT 2
     `, [deviceId.trim(), merchantId!.trim(), storeId!.trim()]);
     if (!rows.length) throw new NotFoundException('Device has no active mapping for the specified merchant_id and store_id');
-    if (rows.length > 1) throw new ConflictException('Device has ambiguous store mappings');
-    const row = rows[0];
+    const uniqueRows = new Map<string, { id: string; store_id: string; device_code?: string; legacy_device_code?: string; device_id?: string }>(rows.map((row: { id: string; store_id: string; device_code?: string; legacy_device_code?: string; device_id?: string }) => [
+      `${String(row.id)}:${String(row.store_id)}`,
+      row,
+    ]));
+    if (uniqueRows.size > 1) throw new ConflictException('Device has ambiguous store mappings');
+    const row = uniqueRows.values().next().value!;
     if (actor.role !== 'OWNER') {
       if (actor.storeId !== row.store_id) throw new ForbiddenException('Device does not belong to your store');
       if (actor.deviceId && ![row.id,row.device_code,row.legacy_device_code,row.device_id].filter(value => typeof value === 'string').map(value => value.trim()).includes(actor.deviceId.trim())) throw new ForbiddenException('Device does not match the authenticated session');
@@ -3505,7 +3507,7 @@ private productDataSyncProducts(payload: unknown): Map<string, DataSyncProduct> 
     if (!Array.isArray(payload)) throw new BadRequestException('Store product payload must be a JSON array');
     const products = new Map<string, DataSyncProduct>();
     for (const product of payload) {
-      if (!product || typeof product !== 'object' || !['string', 'number'].includes(typeof product.id) || String(product.id).trim() === '') throw new BadRequestException('Invalid product in store_products payload');
+      if (!product || typeof product !== 'object' || !['string', 'number'].includes(typeof product.id) || String(product.id).trim() === '') throw new BadRequestException('Invalid product in store_product_items sync payload');
       products.set(String(product.id), product);
     }
     return products;
@@ -3518,58 +3520,208 @@ async getProductDataChanges(deviceId: string | undefined, merchantId: string | u
       await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1,61))', [context.storeId]);
       const [table] = await manager.query("SELECT to_regclass('public.store_product_items') AS name");
       if (!table?.name) throw new BadRequestException('Sync products for this store first');
-      const [saved] = await manager.query(`SELECT COALESCE(jsonb_agg(payload || jsonb_build_object('id',id,'name',name,'sku',sku,'type',product_type,'status',status,'regular_price',regular_price,'sale_price',sale_price) ORDER BY updated_at,id),'[]'::jsonb) AS payload,
-        count(*)::int AS product_count FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]);
-      if (!saved?.product_count) throw new BadRequestException('Sync products for this store first');
-      const [taxSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='currency_taxes'",
-        [context.storeId],
-      );
-      const [promotionalSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='promotional_images'",
-        [context.storeId],
-      );
-      const promotionalValue = promotionalSettings?.configuration_value ?? {};
-      const promotionalImages = {
-        enabled: promotionalValue.enabled === true,
-        images: Array.isArray(promotionalValue.images) ? promotionalValue.images : [],
-      };
+      const [saved] = await manager.query(`SELECT COALESCE(jsonb_agg(payload || jsonb_build_object(
+        'id',id,'name',name,'slug',slug,'sku',sku,'type',product_type,'status',status,
+        'regular_price',regular_price::text,'sale_price',sale_price::text,
+        'price',COALESCE(sale_price,regular_price)::text,
+        'date_created',created_at,'date_modified',updated_at) ORDER BY updated_at,id),'[]'::jsonb) AS payload
+        FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]);
       const rawProducts = this.productDataSyncProducts(saved.payload);
-      const formatted = [...rawProducts.values()]
-        .filter(product => product.type !== 'variation' && !product.parent_id)
-        .map(product => formatDataSyncProduct(product, taxSettings?.configuration_value ?? {}));
+      const records = [...rawProducts.values()].filter(product => product.type !== 'variation' && !product.parent_id);
+      const [taxConfiguration, categoryRows, tagRows, attributeRows, termRows] = await Promise.all([
+        this.getStoreProductTaxConfiguration(context.storeId),
+        manager.query(`SELECT category.id::text AS id,category.name,category.slug,category.parent::text AS parent,category.payload,
+            (SELECT COUNT(*)::int FROM public.store_product_categories child WHERE child.store_id=category.store_id
+              AND child.parent=category.id AND COALESCE(child.is_deleted,false)=false) AS child_count,
+            (SELECT COUNT(*)::int FROM public.store_product_items product WHERE product.store_id=category.store_id
+              AND COALESCE(product.is_deleted,false)=false AND (product.payload->>'categoryId'=category.id::text
+                OR EXISTS(SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(product.payload->'categories')='array'
+                  THEN product.payload->'categories' ELSE '[]'::jsonb END) assigned WHERE assigned->>'id'=category.id::text))) AS product_count
+          FROM public.store_product_categories category WHERE category.store_id=$1::uuid AND COALESCE(category.is_deleted,false)=false
+          ORDER BY category.created_at,category.id`, [context.storeId]),
+        manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_tags
+          WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false`, [context.storeId]),
+        manager.query(`SELECT id::text AS id,name,slug FROM public.store_product_attributes
+          WHERE store_id=$1::uuid ORDER BY created_at,id`, [context.storeId]),
+        manager.query(`SELECT term.id::text AS id,term.attribute_id::text AS attribute_id,term.name,term.slug
+          FROM public.store_product_attribute_terms term
+          JOIN public.store_product_attributes attribute ON attribute.id=term.attribute_id
+          WHERE attribute.store_id=$1::uuid ORDER BY term.menu_order,term.name,term.id`, [context.storeId]),
+      ]);
+      const categories = categoryRows.map((row: Record<string, unknown>) =>
+        this.presentStoreCategory(context.storeId, row));
+      const categoriesById = new Map<string, Record<string, unknown>>(
+        categories.map((category: Record<string, unknown>) => [String(category.id), category]),
+      );
+      const tagsById = new Map<string, Record<string, unknown>>(tagRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const attributesById = new Map<string, Record<string, unknown>>(attributeRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const termsById = new Map<string, Record<string, unknown>>(termRows.map((row: Record<string, unknown>) => [String(row.id), row]));
+      const termsByAttribute = new Map<string, Array<Record<string, unknown>>>();
+      for (const term of termRows as Array<Record<string, unknown>>) {
+        const key = String(term.attribute_id);
+        const terms = termsByAttribute.get(key) ?? [];
+        terms.push(term);
+        termsByAttribute.set(key, terms);
+      }
+      const findRef = (value: unknown, byId: Map<string, Record<string, unknown>>) => {
+        const item = this.asRecord(value);
+        const id = String(item?.id ?? value ?? '');
+        if (byId.has(id)) return byId.get(id);
+        const slug = String(item?.slug ?? '').trim().toLowerCase();
+        if (slug) {
+          const match = [...byId.values()].find(row => String(row.slug ?? '').trim().toLowerCase() === slug);
+          if (match) return match;
+        }
+        const name = String(item?.name ?? '').trim().toLowerCase();
+        return name ? [...byId.values()].find(row => String(row.name ?? '').trim().toLowerCase() === name) : undefined;
+      };
+      const resolveAttributes = (value: unknown) => (Array.isArray(value) ? value : []).flatMap((entry: unknown) => {
+        const raw = this.asRecord(entry);
+        const attribute = findRef(entry, attributesById);
+        if (!raw || !attribute) return [];
+        const terms = termsByAttribute.get(String(attribute.id)) ?? [];
+        const resolveTerm = (option: unknown) => {
+          const optionId = this.asRecord(option)?.id ?? option;
+          const byId = termsById.get(String(optionId ?? ''));
+          if (byId && String(byId.attribute_id) === String(attribute.id)) return byId;
+          const name = String(this.asRecord(option)?.name ?? option ?? '').trim().toLowerCase();
+          return terms.find((term: Record<string, unknown>) => String(term.name ?? '').trim().toLowerCase() === name);
+        };
+        const selected = (Array.isArray(raw.term_ids) && raw.term_ids.length ? raw.term_ids : Array.isArray(raw.options) ? raw.options : raw.option !== undefined ? [raw.term_id ?? raw.option] : [])
+          .map(resolveTerm).filter(Boolean) as Array<Record<string, unknown>>;
+        return [{ ...raw, id: attribute.id, name: attribute.name,
+          ...(Object.prototype.hasOwnProperty.call(raw, 'slug') ? { slug: attribute.slug } : {}),
+          ...(Object.prototype.hasOwnProperty.call(raw, 'option') ? { option: selected[0]?.name ?? '' } : {}),
+          ...(Object.prototype.hasOwnProperty.call(raw, 'term_id') ? { term_id: selected[0]?.id ?? null } : {}),
+          ...(Array.isArray(raw.options) ? { options: selected.map(term => term.name) } : {}),
+          ...(Array.isArray(raw.term_ids) ? { term_ids: selected.map(term => term.id) } : {}) }];
+      });
+      const resolveTaxonomies = (product: Record<string, unknown>) => {
+        const categories = (Array.isArray(product.categories) ? product.categories : []).flatMap((entry: unknown) => {
+          const category = findRef(entry, categoriesById);
+          return category ? [{ id: category.id, name: category.name, slug: category.slug }] : [];
+        });
+        const directCategory = findRef({ id: product.categoryId, name: product.categoryName }, categoriesById);
+        if (!categories.length && directCategory) {
+          categories.push({ id: directCategory.id, name: directCategory.name, slug: directCategory.slug });
+        }
+        return { ...product,
+          ...(Object.prototype.hasOwnProperty.call(product, 'categoryId')
+            ? { categoryId: directCategory?.id ?? categories[0]?.id ?? null } : {}),
+          ...(Object.prototype.hasOwnProperty.call(product, 'categoryName')
+            ? { categoryName: directCategory?.name ?? categories[0]?.name ?? null } : {}),
+          categories,
+          tags: Array.isArray(product.tags) ? product.tags.flatMap((entry: unknown) => {
+            const tag = findRef(entry, tagsById);
+            return tag ? [{ ...(this.asRecord(entry) ?? {}), id: tag.id, name: tag.name, slug: tag.slug }] : [];
+          }) : product.tags,
+          attributes: Array.isArray(product.attributes) ? resolveAttributes(product.attributes) : product.attributes,
+          default_attributes: Array.isArray(product.default_attributes) ? resolveAttributes(product.default_attributes) : product.default_attributes,
+        };
+      };
+      const pricedProducts = await this.priceStoreProducts(
+        context.storeId, records.map(resolveTaxonomies), taxConfiguration,
+      );
+      const variableIds = pricedProducts.filter(({ product }) => product.type === 'variable')
+        .map(({ product }) => String(product.id));
+      const childRows: Array<Record<string, unknown>> = variableIds.length
+        ? await manager.query(`SELECT id::text AS id,name,sku,status,regular_price,sale_price,updated_at,payload
+          FROM public.store_product_items WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false
+            AND payload->>'parent_id'=ANY($2::text[])`, [context.storeId, variableIds])
+        : [];
+      const childrenById = new Map(childRows.map(row => [String(row.id), row]));
+      const formatted: Record<string, unknown>[] = [];
+      for (const { product, basePrice, result } of pricedProducts) {
+        const response = this.presentStoreProduct(
+          product, this.categoryForProductTax(product, categoriesById), taxConfiguration,
+        );
+        if (result.ruleId) response.price_html = null;
+        const collection = `/api/v1/stores/${context.storeId}/products`;
+        response._links = {
+          self: [{ href: `${collection}/${String(response.id)}`, targetHints: { allow: ['GET', 'PUT', 'DELETE'] } }],
+          collection: [{ href: collection }],
+        };
+        // Keep child-row precedence inside data sync; the separate variations
+        // endpoint retains its existing presentation behavior.
+        if (response.type === 'variable') {
+          response.variations = (Array.isArray(product.variations) ? product.variations : [])
+            .flatMap(reference => {
+              const embedded = this.asRecord(reference);
+              const id = String(embedded?.id ?? reference ?? '');
+              if (!id) return [];
+              const child = childrenById.get(id);
+              const variation = { ...(embedded ?? {}), ...(this.asRecord(child?.payload) ?? {}),
+                id: child?.id ?? id,
+                ...(child ? { name: child.name, sku: child.sku, status: child.status,
+                  regular_price: child.regular_price, sale_price: child.sale_price,
+                  price: String(child.sale_price ?? child.regular_price ?? ''),
+                  date_modified: child.updated_at } : {}),
+              };
+              const localVariation = resolveTaxonomies(variation);
+              return [this.presentStoreVariation(context.storeId, product, localVariation, taxConfiguration)];
+            });
+        }
+        formatted.push({ ...response, base_price: basePrice, effective_price: result.price,
+          dynamic_pricing_applied: result.ruleId !== null, dynamic_pricing_rule_id: result.ruleId });
+      }
       const current = this.productDataSyncProducts(formatted);
-      const [snapshot] = await manager.query('SELECT payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
-      const previous = this.productDataSyncProducts(snapshot?.payload ?? []);
+      const [snapshot] = await manager.query('SELECT payload,categories_payload FROM public.pos_data_sync_snapshots WHERE store_id=$1::uuid', [context.storeId]);
+      const uuidProductId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+      const previous = new Map(
+        [...this.productDataSyncProducts(snapshot?.payload ?? [])].filter(([id]) => uuidProductId.test(id)),
+      );
+      const previousCategories = this.productDataSyncProducts(snapshot?.categories_payload ?? []);
+      const currentCategories = this.productDataSyncProducts(categories as Array<Record<string, unknown> & { id: string }>);
+      const pendingEvents: Array<{ post_id: string; post_type: 'product' | 'category'; event_type: string; payload: Record<string, unknown> | null }> = [];
       for (const [id, product] of current) {
         if (!previous.has(id) || stableDataSyncJson(previous.get(id)) !== stableDataSyncJson(product)) {
-          await manager.query('INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload) VALUES ($1::uuid,$2,$3,$4::jsonb)', [context.storeId,id,previous.has(id) ? 'updated' : 'created',JSON.stringify(product)]);
+          pendingEvents.push({ post_id: id, post_type: 'product', event_type: previous.has(id) ? 'updated' : 'created', payload: product });
         }
       }
       for (const id of previous.keys()) {
-        if (!current.has(id)) await manager.query("INSERT INTO public.pos_data_sync_events(store_id,post_id,event_type,payload) VALUES ($1::uuid,$2,'deleted',NULL)", [context.storeId,id]);
+        if (!current.has(id)) pendingEvents.push({ post_id: id, post_type: 'product', event_type: 'deleted', payload: null });
       }
-      await manager.query('INSERT INTO public.pos_data_sync_snapshots(store_id,payload) VALUES ($1::uuid,$2::jsonb) ON CONFLICT(store_id) DO UPDATE SET payload=EXCLUDED.payload', [context.storeId,JSON.stringify(formatted)]);
+      for (const [id, category] of currentCategories) {
+        if (!previousCategories.has(id) || stableDataSyncJson(previousCategories.get(id)) !== stableDataSyncJson(category)) {
+          pendingEvents.push({ post_id: id, post_type: 'category', event_type: previousCategories.has(id) ? 'updated' : 'created', payload: category });
+        }
+      }
+      for (const id of previousCategories.keys()) {
+        if (!currentCategories.has(id)) pendingEvents.push({ post_id: id, post_type: 'category', event_type: 'deleted', payload: null });
+      }
+      for (let start = 0; start < pendingEvents.length; start += 500) {
+        await manager.query(`
+          INSERT INTO public.pos_data_sync_events(store_id,post_id,post_type,event_type,payload)
+          SELECT $1::uuid, event->>'post_id', event->>'post_type', event->>'event_type', event->'payload'
+          FROM jsonb_array_elements($2::jsonb) WITH ORDINALITY AS batch(event, position)
+          ORDER BY position
+        `, [context.storeId, JSON.stringify(pendingEvents.slice(start, start + 500))]);
+      }
+      await manager.query(`INSERT INTO public.pos_data_sync_snapshots(store_id,payload,categories_payload)
+        VALUES ($1::uuid,$2::jsonb,$3::jsonb)
+        ON CONFLICT(store_id) DO UPDATE SET payload=EXCLUDED.payload,categories_payload=EXCLUDED.categories_payload`,
+      [context.storeId,JSON.stringify(formatted),JSON.stringify(categories)]);
       await manager.query('INSERT INTO public.pos_data_sync_devices(store_id,device_id) VALUES ($1::uuid,$2::uuid) ON CONFLICT DO NOTHING', [context.storeId,context.deviceId]);
       const [device] = await manager.query('SELECT last_sync_version FROM public.pos_data_sync_devices WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId]);
       const rows = await manager.query(`
         SELECT * FROM (
-          SELECT DISTINCT ON(post_id) event_id,event_type,post_id,payload
-          FROM public.pos_data_sync_events WHERE store_id=$1::uuid AND event_id>$2::bigint
+          SELECT DISTINCT ON(post_id) event_id,event_type,post_id,post_type,payload
+          FROM public.pos_data_sync_events
+          WHERE store_id=$1::uuid AND event_id>$2::bigint
+            AND post_id ~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
           ORDER BY post_id,event_id DESC
         ) latest ORDER BY event_id
       `, [context.storeId,device.last_sync_version]);
       const changes = rows.map((row: any) => {
         const version = Number(row.event_id);
         if (!Number.isSafeInteger(version)) throw new ConflictException('Sync version exceeds supported integer range');
-        const numericId = Number(row.post_id);
-        return { event_version: version, event_type: row.event_type, post_id: Number.isSafeInteger(numericId) ? numericId : row.post_id, post_type: 'product', data: row.payload === null ? null : formatDataSyncProduct(row.payload, taxSettings?.configuration_value ?? {}) };
+        return { event_version: version, event_type: row.event_type, post_id: String(row.post_id), post_type: row.post_type, data: row.payload };
       });
       const lastVersion = Number(device.last_sync_version);
       if (!Number.isSafeInteger(lastVersion)) throw new ConflictException('Sync version exceeds supported integer range');
       const delivered = changes.length ? changes[changes.length-1].event_version : lastVersion;
       await manager.query('UPDATE public.pos_data_sync_devices SET delivered_version=GREATEST(delivered_version,$3::bigint) WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId,delivered]);
-      return { status: true, device_id: context.label, last_sync_version: lastVersion, changes, promotional_images: promotionalImages };
+      return { status: true, device_id: context.label, last_sync_version: lastVersion, changes };
     });
   }
 
@@ -3582,20 +3734,11 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       if (!device) throw new BadRequestException('Call get-data-changes before acknowledging');
       if (version! < Number(device.last_sync_version) || version! > Number(device.delivered_version)) throw new BadRequestException('Version must be between the acknowledged and delivered versions');
       await manager.query('UPDATE public.pos_data_sync_devices SET last_sync_version=$3::bigint WHERE store_id=$1::uuid AND device_id=$2::uuid', [context.storeId,context.deviceId,version]);
-      const [promotionalSettings] = await manager.query(
-        "SELECT configuration_value FROM public.store_pos_configurations WHERE store_id=$1::uuid AND configuration_name='promotional_images'",
-        [context.storeId],
-      );
-      const promotionalValue = promotionalSettings?.configuration_value ?? {};
       return {
         status: true,
         message: 'Sync version updated successfully',
         device_id: context.label,
         last_sync_version: version,
-        promotional_images: {
-          enabled: promotionalValue.enabled === true,
-          images: Array.isArray(promotionalValue.images) ? promotionalValue.images : [],
-        },
       };
     });
   }
@@ -3660,6 +3803,123 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
        WHERE store_id = $1::uuid
          AND COALESCE(is_deleted, false) = false
     `, [storeId, String(productId)]);
+  }
+
+  /**
+   * Local-catalog product lookup used when a store has no live WordPress
+   * connection. Matches either the row UUID or the WooCommerce-style numeric id
+   * kept in the payload.
+   */
+  async findLocalCatalogProduct(storeId: string, productId: string | number) {
+    const [row] = await this.dataSource.query(
+      `SELECT id::text AS "rowId", payload
+         FROM public.store_product_items
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+          AND (id::text = $2 OR payload->>'id' = $2 OR payload->>'wordpress_id' = $2)
+        LIMIT 1`,
+      [storeId, String(productId)],
+    );
+    return row ?? null;
+  }
+
+  /** Allocates a unique numeric id for a locally created product. */
+  async nextLocalProductId(storeId: string): Promise<string> {
+    let candidate = Date.now();
+    for (;;) {
+      const [row] = await this.dataSource.query(
+        `SELECT 1 FROM public.store_product_items
+          WHERE store_id = $1::uuid AND (id::text = $2 OR payload->>'id' = $2)
+          LIMIT 1`,
+        [storeId, String(candidate)],
+      );
+      if (!row) return String(candidate);
+      candidate += 1;
+    }
+  }
+
+  /**
+   * Creates or updates a product directly in the local PCH catalog. Used by the
+   * legacy WooCommerce-shaped endpoints when the store is not connected.
+   */
+  async saveLocalCatalogProduct(params: {
+    storeId: string;
+    productId: string;
+    payload: Record<string, any>;
+    actorId?: string;
+  }): Promise<Record<string, any>> {
+    const { storeId, productId, payload: raw, actorId } = params;
+    const name = String(raw?.name ?? '').trim();
+    if (!name) throw new BadRequestException('name is required');
+    const payload: Record<string, any> = { ...raw };
+    const sku = payload.sku == null || String(payload.sku).trim() === ''
+      ? null
+      : String(payload.sku).trim();
+    const slug = payload.slug
+      ? String(payload.slug)
+      : name.normalize('NFKC').toLowerCase()
+          .replace(/[^\p{L}\p{N}]+/gu, '-')
+          .replace(/^-|-$/g, '');
+    const productType = String(payload.type ?? 'simple');
+    const rawStatus = String(payload.status ?? 'publish').toLowerCase();
+    const inactive = ['draft', 'private', 'pending', 'inactive'].includes(rawStatus);
+    const status = inactive ? 'inactive' : 'active';
+    const regularPrice = payload.regular_price == null || payload.regular_price === ''
+      ? '0'
+      : String(payload.regular_price);
+    const salePrice = payload.sale_price == null || payload.sale_price === ''
+      ? null
+      : String(payload.sale_price);
+
+    payload.id = productId;
+    payload.wordpress_id = productId;
+    payload.name = name;
+    payload.sku = sku ?? '';
+    payload.slug = slug;
+    payload.type = productType;
+    payload.status = payload.status ?? (inactive ? 'draft' : 'publish');
+
+    const existing = await this.findLocalCatalogProduct(storeId, productId);
+    try {
+      if (existing) {
+        await this.dataSource.query(
+          `UPDATE public.store_product_items
+              SET sku = $2, name = $3, slug = $4, product_type = $5, status = $6,
+                  regular_price = $7, sale_price = $8, payload = $9::jsonb,
+                  updated_by = $10, updated_at = now(), is_deleted = false
+            WHERE id = $1::uuid`,
+          [existing.rowId, sku, name, slug, productType, status, regularPrice, salePrice, JSON.stringify(payload), actorId ?? null],
+        );
+      } else {
+        await this.dataSource.query(
+          `INSERT INTO public.store_product_items
+             (store_id, sku, name, slug, product_type, status, regular_price, sale_price,
+              payload, created_by, updated_by)
+           VALUES ($1::uuid, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $10)`,
+          [storeId, sku, name, slug, productType, status, regularPrice, salePrice, JSON.stringify(payload), actorId ?? null],
+        );
+      }
+    } catch (error: unknown) {
+      const code = (error as { code?: string; driverError?: { code?: string } })?.code
+        ?? (error as { driverError?: { code?: string } })?.driverError?.code;
+      if (code === '23505') {
+        throw new BadRequestException('A product with this SKU already exists in this store');
+      }
+      throw error;
+    }
+    return payload;
+  }
+
+  /** Removes a product from the local PCH catalog by row UUID or numeric id. */
+  async deleteLocalCatalogProduct(storeId: string, productId: string | number): Promise<boolean> {
+    await this.dataSource.query(
+      `UPDATE public.store_product_items
+          SET is_deleted = true, status = 'inactive', updated_at = now(),
+              payload = COALESCE(payload, '{}'::jsonb) || jsonb_build_object('status', 'inactive')
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+          AND (id::text = $2 OR payload->>'id' = $2 OR payload->>'wordpress_id' = $2)`,
+      [storeId, String(productId)],
+    );
+    return true;
   }
 
   async upsertStoreProductRecords(
@@ -4089,21 +4349,30 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       pos_tax_percent: string;
     }>;
   }> {
-    const rows = await this.dataSource.query(
-      `SELECT payload || jsonb_build_object('id',id,'name',name,'slug',COALESCE(slug,''),'parent',COALESCE(parent::text,'0')) AS category
-       FROM public.store_product_categories
-       WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
-       ORDER BY created_at,id`,
-      [storeId],
-    );
-    return this.presentCategoriesWithTax(rows.map((row: { category: unknown }) => row.category));
+    const [rows, taxConfiguration] = await Promise.all([
+      this.dataSource.query(
+        `SELECT (CASE WHEN jsonb_typeof(payload) = 'object' THEN payload ELSE '{}'::jsonb END)
+                  || jsonb_build_object(
+                       'id',id::text,
+                       'name',name,
+                       'slug',COALESCE(slug,''),
+                       'parent',COALESCE(parent::text,'0')
+                     ) AS category
+         FROM public.store_product_categories
+         WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
+         ORDER BY created_at,id`,
+        [storeId],
+      ),
+      this.getStoreProductTaxConfiguration(storeId),
+    ]);
+    return this.presentCategoriesWithTax(rows.map((row: { category: unknown }) => row.category), taxConfiguration);
   }
 
-  private presentCategoriesWithTax(value: unknown) {
+  private presentCategoriesWithTax(value: unknown, taxConfiguration: StoreProductTaxConfiguration | null = null) {
     const source = this.categoryTaxList(value);
     return {
       status: 'success' as const,
-      categories: source.map(item => this.presentCategoryWithTax(item)),
+      categories: source.map(item => this.presentCategoryWithTax(item, taxConfiguration)),
     };
   }
 
@@ -4148,7 +4417,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     return categories;
   }
 
-  private presentCategoryWithTax(value: unknown) {
+  private presentCategoryWithTax(value: unknown, taxConfiguration: StoreProductTaxConfiguration | null = null) {
     const record = value && typeof value === 'object' ? value as Record<string, unknown> : {};
     const image = record.image;
     const imageSrc = image && typeof image === 'object'
@@ -4162,7 +4431,25 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const id = String(record.id ?? '').trim();
     const parent = String(record.parent ?? '0');
     const count = Number(record.count ?? 0);
-    const taxPercent = record.pos_tax_percent ?? record.posTaxPercent;
+    const taxClassCandidates = [record.pos_tax_class, record.posTaxClass, record.tax_class, record.taxClass];
+    const taxClass = taxClassCandidates.map(candidate => {
+      const object = this.asRecord(candidate);
+      const name = object ? object.slug ?? object.name ?? object.label : candidate;
+      const text = typeof name === 'string' ? name.trim() : '';
+      return text === '[object Object]' ? '' : text;
+    }).find(Boolean) ?? '';
+    const explicitPercent = record.pos_tax_percent ?? record.posTaxPercent ?? record.tax_percent ?? record.taxPercent;
+    const classPercent = taxClassCandidates.map(candidate => {
+      const object = this.asRecord(candidate);
+      return object?.rate ?? object?.percent ?? object?.taxRate;
+    }).find(candidate => candidate !== undefined && candidate !== null && candidate !== '');
+    const configuredClass = taxClass
+      ? taxConfiguration?.taxClasses.find(item => this.taxClassKey(item.name) === this.taxClassKey(taxClass))
+      : undefined;
+    const explicitRate = this.numberOrNull(this.asRecord(explicitPercent)?.rate ?? explicitPercent);
+    const classRate = this.numberOrNull(classPercent);
+    const taxPercent = explicitRate ?? classRate ?? configuredClass?.rate;
+    const percentText = taxPercent === undefined || taxPercent === null ? '' : String(taxPercent);
     return {
       id: id || null,
       name: String(record.name ?? ''),
@@ -4171,8 +4458,8 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       description: String(record.description ?? ''),
       count: Number.isFinite(count) ? count : 0,
       image: imageUrl || null,
-      pos_tax_class: String(record.pos_tax_class ?? record.posTaxClass ?? ''),
-      pos_tax_percent: taxPercent == null ? '' : String(taxPercent),
+      pos_tax_class: taxClass,
+      pos_tax_percent: percentText,
     };
   }
 
@@ -4377,13 +4664,29 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const base = this.presentStoreProduct({ ...variation, id, type: 'variation',
       price: variation.price ?? (salePrice || regularPrice) }, null, taxConfiguration);
     const collection = `/api/v1/stores/${storeId}/products/${parent.id}/variations`;
+    const optionText = (value: unknown): string | null => {
+      const record = this.asRecord(value);
+      if (record) {
+        for (const key of ['option', 'name', 'value', 'slug']) {
+          const resolved = optionText(record[key]);
+          if (resolved) return resolved;
+        }
+        return null;
+      }
+      const text = this.textOrNull(value);
+      return text && text !== '[object Object]' ? text : null;
+    };
     const options = Array.isArray(variation.attributes) ? variation.attributes.map((attribute) =>
-      this.textOrNull(this.asRecord(attribute)?.option ?? this.asRecord(attribute)?.value ?? attribute)).filter(Boolean) : [];
+      optionText(this.asRecord(attribute)?.option ?? this.asRecord(attribute)?.value ?? attribute)).filter(Boolean) : [];
+    const savedName = this.textOrNull(variation.name);
+    const variationName = savedName && !savedName.includes('[object Object]')
+      ? savedName
+      : [parent.name, options.join(' / ') || variation.sku || 'Variation'].filter(Boolean).join(' - ');
     const result: Record<string, unknown> = {
       ...base,
       id,
       type: 'variation',
-      name: variation.name || [parent.name, options.join(' / ') || variation.sku || 'Variation'].filter(Boolean).join(' - '),
+      name: variationName,
       parent_id: String(parent.id),
       price: variation.price == null || variation.price === '' ? salePrice || regularPrice : String(variation.price),
       regular_price: regularPrice,
@@ -4902,7 +5205,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     taxClass: { name: string; rate: number } | null;
   } {
     const price = this.numberOrNull(product.price);
-    if (!configuration || !configuration.taxEnabled) {
+    if (!configuration || !configuration.taxEnabled || product.tax_status === 'none' || product.tax_status === 'shipping') {
       return {
         applicable: false,
         rate: 0,

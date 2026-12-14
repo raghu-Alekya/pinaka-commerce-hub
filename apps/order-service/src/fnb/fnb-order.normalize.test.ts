@@ -129,6 +129,13 @@ test('created_via takeaway selects the takeaway parent when order_type is omitte
   assert.equal(document.created_via, 'takeaway');
 });
 
+test('flag_type parent_takeaway_order selects takeaway when order_type and created_via are omitted', () => {
+  const document = normalizeFnbCreateOrder({ flag_type: 'parent_takeaway_order' }, at);
+  assert.equal(document.order_type, 'takeaway');
+  assert.equal(document.table_id, null);
+  assert.equal(document.zone_id, null);
+});
+
 test('dine-in requires table_id and zone_id', () => {
   assert.throws(
     () => normalizeFnbCreateOrder({ zone_id: 'zone-1' }, at),

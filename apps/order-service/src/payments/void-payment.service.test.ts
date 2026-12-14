@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
 import { OrderRepository } from '../order.repository';
 import { PaymentGatewayClient } from './payment-gateway.client';
 import {
   KICKBACK_SALE_URL,
+  chargePayroc,
+  continuePayroc,
   payrocIdempotencyKey,
   voidKickback,
   voidPayroc,
@@ -337,4 +342,180 @@ test('Kickback void posts a full void and does not send a refund or an amount', 
   assert.equal(params.get('transactionid'), 'KB1');
   assert.equal(params.get('amount'), null);
   assert.equal(params.get('security_key'), 'kb-secret');
+});
+
+test('a completed Payroc instruction reads the payment from its payment link', async () => {
+  const calls: string[] = [];
+  const fetchImpl: FetchLike = async (url) => {
+    const target = String(url);
+    calls.push(target);
+    if (target.includes('identity')) return Response.json({ access_token: 'token-1' });
+    if (target.endsWith('/payment-instructions')) {
+      return Response.json({
+        paymentInstructionId: 'f344b63a27ce0b761ec0f7e5a6ded0fe',
+        status: 'inProgress',
+        link: { rel: 'self', method: 'GET', href: `${target}/f344b63a27ce0b761ec0f7e5a6ded0fe` },
+      }, { status: 202 });
+    }
+    if (target.includes('/payment-instructions/')) {
+      return Response.json({
+        paymentInstructionId: 'f344b63a27ce0b761ec0f7e5a6ded0fe',
+        status: 'completed',
+        link: { rel: 'payment', method: 'GET', href: 'https://api.payroc.com/v1/payments/M2MJOG6O2Y' },
+      });
+    }
+    if (target === 'https://api.uat.payroc.com/v1/payments/M2MJOG6O2Y') {
+      return Response.json({ status: 404, title: 'Not found', detail: 'Resource not found' }, { status: 404 });
+    }
+    if (target === 'https://api.payroc.com/v1/payments/M2MJOG6O2Y') {
+      return Response.json({
+        paymentId: 'M2MJOG6O2Y',
+        transactionResult: { status: 'ready', responseCode: 'A', responseMessage: 'Approved' },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const outcome = await chargePayroc({
+    deviceId: '25AE00000571',
+    terminalId: 'TERM1',
+    secretKey: 'payroc-secret',
+    identityUrl: 'https://identity.uat.payroc.com/authorize',
+    apiOrigin: 'https://api.uat.payroc.com',
+    amount: 200,
+    orderId: '1745',
+    operator: 'cashier',
+  }, fetchImpl, new Map());
+  assert.equal(outcome.kind, 'approved');
+  if (outcome.kind === 'approved') assert.equal(outcome.transactionId, 'M2MJOG6O2Y');
+  assert.equal(calls.includes('https://api.payroc.com/v1/payments/M2MJOG6O2Y'), true);
+});
+
+test('an in-progress Payroc instruction is read again until the payment is completed', async () => {
+  let instructionReads = 0;
+  const fetchImpl: FetchLike = async (url) => {
+    const target = String(url);
+    if (target.includes('identity')) return Response.json({ access_token: 'token-1' });
+    if (target.endsWith('/payment-instructions')) {
+      return Response.json({
+        paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+        status: 'inProgress',
+      }, { status: 202 });
+    }
+    if (target.includes('/payment-instructions/')) {
+      instructionReads += 1;
+      if (instructionReads < 3) {
+        return Response.json({
+          paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+          status: 'inProgress',
+        });
+      }
+      return Response.json({
+        paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+        status: 'completed',
+        link: { rel: 'payment', method: 'GET', href: 'https://api.uat.payroc.com/v1/payments/M2MJOG6O2Y' },
+      });
+    }
+    if (target === 'https://api.uat.payroc.com/v1/payments/M2MJOG6O2Y') {
+      return Response.json({
+        paymentId: 'M2MJOG6O2Y',
+        transactionResult: { status: 'ready', responseCode: 'A', responseMessage: 'Approved' },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const outcome = await chargePayroc({
+    deviceId: '25AE00000571',
+    terminalId: 'TERM1',
+    secretKey: 'payroc-secret',
+    identityUrl: 'https://identity.uat.payroc.com/authorize',
+    apiOrigin: 'https://api.uat.payroc.com',
+    amount: 9.85,
+    orderId: '5748',
+    operator: 'cashier',
+  }, fetchImpl, new Map(), { pollIntervalMs: 0 });
+  assert.equal(instructionReads, 3);
+  assert.equal(outcome.kind, 'approved');
+  if (outcome.kind === 'approved') assert.equal(outcome.transactionId, 'M2MJOG6O2Y');
+});
+
+test('a finished Payroc instruction is completed when it is read again', async () => {
+  const fetchImpl: FetchLike = async (url) => {
+    const target = String(url);
+    if (target.includes('identity')) return Response.json({ access_token: 'token-1' });
+    if (target.includes('/payment-instructions/')) {
+      return Response.json({
+        paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+        status: 'completed',
+        link: { rel: 'payment', method: 'GET', href: 'https://api.uat.payroc.com/v1/payments/M2MJOG6O2Y' },
+      });
+    }
+    if (target.endsWith('/payments/M2MJOG6O2Y')) {
+      return Response.json({
+        paymentId: 'M2MJOG6O2Y',
+        transactionResult: { status: 'ready', responseCode: 'A', responseMessage: 'Approved' },
+      });
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+  const outcome = await continuePayroc({
+    secretKey: 'payroc-secret',
+    identityUrl: 'https://identity.uat.payroc.com/authorize',
+    apiOrigin: 'https://api.uat.payroc.com',
+    instructionId: '14b00075fc4b48d1171827cc9e344c01',
+  }, fetchImpl, new Map());
+  assert.equal(outcome.kind, 'approved');
+  if (outcome.kind === 'approved') assert.equal(outcome.transactionId, 'M2MJOG6O2Y');
+});
+
+test('Payroc calls and replies are written to the payment log without the access token', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'payroc-log-'));
+  const file = join(dir, 'payroc-payments.log');
+  const previous = process.env.PAYROC_PAYMENT_LOG;
+  process.env.PAYROC_PAYMENT_LOG = file;
+  try {
+    const fetchImpl: FetchLike = async (url) => {
+      const target = String(url);
+      if (target.includes('identity')) return Response.json({ access_token: 'token-1' });
+      if (target.endsWith('/payment-instructions')) {
+        return Response.json({
+          paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+          status: 'inProgress',
+        }, { status: 202 });
+      }
+      if (target.includes('/payment-instructions/')) {
+        return Response.json({
+          paymentInstructionId: '14b00075fc4b48d1171827cc9e344c01',
+          status: 'completed',
+          link: { rel: 'payment', method: 'GET', href: 'https://api.uat.payroc.com/v1/payments/M2MJOG6O2Y' },
+        });
+      }
+      return Response.json({
+        paymentId: 'M2MJOG6O2Y',
+        transactionResult: { status: 'ready', responseCode: 'A', responseMessage: 'Approved' },
+      });
+    };
+    const outcome = await chargePayroc({
+      deviceId: '25AE00000571',
+      terminalId: 'TERM1',
+      secretKey: 'payroc-secret-do-not-log',
+      identityUrl: 'https://identity.uat.payroc.com/authorize',
+      apiOrigin: 'https://api.uat.payroc.com',
+      amount: 9.85,
+      orderId: '5748',
+      operator: 'cashier',
+    }, fetchImpl, new Map(), { pollIntervalMs: 0, maxPolls: 2 });
+    const text = readFileSync(file, 'utf8');
+    assert.equal(outcome.kind, 'approved');
+    assert.match(text, /"event":"payroc_http_request"/);
+    assert.match(text, /"event":"payroc_http_response"/);
+    assert.match(text, /"status":"completed"/);
+    assert.match(text, /M2MJOG6O2Y/);
+    assert.equal(text.includes('Bearer'), false);
+    assert.equal(text.includes('token-1'), false);
+    assert.equal(text.includes('payroc-secret-do-not-log'), false);
+  } finally {
+    if (previous === undefined) delete process.env.PAYROC_PAYMENT_LOG;
+    else process.env.PAYROC_PAYMENT_LOG = previous;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

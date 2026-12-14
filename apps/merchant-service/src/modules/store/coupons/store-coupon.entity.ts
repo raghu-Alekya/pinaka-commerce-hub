@@ -17,6 +17,7 @@ export class StoreCouponEntity {
   @Column({ name: 'date_expires', type: 'timestamptz', nullable: true }) dateExpires?: Date | null;
   @Column({ name: 'individual_use', type: 'boolean', default: false }) individualUse!: boolean;
   @Column({ name: 'product_ids', type: 'jsonb', default: () => "'[]'::jsonb" }) productIds!: string[];
+  @Column({ name: 'required_product_ids', type: 'jsonb', default: () => "'[]'::jsonb" }) requiredProductIds!: string[];
   @Column({ name: 'excluded_product_ids', type: 'jsonb', default: () => "'[]'::jsonb" }) excludedProductIds!: string[];
   @Column({ name: 'usage_limit', type: 'integer', nullable: true }) usageLimit?: number | null;
   @Column({ name: 'usage_limit_per_user', type: 'integer', nullable: true }) usageLimitPerUser?: number | null;

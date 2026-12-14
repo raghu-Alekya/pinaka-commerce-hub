@@ -47,8 +47,10 @@ export class StorePosConfigurationsService {
     current: Record<string, unknown>,
     incoming: Record<string, unknown>,
   ): Record<string, unknown> {
-    // General currency/tax saves omit the separately managed WordPress classes.
-    return name === 'currency_taxes' ? { ...current, ...incoming } : incoming;
+    // Currency/tax and loyalty edits preserve configuration keys not shown in their forms.
+    return name === 'currency_taxes' || name === 'store_loyalty'
+      ? { ...current, ...incoming }
+      : incoming;
   }
 
   /** Accepts a store UUID or a store code such as STORE-001. */
