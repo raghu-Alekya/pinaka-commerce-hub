@@ -601,6 +601,8 @@ export class AppController {
       input,
       request,
       image,
+      undefined,
+      true,
     );
   }
 
@@ -621,6 +623,7 @@ export class AppController {
       request,
       image,
       productId,
+      true,
     );
   }
 
@@ -680,17 +683,21 @@ export class AppController {
   }
 
   private async mutateStoreProduct(merchantId: string, storeId: string, input: Record<string, unknown>,
-    request: { headers?: Record<string, unknown>; user?: { id?: string; merchantId?: string; storeId?: string; role?: string } }, image?: ProductImageUpload, productId?: string) {
+    request: { headers?: Record<string, unknown>; user?: { id?: string; merchantId?: string; storeId?: string; role?: string } }, image?: ProductImageUpload, productId?: string, pchOnly = false) {
     if (productId !== undefined && !/^(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.test(productId)) {
-      throw new BadRequestException('productId must be a positive WooCommerce product ID or a catalog UUID');
+      throw new BadRequestException('productId must be a positive product ID or a PCH catalog UUID');
     }
     const store = await this.resolveCatalogStore(merchantId, storeId, request.user);
-    const params = await this.optionalCatalogParams(store.id);
+    const params = pchOnly ? null : await this.optionalCatalogParams(store.id);
     if (!input || typeof input !== 'object' || Array.isArray(input)) throw new BadRequestException('Provide a product JSON object');
     input = this.prepareProductInput(input, request);
+    if (pchOnly) input = this.normalizeProductInput(input);
     // No usable WordPress connection: persist the product in the local PCH catalog
     // using the same product pipeline as the connector product APIs.
-    if (!params) return this.mutateLocalProduct(store, input, image, request.user?.id, productId);
+    if (!params) {
+      if (pchOnly) input = await this.resolvePchProductTaxonomies(store.id, input);
+      return this.mutateLocalProduct(store, input, image, request.user?.id, productId);
+    }
     if (productId !== undefined && !/^[1-9]\d*$/.test(productId)) {
       throw new BadRequestException('A connected store requires a positive WooCommerce product ID');
     }
@@ -910,6 +917,55 @@ export class AppController {
       source: 'local',
       message: 'Product created in the local PCH catalog (WordPress is not connected).',
     };
+  }
+
+  /** Resolves POS category names or IDs to this store's PCH category UUIDs. */
+  private async resolvePchProductTaxonomies(
+    storeId: string,
+    input: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    if (input.categories === undefined) return input;
+    if (!Array.isArray(input.categories)) {
+      throw new BadRequestException('categories must be an array');
+    }
+    const db = this.merchantRepository.requireDataSource();
+    const rows = await db.query(
+      `SELECT id::text AS id, name, slug FROM public.store_product_categories
+        WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false`,
+      [storeId],
+    );
+    const categories = input.categories.map((item: any) => {
+      const value = typeof item === 'string' ? item.trim() : String(item?.id ?? item?.name ?? '').trim();
+      const found = rows.find((row: any) =>
+        String(row.id).toLowerCase() === value.toLowerCase() ||
+        String(row.name ?? '').trim().toLowerCase() === value.toLowerCase() ||
+        String(row.slug ?? '').trim().toLowerCase() === value.toLowerCase(),
+      );
+      if (!found) {
+        throw new BadRequestException(`Category '${value}' does not exist in this store's PCH catalog`);
+      }
+      return { ...(item && typeof item === 'object' && !Array.isArray(item) ? item : {}), id: found.id };
+    });
+    const resolved: Record<string, unknown> = { ...input, categories };
+    if (input.tags !== undefined) {
+      if (!Array.isArray(input.tags)) throw new BadRequestException('tags must be an array');
+      const tags = await db.query(
+        `SELECT id::text AS id, name, slug FROM public.store_product_tags
+          WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false`,
+        [storeId],
+      );
+      resolved.tags = input.tags.map((item: any) => {
+        const value = typeof item === 'string' ? item.trim() : String(item?.id ?? item?.name ?? '').trim();
+        const found = tags.find((row: any) =>
+          String(row.id).toLowerCase() === value.toLowerCase() ||
+          String(row.name ?? '').trim().toLowerCase() === value.toLowerCase() ||
+          String(row.slug ?? '').trim().toLowerCase() === value.toLowerCase(),
+        );
+        if (!found) throw new BadRequestException(`Tag '${value}' does not exist in this store's PCH catalog`);
+        return { ...(item && typeof item === 'object' && !Array.isArray(item) ? item : {}), id: found.id };
+      });
+    }
+    return resolved;
   }
 
   /** Applies the connector API's DTO validation and whitelisting to a raw body. */
