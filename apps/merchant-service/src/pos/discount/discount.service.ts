@@ -1,7 +1,7 @@
 import { DataSource, EntityManager } from 'typeorm';
 import { createMissingTables } from '@pinaka-delivery-hub/database';
 import { StoreDiscountEntity } from '../../entities/store-discount.entity';
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { MerchantRepository } from '../../modules/merchant/merchant.repository';
 import { mapDiscountRules } from './discount-rule.model';
@@ -137,6 +137,10 @@ export class DiscountService implements OnModuleInit {
     const id = randomUUID();
     const record = this.canonicalizeRequestRecord({ ...input, ...body, id, type: group });
     await this.saveDiscount(store.id, group, record);
+    const saved = await this.readDiscountPayload(store.id);
+    if (!(saved[group] ?? []).some((item: Record<string, unknown>) => this.discountMatchesId(item, id))) {
+      throw new ServiceUnavailableException('Discount could not be verified in store_discounts');
+    }
     return { success: true, message: group === 'multipack' ? 'Multipack discount saved successfully.' : 'Discount created successfully.', id, discount_id: id };
   }
 
@@ -617,7 +621,8 @@ export class DiscountService implements OnModuleInit {
         RETURNING id`,
       [storeId, JSON.stringify(canonicalPayload)],
     );
-    if (!updated.length) {
+    const updatedRows = Array.isArray(updated[0]) ? updated[0] : updated;
+    if (!updatedRows.length) {
       await manager.query(
         `INSERT INTO public.store_discounts (store_id,payload) VALUES ($1::uuid,$2::jsonb)`,
         [storeId, JSON.stringify(canonicalPayload)],
