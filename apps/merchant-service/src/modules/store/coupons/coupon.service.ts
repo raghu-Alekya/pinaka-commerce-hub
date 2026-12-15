@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException, 
 import { DataSource, Repository } from 'typeorm';
 import { postgresConnectionOptions } from '@pinaka-delivery-hub/database';
 import { CouponInputDto } from './coupon.dto';
-import { CouponSyncStatus, StoreCouponEntity } from './store-coupon.entity';
+import { StoreCouponEntity } from './store-coupon.entity';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -15,28 +15,7 @@ export class CouponService implements OnModuleInit {
     try {
       this.dataSource = new DataSource({ ...postgresConnectionOptions([StoreCouponEntity]), synchronize: true });
       await this.dataSource.initialize();
-      await this.dataSource.query(`
-        UPDATE public.store_coupons AS coupon
-           SET required_product_ids = (
-            SELECT meta->'value' AS value
-              FROM jsonb_array_elements(CASE
-                WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
-                  THEN coupon.woocommerce_payload->'meta_data'
-                ELSE '[]'::jsonb END) AS meta
-             WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
-               AND jsonb_typeof(meta->'value') = 'array'
-             LIMIT 1
-          )
-         WHERE coupon.required_product_ids = '[]'::jsonb
-           AND EXISTS (
-             SELECT 1 FROM jsonb_array_elements(CASE
-               WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
-                 THEN coupon.woocommerce_payload->'meta_data'
-               ELSE '[]'::jsonb END) AS meta
-              WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
-                AND jsonb_typeof(meta->'value') = 'array'
-           )
-      `);
+      await this.dataSource.query(`ALTER TABLE public.store_coupons ADD COLUMN IF NOT EXISTS coupon_metadata jsonb`);
       await this.dataSource.query(`
         DO $$ DECLARE constraint_kind "char"; BEGIN
           SELECT c.contype INTO constraint_kind FROM pg_constraint c
@@ -59,11 +38,6 @@ export class CouponService implements OnModuleInit {
     await this.assertCodeAvailable(input.storeId, input.code);
     const coupon = repo.create({
       ...this.fromInput(input),
-      woocommerceCouponId: null,
-      syncStatus: CouponSyncStatus.SYNCED,
-      syncError: null,
-      lastSyncAt: new Date(),
-      source: 'PCH',
     });
     return repo.save(coupon);
   }
@@ -78,14 +52,9 @@ export class CouponService implements OnModuleInit {
     const localInput = {
       ...input,
       requiredProductIds: input.requiredProductIds ?? coupon.requiredProductIds,
-      meta_data: input.meta_data ?? coupon.woocommercePayload?.meta_data as Record<string, unknown>[] | undefined,
+      meta_data: input.meta_data ?? coupon.couponMetadata?.meta_data as Record<string, unknown>[] | undefined,
     };
     Object.assign(coupon, this.fromInput(localInput), {
-      woocommerceCouponId: null,
-      syncStatus: CouponSyncStatus.SYNCED,
-      syncError: null,
-      lastSyncAt: new Date(),
-      source: 'PCH',
       deletedAt: null,
     });
     return this.repository().save(coupon);
@@ -113,18 +82,11 @@ export class CouponService implements OnModuleInit {
   async remove(id: string) {
     const coupon = await this.get(id);
     coupon.deletedAt ||= new Date();
-    coupon.syncStatus = CouponSyncStatus.DELETED;
-    coupon.syncError = null;
-    coupon.lastSyncAt = new Date();
-    coupon.source = 'PCH';
     return this.repository().save(coupon);
   }
 
   async retry(id: string) {
     const coupon = await this.get(id);
-    coupon.syncStatus = coupon.deletedAt ? CouponSyncStatus.DELETED : CouponSyncStatus.SYNCED;
-    coupon.syncError = null;
-    coupon.lastSyncAt = new Date();
     return this.repository().save(coupon);
   }
 
@@ -209,7 +171,7 @@ export class CouponService implements OnModuleInit {
       minimumAmount: input.minimumAmount || '0', maximumAmount: input.maximumAmount || '0',
       emailRestrictions: input.emailRestrictions || [],
       ...(input.requiredProductIds !== undefined || input.meta_data !== undefined || input.generateCoupon !== undefined || input.generateType !== undefined || input.generateLimit !== undefined
-        ? { woocommercePayload: { meta_data: meta } } : {}),
+        ? { couponMetadata: { meta_data: meta } } : {}),
     };
   }
 
