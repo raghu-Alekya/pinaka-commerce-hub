@@ -810,17 +810,12 @@ async function finishPayrocInstruction(
       details: { instruction: current.body, paymentInstructionId: current.id || instructionId },
     }, withInstruction);
   }
-  const selectedHost = httpsOrigin(apiOrigin) ? new URL(apiOrigin).host : '';
-  let linkHost = '';
-  try {
-    linkHost = new URL(target.url).host;
-  } catch {
-    linkHost = '';
-  }
-  const paymentUrl = linkHost && linkHost !== selectedHost
-    ? target.url
-    : `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
-  return readPayrocPayment(target.id, token, paymentUrl, fetchImpl, withInstruction);
+  // The completed instruction only gives a payment id. UAT often puts that id
+  // inside a Worldnet href. Read it on the Payroc API that issued this token.
+  const originUrl = `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
+  const primary = await readPayrocPayment(target.id, token, originUrl, fetchImpl, withInstruction);
+  if (primary.kind !== 'declined' || target.url === originUrl || !paymentRetryOnLink(primary)) return primary;
+  return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
 }
 
 function pause(ms: number): Promise<void> {
@@ -828,11 +823,11 @@ function pause(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function paymentNotFound(outcome: GatewayOutcome): boolean {
+function paymentRetryOnLink(outcome: GatewayOutcome): boolean {
   if (outcome.kind !== 'declined') return false;
-  const record = asRecord(outcome.response);
-  if (Number(record?.status) === 404) return true;
-  return /not found/i.test(outcome.message);
+  const record = asRecord(outcome.details) ?? asRecord(outcome.response);
+  const status = Number(record?.httpStatus ?? record?.status);
+  return status === 401 || status === 403 || status === 404;
 }
 
 async function readPayrocPayment(
@@ -885,7 +880,10 @@ async function requestPayroc(
           message,
           response: record ? sanitizeGatewayPayload(record) : raw,
           ...(instructionId ? { transactionId: instructionId } : {}),
-          details: record ? asRecord(sanitizeGatewayPayload(record)) ?? {} : {},
+          details: {
+            ...(record ? asRecord(sanitizeGatewayPayload(record)) ?? {} : {}),
+            httpStatus: response.status,
+          },
         },
       };
     }
