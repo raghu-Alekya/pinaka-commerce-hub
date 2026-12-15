@@ -650,6 +650,29 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       }
     }
     const codes = (couponCodes.length ? couponCodes : metadataCodes).filter(Boolean);
+    // Store coupons are consumed by completed paid orders. Keep order IDs in
+    // coupon metadata so order retries do not increment usage twice.
+    if (codes.length) {
+      await manager.query(
+        `UPDATE public.store_coupons AS coupon
+            SET usage_count = COALESCE(coupon.usage_count, 0) + 1,
+                coupon_metadata = jsonb_set(
+                  COALESCE(coupon.coupon_metadata, '{}'::jsonb),
+                  '{usage_order_ids}',
+                  COALESCE(coupon.coupon_metadata->'usage_order_ids', '[]'::jsonb) || to_jsonb(ARRAY[$3::text]),
+                  true
+                ),
+                updated_at = now()
+          WHERE coupon.store_id = $1::uuid
+            AND lower(coupon.code) = ANY($2::text[])
+            AND coupon.deleted_at IS NULL
+            AND NOT (COALESCE(coupon.coupon_metadata->'usage_order_ids', '[]'::jsonb) @> to_jsonb(ARRAY[$3::text]))`,
+        [storeId, [...new Set(codes)], orderId],
+      ).catch((error: unknown) => {
+        const code = error && typeof error === 'object' ? (error as any).driverError?.code : undefined;
+        if (code !== '42P01' && code !== '42703') throw error;
+      });
+    }
     const rows = await manager.query(
       `SELECT payload FROM public.store_discounts
         WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false FOR UPDATE`,

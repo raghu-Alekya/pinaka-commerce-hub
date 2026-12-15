@@ -76,7 +76,7 @@ export class IssuingCouponService implements OnModuleInit {
                 excluded_product_ids,
                 product_categories,
                 excluded_product_categories,
-                woocommerce_payload
+                coupon_metadata
            FROM public.store_coupons
           WHERE deleted_at IS NULL
             AND ($1::uuid IS NULL OR store_id = $1::uuid)
@@ -84,7 +84,7 @@ export class IssuingCouponService implements OnModuleInit {
               SELECT 1
                 FROM jsonb_array_elements(
                   CASE
-                    WHEN jsonb_typeof(woocommerce_payload->'meta_data') = 'array' THEN woocommerce_payload->'meta_data'
+                  WHEN jsonb_typeof(coupon_metadata->'meta_data') = 'array' THEN coupon_metadata->'meta_data'
                     ELSE '[]'::jsonb
                   END
                 ) AS meta
@@ -237,8 +237,8 @@ export class IssuingCouponService implements OnModuleInit {
   }
 
   private toCoupon(row: Record<string, unknown>): IssuingCoupon {
-    const payload = row.woocommerce_payload && typeof row.woocommerce_payload === 'object'
-      ? row.woocommerce_payload as Record<string, unknown>
+    const payload = row.coupon_metadata && typeof row.coupon_metadata === 'object'
+      ? row.coupon_metadata as Record<string, unknown>
       : {};
     return {
       id: String(row.id),
