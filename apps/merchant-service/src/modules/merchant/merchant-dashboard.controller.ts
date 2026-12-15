@@ -19,8 +19,10 @@ export class MerchantDashboardController {
     // Backward compatibility for clients still sending the original camelCase query key.
     @Query('storeId') legacyStoreId?: string,
     @Query('period') period?: string,
+    @Query('start_date') startDate?: string,
+    @Query('end_date') endDate?: string,
   ) {
-    return this.dashboard.overview(this.merchantId(request), storeId || legacyStoreId, period);
+    return this.dashboard.overview(this.merchantId(request), storeId || legacyStoreId, period, startDate, endDate);
   }
 
   private merchantId(request: MerchantRequest): string {

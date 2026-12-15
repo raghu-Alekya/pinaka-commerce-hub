@@ -3,6 +3,12 @@ import { MerchantRepository } from './merchant.repository';
 
 const PERIOD_DAYS: Record<string, number> = { today: 1, '7days': 7, '30days': 30 };
 
+function isIsoDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
 @Injectable()
 export class MerchantDashboardService {
   constructor(@Inject(MerchantRepository) private readonly merchants: MerchantRepository) {}
@@ -17,17 +23,39 @@ export class MerchantDashboardService {
     return { success: true, merchant_id: merchantId, stores: rows };
   }
 
-  async overview(merchantId: string, requestedStoreId?: string, requestedPeriod = 'today') {
-    const period = requestedPeriod.toLowerCase();
-    const days = PERIOD_DAYS[period];
-    if (!days) throw new BadRequestException('period must be today, 7days, or 30days');
+  async overview(
+    merchantId: string,
+    requestedStoreId?: string,
+    requestedPeriod = 'today',
+    requestedStartDate?: string,
+    requestedEndDate?: string,
+  ) {
+    let period = requestedPeriod.toLowerCase();
+    const hasStart = Boolean(requestedStartDate?.trim());
+    const hasEnd = Boolean(requestedEndDate?.trim());
+    if (hasStart !== hasEnd) throw new BadRequestException('start_date and end_date must be provided together');
+    const customRange = hasStart && hasEnd;
+    if (period === 'custom' && !customRange) {
+      throw new BadRequestException('period=custom requires start_date and end_date');
+    }
+    if (customRange) period = 'custom';
+    const days = PERIOD_DAYS[period] ?? (period === 'custom' ? 1 : undefined);
+    if (!days) throw new BadRequestException('period must be today, 7days, 30days, or custom');
+    const startDate = requestedStartDate?.trim();
+    const endDate = requestedEndDate?.trim();
+    if (customRange && (!isIsoDate(startDate!) || !isIsoDate(endDate!))) {
+      throw new BadRequestException('start_date and end_date must be valid YYYY-MM-DD dates');
+    }
+    if (customRange && startDate! > endDate!) {
+      throw new BadRequestException('start_date must be on or before end_date');
+    }
     const storeId = requestedStoreId?.trim() || null;
     const db = this.merchants.requireDataSource();
     if (storeId) {
       const [owned] = await db.query(`SELECT id FROM public.stores WHERE id::text = $1 AND merchant_id = $2::uuid AND COALESCE(is_deleted, false) = false`, [storeId, merchantId]);
       if (!owned) throw new ForbiddenException('Store does not belong to this merchant');
     }
-    const params = [merchantId, storeId, days];
+    const params = [merchantId, storeId, startDate || null, endDate || null, days];
     const [plan] = await db.query(`
       SELECT sub.status AS status,
              p.name AS plan_name,
@@ -65,7 +93,8 @@ export class MerchantDashboardService {
         SELECT o.* FROM public.store_orders o
         JOIN public.stores s ON s.id = o.store_id AND s.merchant_id = $1::uuid
          WHERE ($2::text IS NULL OR o.store_id::text = $2)
-           AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
+           AND (($3::date IS NOT NULL AND o.created_at >= $3::date AND o.created_at < ($4::date + interval '1 day'))
+             OR ($3::date IS NULL AND o.created_at >= date_trunc('day', now()) - (($5::int - 1) * interval '1 day')))
       )
       SELECT (SELECT COUNT(*)::int FROM public.stores s WHERE s.merchant_id = $1::uuid AND COALESCE(s.is_deleted,false)=false AND upper(s.status::text)='ACTIVE' AND ($2::text IS NULL OR s.id::text=$2)) AS stores,
              (SELECT COUNT(DISTINCT es.employee_id)::int FROM public.employee_stores es JOIN public.stores s ON s.id::text=es.store_id::text WHERE s.merchant_id=$1::uuid AND ($2::text IS NULL OR s.id::text=$2) AND COALESCE(to_jsonb(es)->>'status','ACTIVE')='ACTIVE') AS employees,
@@ -78,7 +107,8 @@ export class MerchantDashboardService {
              o.status, o.created_at AS created_at
         FROM public.store_orders o JOIN public.stores s ON s.id=o.store_id AND s.merchant_id=$1::uuid
        WHERE ($2::text IS NULL OR o.store_id::text=$2)
-         AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
+         AND (($3::date IS NOT NULL AND o.created_at >= $3::date AND o.created_at < ($4::date + interval '1 day'))
+           OR ($3::date IS NULL AND o.created_at >= date_trunc('day', now()) - (($5::int - 1) * interval '1 day')))
        ORDER BY o.created_at DESC LIMIT 10`, params);
     const roles = await db.query(`
       SELECT rt.id AS role_template_id,
@@ -103,7 +133,8 @@ export class MerchantDashboardService {
         FROM public.store_orders o JOIN public.stores s ON s.id=o.store_id AND s.merchant_id=$1::uuid
         CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.line_items,'[]'::jsonb)) item
        WHERE ($2::text IS NULL OR o.store_id::text=$2)
-         AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
+         AND (($3::date IS NOT NULL AND o.created_at >= $3::date AND o.created_at < ($4::date + interval '1 day'))
+           OR ($3::date IS NULL AND o.created_at >= date_trunc('day', now()) - (($5::int - 1) * interval '1 day')))
          AND lower(o.status) IN ('completed','processing')
        GROUP BY 1,2 ORDER BY SUM(COALESCE(NULLIF(item->>'quantity','')::numeric,0)) DESC LIMIT 5`, params);
     const topCategories = await db.query(`
@@ -112,23 +143,40 @@ export class MerchantDashboardService {
           FROM public.store_orders o
           JOIN public.stores s ON s.id=o.store_id AND s.merchant_id=$1::uuid
          WHERE ($2::text IS NULL OR o.store_id::text=$2)
-           AND o.created_at >= date_trunc('day', now()) - (($3::int - 1) * interval '1 day')
+           AND (($3::date IS NOT NULL AND o.created_at >= $3::date AND o.created_at < ($4::date + interval '1 day'))
+             OR ($3::date IS NULL AND o.created_at >= date_trunc('day', now()) - (($5::int - 1) * interval '1 day')))
            AND lower(o.status) IN ('completed','processing')
       ),
       catalog_products AS (
-        SELECT catalog.store_id, catalog.id::text AS product_id, catalog.payload->'categories' AS categories
+        SELECT catalog.store_id, catalog.id::text AS row_id,
+               catalog.payload->>'id' AS product_id,
+               catalog.payload->>'wordpress_id' AS wordpress_id,
+               CASE
+                 WHEN jsonb_typeof(catalog.payload->'categories') = 'array'
+                   AND jsonb_array_length(catalog.payload->'categories') > 0 THEN catalog.payload->'categories'
+                 WHEN NULLIF(catalog.payload->>'categoryId', '') IS NOT NULL THEN
+                   jsonb_build_array(jsonb_build_object(
+                     'id', catalog.payload->>'categoryId',
+                     'name', NULLIF(catalog.payload->>'categoryName', '')
+                   ))
+                 ELSE '[]'::jsonb
+               END AS categories
           FROM public.store_product_items catalog
          WHERE COALESCE(catalog.is_deleted, false) = false
            AND EXISTS (SELECT 1 FROM scoped_orders so WHERE so.store_id = catalog.store_id)
       ),
       category_sales AS (
-        SELECT COALESCE(category->>'name', category->>'slug', 'Uncategorized') AS name,
+        SELECT COALESCE(category->>'name', resolved_category.name, category->>'slug', 'Uncategorized') AS name,
                SUM(COALESCE(NULLIF(item->>'quantity','')::numeric,0))::numeric(14,2) AS units
           FROM scoped_orders o
           CROSS JOIN LATERAL jsonb_array_elements(COALESCE(o.line_items,'[]'::jsonb)) item
           LEFT JOIN catalog_products catalog_product
             ON catalog_product.store_id = o.store_id
-           AND catalog_product.product_id = COALESCE(item->>'product_id', item->>'productId')
+           AND (
+             catalog_product.product_id = COALESCE(item->>'product_id', item->>'productId', item->>'id')
+             OR catalog_product.wordpress_id = COALESCE(item->>'product_id', item->>'productId', item->>'id')
+             OR catalog_product.row_id = COALESCE(item->>'product_id', item->>'productId', item->>'id')
+           )
         CROSS JOIN LATERAL jsonb_array_elements(
           CASE
             WHEN jsonb_typeof(item->'categories') = 'array' AND jsonb_array_length(item->'categories') > 0 THEN item->'categories'
@@ -136,6 +184,20 @@ export class MerchantDashboardService {
             ELSE '[{"name":"Uncategorized"}]'::jsonb
           END
         ) category
+        LEFT JOIN LATERAL (
+          SELECT catalog_category.name
+            FROM public.store_product_categories catalog_category
+           WHERE catalog_category.store_id = o.store_id
+             AND COALESCE(catalog_category.is_deleted, false) = false
+             AND (
+               catalog_category.id::text = category->>'id'
+               OR catalog_category.payload->>'wordpressId' = category->>'id'
+               OR catalog_category.payload->>'wordpress_id' = category->>'id'
+               OR catalog_category.payload->>'woocommerce_id' = category->>'id'
+             )
+           ORDER BY catalog_category.id
+           LIMIT 1
+        ) resolved_category ON true
          GROUP BY 1
       )
       SELECT name, units::text AS units
@@ -164,6 +226,7 @@ export class MerchantDashboardService {
        ORDER BY sh.opened_at DESC LIMIT 1`, [merchantId]))[0] || null;
     return {
       success: true, merchant_id: merchantId, store_id: storeId, period,
+      date_range: customRange ? { start_date: startDate, end_date: endDate } : null,
       metrics: { stores: Number(summary.stores), employees: Number(summary.employees), sales: Number(summary.sales), orders: Number(summary.orders) },
       subscription_plan: plan ? {
         status: plan.status,

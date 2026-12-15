@@ -76,11 +76,15 @@ export class ProductController {
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Query('page') page = '1',
     @Query('limit') limit = '10',
+    @Query('all') all?: string,
+    @Query('search') search?: string,
   ) {
     return this.productService.findAll(
       storeId,
       Number(page),
       Number(limit),
+      all === 'true',
+      search,
     );
   }
 
