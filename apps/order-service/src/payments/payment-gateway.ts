@@ -420,8 +420,13 @@ export function interpretPayrocPayment(raw: string): GatewayOutcome {
   if (isPayrocProblem(record)) return payrocProblem(record, parsed);
   const sanitized = sanitizeGatewayPayload(record) as Record<string, unknown>;
   const result = asRecord(record.transactionResult);
-  const paymentId = textValue(record.paymentId);
+  const paymentId = textValue(record.paymentId) || textValue(record.uniqueReference);
   if (!result) {
+    const code = textValue(record.responseCode || record.resultCode).toUpperCase();
+    const status = payrocStatus(record);
+    if (payrocPaymentApproved(code, status)) {
+      return { kind: 'approved', transactionId: paymentId, details: sanitized };
+    }
     return {
       kind: 'pending',
       transactionId: paymentId,
@@ -429,7 +434,7 @@ export function interpretPayrocPayment(raw: string): GatewayOutcome {
       details: sanitized,
     };
   }
-  const code = textValue(result.responseCode).toUpperCase();
+  const code = textValue(result.responseCode || result.resultCode).toUpperCase();
   const status = payrocStatus(result);
   const message = textValue(result.responseMessage) || textValue(result.approvalCode) || 'Card declined';
   if (payrocPaymentApproved(code, status)) {
@@ -805,10 +810,17 @@ async function finishPayrocInstruction(
       details: { instruction: current.body, paymentInstructionId: current.id || instructionId },
     }, withInstruction);
   }
-  const onSelectedHost = `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
-  const outcome = await readPayrocPayment(target.id, token, onSelectedHost, fetchImpl, withInstruction);
-  if (!paymentNotFound(outcome) || target.url === onSelectedHost) return outcome;
-  return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
+  const selectedHost = httpsOrigin(apiOrigin) ? new URL(apiOrigin).host : '';
+  let linkHost = '';
+  try {
+    linkHost = new URL(target.url).host;
+  } catch {
+    linkHost = '';
+  }
+  const paymentUrl = linkHost && linkHost !== selectedHost
+    ? target.url
+    : `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
+  return readPayrocPayment(target.id, token, paymentUrl, fetchImpl, withInstruction);
 }
 
 function pause(ms: number): Promise<void> {
@@ -964,8 +976,13 @@ function paymentTargetFromLink(entry: unknown, apiOrigin: string): { id: string;
   if (rel && rel !== 'payment' && !rel.endsWith('/payment')) return null;
   try {
     const url = new URL(href, apiOrigin);
-    if (url.protocol !== 'https:' || !/(^|\.)payroc\.com$/i.test(url.hostname)) return null;
-    const match = url.pathname.replace(/\/+$/, '').match(/\/v1\/payments\/([^/]+)$/);
+    const payrocHost = /(^|\.)payroc\.com$/i.test(url.hostname);
+    const worldnetHost = /(^|\.)worldnettps\.com$/i.test(url.hostname);
+    if (url.protocol !== 'https:' || (!payrocHost && !worldnetHost)) return null;
+    const path = url.pathname.replace(/\/+$/, '');
+    const match = payrocHost
+      ? path.match(/\/v1\/payments\/([^/]+)$/)
+      : path.match(/\/payments\/([^/]+)$/);
     if (!match) return null;
     return { id: decodeURIComponent(match[1]), url: `${url.origin}${url.pathname.replace(/\/+$/, '')}` };
   } catch {
