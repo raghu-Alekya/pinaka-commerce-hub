@@ -78,6 +78,7 @@ interface SaleRow {
   status: string | null;
   order_status: string | null;
   request_payload?: unknown;
+  fnb?: boolean;
 }
 
 interface TenderInput {
@@ -755,8 +756,10 @@ export class CreatePaymentService {
   /**
    * WordPress replaces the order total with new_netpay_amt when that meta exists.
    * The stored order total, tax, and discounts are not recalculated.
+   * An F&B check is already billed onto store_orders.total, so that amount is the payable.
    */
   private async payableTotal(order: SaleRow): Promise<number> {
+    if (await this.orderIsFnb(order)) return money(numberValue(order.total));
     const rows = await this.query<{ meta_value: unknown }>(
       `SELECT COALESCE(
           (SELECT meta_value
@@ -991,6 +994,7 @@ export class CreatePaymentService {
    */
   private async applyOrderStatus(order: SaleRow, fullyPaid: boolean, userId: string): Promise<string> {
     if (String(order.order_status || '').toUpperCase() === 'CANCELLED') return 'cancelled';
+    if (await this.orderIsFnb(order)) return this.applyFnbPaymentStatus(order, fullyPaid);
     if (!fullyPaid) {
       await this.query(
         `UPDATE public.store_orders
@@ -1041,6 +1045,40 @@ export class CreatePaymentService {
       if (error instanceof ConflictException) return this.currentStatus(order);
       throw error;
     }
+  }
+
+  /**
+   * F&B dine-in and takeaway share this payment. The payable is the parent net total.
+   * A partial tender leaves the check processing. A full tender marks it paid and
+   * leaves completion on the F&B complete route.
+   */
+  private async applyFnbPaymentStatus(order: SaleRow, fullyPaid: boolean): Promise<string> {
+    const current = this.currentStatus(order);
+    if (!fullyPaid) return current;
+    await this.query(
+      `UPDATE public.store_orders
+          SET payment_status = 'PAID',
+              set_paid = true,
+              updated_at = now()
+        WHERE order_id = $1::uuid`,
+      [order.order_id],
+    );
+    return current;
+  }
+
+  private async orderIsFnb(order: SaleRow): Promise<boolean> {
+    if (order.fnb !== undefined) return order.fnb;
+    const rows = await this.query<{ found: number }>(
+      `SELECT 1 AS found
+         FROM public.store_orders_meta
+        WHERE order_id = $1::uuid
+          AND meta_key = 'order_vertical'
+          AND meta_value = '"fnb"'::jsonb
+        LIMIT 1`,
+      [order.order_id],
+    );
+    order.fnb = rows.length > 0;
+    return order.fnb;
   }
 
   private currentStatus(order: SaleRow): string {
