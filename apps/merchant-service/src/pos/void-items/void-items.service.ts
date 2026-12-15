@@ -109,8 +109,31 @@ export class VoidItemsService {
         ) shift_name ON true
         LEFT JOIN LATERAL (
           SELECT matched.name FROM (
-            SELECT catalog.name, 0 AS priority
+            SELECT CASE
+                     WHEN NULLIF(attribute_labels.label, '') IS NOT NULL
+                       THEN concat_ws(' - ', catalog.name, attribute_labels.label)
+                     ELSE catalog.name
+                   END, 0 AS priority
               FROM public.store_product_items catalog
+              LEFT JOIN LATERAL (
+                SELECT string_agg(
+                         CASE
+                           WHEN NULLIF(attribute->>'name', '') IS NOT NULL
+                             AND jsonb_typeof(attribute->'options') = 'array'
+                             AND jsonb_array_length(attribute->'options') > 0
+                             THEN (attribute->>'name') || ': ' ||
+                                  (SELECT string_agg(product_option.value, ', ')
+                                     FROM jsonb_array_elements_text(attribute->'options') AS product_option(value))
+                           ELSE NULL
+                         END,
+                         ', ' ORDER BY attribute_ordinality
+                       ) AS label
+                  FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(catalog.payload->'attributes') = 'array'
+                         THEN catalog.payload->'attributes' ELSE '[]'::jsonb END
+                  ) WITH ORDINALITY AS product_attribute(attribute, attribute_ordinality)
+                 WHERE lower(COALESCE(attribute->>'variation','false')) IN ('true','yes','1')
+              ) attribute_labels ON true
              WHERE lower(catalog.id::text) = lower(event.item_id)
             UNION ALL
             SELECT catalog.name, CASE WHEN lower(catalog.sku) = lower(event.item_id) THEN 1 ELSE 2 END AS priority
@@ -128,12 +151,35 @@ export class VoidItemsService {
                  OR lower(catalog.payload #>> '{product,id}') = lower(event.item_id)
                  OR lower(catalog.payload #>> '{item,id}') = lower(event.item_id))
             UNION ALL
-            SELECT COALESCE(variation->>'name', catalog.name), 3
+            SELECT CASE
+                     WHEN NULLIF(attributes.label, '') IS NOT NULL
+                       THEN concat_ws(' - ', catalog.name, attributes.label)
+                     WHEN NULLIF(variation->>'name', '') IS NOT NULL
+                       AND lower(variation->>'name') <> lower(catalog.name)
+                       AND lower(variation->>'name') NOT LIKE lower(catalog.name) || ' - %'
+                       THEN concat_ws(' - ', catalog.name, variation->>'name')
+                     ELSE catalog.name
+                   END, 3
               FROM public.store_product_items catalog
               CROSS JOIN LATERAL jsonb_array_elements(
                 CASE WHEN jsonb_typeof(catalog.payload->'variations') = 'array'
                      THEN catalog.payload->'variations' ELSE '[]'::jsonb END
               ) variation
+              LEFT JOIN LATERAL (
+                SELECT string_agg(
+                         CASE
+                           WHEN NULLIF(attribute->>'name', '') IS NOT NULL
+                             AND NULLIF(COALESCE(attribute->>'option', attribute->>'value'), '') IS NOT NULL
+                             THEN (attribute->>'name') || ': ' || COALESCE(attribute->>'option', attribute->>'value')
+                           ELSE COALESCE(NULLIF(attribute->>'option', ''), NULLIF(attribute->>'value', ''), NULLIF(attribute->>'name', ''))
+                         END,
+                         ', ' ORDER BY attribute_ordinality
+                       ) AS label
+                  FROM jsonb_array_elements(
+                    CASE WHEN jsonb_typeof(variation->'attributes') = 'array'
+                         THEN variation->'attributes' ELSE '[]'::jsonb END
+                  ) WITH ORDINALITY AS variation_attribute(attribute, attribute_ordinality)
+              ) attributes ON true
              WHERE catalog.store_id::text = event.store_id::text
                AND (lower(variation->>'id') = lower(event.item_id)
                  OR lower(variation->>'sku') = lower(event.item_id)
