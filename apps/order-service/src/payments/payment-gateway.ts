@@ -917,6 +917,9 @@ function readPayrocInstruction(raw: string, httpStatus: number): PayrocInstructi
   const status = payrocStatus(record);
   const body = asRecord(sanitizeGatewayPayload(record)) ?? {};
   if (PAYROC_INSTRUCTION_STOP.has(status)) {
+    if (instructionStillOpen(record)) {
+      return { type: 'pending', id, message: payrocInstructionMessage(record, 'Payroc payment is in progress'), body };
+    }
     return { type: 'stopped', id, message: payrocInstructionMessage(record, 'Payroc payment failed'), body };
   }
   if (PAYROC_INSTRUCTION_DONE.has(status)) return { type: 'completed', id, message: '', body };
@@ -1002,11 +1005,18 @@ function payrocStatus(record: Record<string, unknown>): string {
 }
 
 function payrocInstructionMessage(record: Record<string, unknown>, fallback: string): string {
+  const errorMessage = textValue(record.errorMessage);
+  if (errorMessage) return errorMessage;
   const detail = record.detail;
   if (!hasPayrocErrors(record.errors) && typeof detail === 'string' && detail.trim()) return detail;
   const result = asRecord(record.transactionResult);
   const message = textValue(result?.responseMessage) || textValue(record.title);
   return message || fallback;
+}
+
+/** Payroc can label a live terminal prompt as failure while the card read is still open. */
+function instructionStillOpen(record: Record<string, unknown>): boolean {
+  return textValue(record.errorMessage).toLowerCase().includes('transaction is currently in progress');
 }
 
 function payrocProblem(record: Record<string, unknown>, parsed: unknown): GatewayOutcome {
