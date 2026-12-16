@@ -909,7 +909,11 @@ export class PosAuthService {
   ) {
     const scope = await this.authorizeStoreCatalog(authorization, merchantHeader, storeHeader);
     try {
-      return await this.merchantRepository.getStoreCategoriesWithTax(scope.store.id);
+      const response = await this.merchantRepository.getStoreCategoriesWithTax(scope.store.id);
+      return {
+        ...response,
+        categories: response.categories.filter(category => String(category.parent ?? '0') === '0'),
+      };
     } catch (error) {
       if (this.postgresCode(error) === '42P01' || this.postgresCode(error) === '42703') {
         return { status: 'success' as const, categories: [] };

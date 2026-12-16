@@ -18,6 +18,27 @@ export class ProductOptionsService {
         ORDER BY name, id`,
       [storeId],
     );
+    const productCountRows = await db.query(
+      `SELECT category_id, COUNT(DISTINCT product_id)::int AS products_count
+         FROM (
+           SELECT product.id AS product_id,
+                  COALESCE(linked_category.value->>'id', linked_category.value #>> '{}') AS category_id
+             FROM public.store_product_items AS product
+             CROSS JOIN LATERAL jsonb_array_elements(
+               CASE WHEN jsonb_typeof(product.payload->'categories') = 'array'
+                    THEN product.payload->'categories' ELSE '[]'::jsonb END
+             ) AS linked_category(value)
+            WHERE product.store_id = $1::uuid
+              AND COALESCE(product.is_deleted, false) = false
+         ) AS product_categories
+        WHERE category_id IS NOT NULL AND category_id <> ''
+        GROUP BY category_id`,
+      [storeId],
+    );
+    const productCounts = new Map<string, number>();
+    for (const row of productCountRows as Array<Record<string, unknown>>) {
+      productCounts.set(String(row.category_id), Number(row.products_count) || 0);
+    }
     const categories = rows.map((row: Record<string, any>) => {
       const payload = row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload)
         ? row.payload
@@ -28,6 +49,8 @@ export class ProductOptionsService {
         name: String(row.name ?? ''),
         slug: String(row.slug ?? ''),
         parent: row.parent ? String(row.parent) : '0',
+        count: productCounts.get(String(row.id)) ?? 0,
+        products_count: productCounts.get(String(row.id)) ?? 0,
       };
     });
     const taxClasses = new Set<string>();
