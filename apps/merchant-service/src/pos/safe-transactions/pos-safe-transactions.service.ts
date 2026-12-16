@@ -249,6 +249,22 @@ export class PosSafeTransactionsService implements OnModuleInit {
           store.id,
           store.merchantId,
         );
+        const tillRows = await manager.query(
+          `SELECT meta_value #>> '{}' AS till_amount
+             FROM public.pos_shift_meta
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
+            FOR UPDATE`,
+          [shift.id],
+        );
+        const tillAmount = Number(tillRows[0]?.till_amount);
+        const requestedCash = Math.round((Number(body.total_cash) + Number.EPSILON) * 100) / 100;
+        if (!Number.isFinite(tillAmount) || tillAmount < 0) {
+          throw new BadRequestException('Current till amount is unavailable; refresh shift totals before creating a safe drop');
+        }
+        const availableTill = Math.round((tillAmount + Number.EPSILON) * 100) / 100;
+        if (requestedCash > availableTill) {
+          throw new BadRequestException(`Safe drop amount ${requestedCash.toFixed(2)} exceeds current till amount ${availableTill.toFixed(2)}`);
+        }
         const first = await this.employeeName(actorId);
         const title = `Safe Drop - Shift ${shift.id} - ${first}`;
         const safeData = {
@@ -297,6 +313,12 @@ export class PosSafeTransactionsService implements OnModuleInit {
         } else {
           console.log(`[shift-debug] db-skip ${JSON.stringify({ action: 'createSafeDrop', shift_id: shift.id, safe_drop_id: result[0].id, reason: 'pos_safe_drop_transactions saved, but pos_shift_transactions table is missing' })}`);
         }
+        const remainingTill = Math.max(0, Math.round((tillAmount - requestedCash + Number.EPSILON) * 100) / 100);
+        await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+          [shift.id, remainingTill],
+        );
         return result[0];
       });
     } catch (error) {
