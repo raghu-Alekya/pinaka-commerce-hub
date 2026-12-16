@@ -2597,7 +2597,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     after?: Date;
     before?: Date;
     orderBy?: 'created' | 'modified';
-    excludeTerminalStatuses?: boolean;
   }): Promise<{
     total: number;
     orders: Array<{
@@ -2653,7 +2652,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       ) AS payment_state ON true
       WHERE ($1::uuid IS NULL OR sale.merchant_id = $1::uuid)
         AND ($2::uuid IS NULL OR sale.store_id = $2::uuid)
-        ${criteria.excludeTerminalStatuses ? `AND (${effectiveStatus}) NOT IN ('completed', 'served', 'cancelled')` : ''}
         AND (
           $3::text[] IS NULL
           OR (${effectiveStatus}) = ANY($3::text[])
