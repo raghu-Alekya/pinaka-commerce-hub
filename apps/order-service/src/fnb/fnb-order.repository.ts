@@ -52,6 +52,8 @@ export interface ListFnbParentsQuery {
 }
 
 export interface FnbParentListRow {
+  createdVia: string;
+  document: FnbOrderDocument | null;
   orderId: string;
   orderNumber: string;
   status: string;
@@ -344,36 +346,40 @@ export class FnbOrderRepository {
       const page = Math.max(1, query.page ?? 1);
       const limit = Math.min(100, Math.max(1, query.limit ?? 50));
       const offset = (page - 1) * limit;
+      const createdVia = "lower(COALESCE(NULLIF(sale.request_payload->>'created_via', ''), NULLIF(doc.meta_value->>'created_via', ''), NULLIF((SELECT entry->>'value' FROM jsonb_array_elements(COALESCE(sale.meta_data, '[]'::jsonb)) AS entry WHERE entry->>'key' IN ('order_created_via', 'created_via') LIMIT 1), ''), 'rest-api'))";
       const filters = [query.storeId, query.status ?? null, query.orderType ?? null, query.tableId ?? null, query.date ?? null];
       const where = `
         WHERE sale.store_id = $1::uuid
           AND ($2::text IS NULL OR sale.status = $2)
-          AND ($3::text IS NULL OR doc.meta_value->>'order_type' = $3)
+          AND ($3::text IS NULL OR COALESCE(doc.meta_value->>'order_type', CASE WHEN ${createdVia} IN ('orderout', 'online') THEN 'online' END) = $3)
           AND ($4::text IS NULL OR doc.meta_value->>'table_id' = $4)
           AND ($5::date IS NULL OR (sale.created_at AT TIME ZONE sale.timezone)::date = $5::date)
       `;
       const from = `
         FROM public.store_orders AS sale
-        JOIN public.store_orders_meta AS doc
+        LEFT JOIN public.store_orders_meta AS doc
           ON doc.order_id = sale.order_id
         AND doc.meta_key = 'fnb_order'
-        JOIN public.store_orders_meta AS vertical
+        LEFT JOIN public.store_orders_meta AS vertical
           ON vertical.order_id = sale.order_id
         AND vertical.meta_key = 'order_vertical'
         AND vertical.meta_value = '"fnb"'::jsonb
         ${where}
+          AND ((doc.order_id IS NOT NULL AND vertical.order_id IS NOT NULL) OR ${createdVia} IN ('orderout', 'online'))
       `;
       const countRows = await db.query(`SELECT count(*)::int AS total ${from}`, filters);
       const total = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
       const rows = await db.query(
         `SELECT sale.order_id::text AS order_id,
                 sale.order_number,
+                doc.meta_value AS document,
+                ${createdVia} AS created_via,
                 sale.status,
                 sale.order_status,
                 sale.payment_status,
                 sale.total::text AS total,
                 sale.created_at,
-                doc.meta_value->>'order_type' AS order_type,
+                COALESCE(doc.meta_value->>'order_type', CASE WHEN ${createdVia} IN ('orderout', 'online') THEN 'online' END) AS order_type,
                 doc.meta_value->>'table_id' AS table_id,
                 doc.meta_value->>'table_name' AS table_name,
                 doc.meta_value->>'zone_id' AS zone_id,
@@ -390,6 +396,8 @@ export class FnbOrderRepository {
         total,
         rows: (rows as Array<Record<string, unknown>>).map((row) => ({
           orderId: String(row.order_id),
+          createdVia: String(row.created_via ?? 'rest-api'),
+          document: row.document as FnbOrderDocument,
           orderNumber: String(row.order_number ?? ''),
           status: String(row.status),
           orderStatus: String(row.order_status),
