@@ -9,6 +9,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { OrderRepository } from '../order.repository';
+import { OrderListPresenter } from '../responses/order-list.presenter';
 import { CreateFnbOrderDto } from './dto/create-fnb-order.dto';
 import {
   assertFnbCouponApplicable,
@@ -61,6 +62,7 @@ export class FnbOrdersService {
   constructor(
     @Inject(FnbOrderRepository) private readonly fnbOrders: FnbOrderRepository,
     @Inject(OrderRepository) private readonly orders: OrderRepository,
+    @Inject(OrderListPresenter) private readonly orderLists: OrderListPresenter = new OrderListPresenter(),
   ) {}
 
   async createParent(command: CreateFnbParentCommand): Promise<CreatedFnbParent> {
@@ -497,28 +499,107 @@ export class FnbOrdersService {
       limit,
     });
 
+    const orderIds = result.rows.map((row) => row.orderId);
+    const formatted = new Map<string, ReturnType<OrderListPresenter['present']>['orders_data'][number]>();
+    const detailsById = new Map<string, NonNullable<Awaited<ReturnType<OrderRepository['getOrderDetails']>>>>();
+    if (orderIds.length) {
+      const details = [];
+      for (let offset = 0; offset < orderIds.length; offset += 10) {
+        const batch = await Promise.all(orderIds.slice(offset, offset + 10).map(async (id) => {
+          const detail = await this.orders.getOrderDetails(id, storeId);
+          if (!detail) throw new InternalServerErrorException('F&B order could not be loaded');
+          const refunds = await this.orders.getOrderRefunds(id);
+          return { ...detail, refunds, products: new Map<string, unknown>() };
+        }));
+        details.push(...batch);
+      }
+      details.forEach((detail) => detailsById.set(detail.order.id, detail));
+      const transactions = await this.orders.getOrderPaymentTransactions(orderIds);
+      const settings = await this.orders.loyaltyRedemptionSettings([storeId]);
+      const rows = this.orderLists.present(page, Math.min(100, limit), result.total, details, settings, transactions).orders_data;
+      rows.forEach((row) => { if (row.order_id) formatted.set(row.order_id, row); });
+    }
+
     return {
       success: true,
       page,
       limit: Math.min(100, limit),
       total: result.total,
-      orders: result.rows.map((row) => ({
-        order_id: row.orderId,
-        order_number: row.orderNumber,
-        order_type: row.orderType,
-        status: row.status,
-        order_status: row.orderStatus,
-        payment_status: row.paymentStatus,
-        total: row.total,
-        table_id: row.tableId,
-        table_name: row.tableName,
-        zone_id: row.zoneId,
-        zone_name: row.zoneName,
-        guest_count: row.guestCount,
-        order_datetime: row.orderDatetime,
-        created_at: row.createdAt,
-        kot_count: row.kotCount,
-      })),
+      orders: result.rows.map((row) => {
+        const order = formatted.get(row.orderId);
+        if (!order) throw new InternalServerErrorException('F&B order could not be loaded');
+        const detail = detailsById.get(row.orderId);
+        const stored = detail?.storeOrder;
+        const summary = row.document?.summary;
+        const online = row.createdVia === 'orderout' || row.createdVia === 'online' || row.orderType === 'online';
+        const total = Number(stored?.total ?? detail?.order.totalAmount ?? 0);
+        return {
+          ...order,
+          order_uuid: row.orderId,
+          restaurant_id: storeId,
+          customer_name: stored?.customerName ?? null,
+          customer_phone: stored?.customerPhone ?? null,
+          payment_method: stored?.paymentMethod ?? stored?.paymentMethodCode ?? null,
+          payment_method_title: stored?.paymentMethodTitle ?? null,
+          external_order_id: online ? stored?.clientOrderId ?? null : null,
+          is_parent: true,
+          gross_total: summary?.gross_total ?? Number(stored?.subtotal ?? total),
+          sub_total: Number(stored?.subtotal ?? total),
+          net_total: summary?.net_total ?? total,
+          net_payable: summary?.net_total ?? total,
+          amount: total,
+          merchant_discount: summary?.merchant_discount ?? 0,
+          round_off: summary?.round_off ?? 0,
+          service_charge_value: row.document?.service_charge?.amount ?? summary?.service_charge ?? 0,
+          service_charge_percentage: row.document?.service_charge?.percentage ?? 0,
+          tip_amt: row.document?.tip ?? Number(stored?.tipAmount ?? 0),
+          coupon_details: (order.coupon_lines ?? []).flatMap((entry) => {
+            if (!entry || typeof entry !== 'object') return [];
+            const coupon = entry as Record<string, unknown>;
+            return [{ code: String(coupon.code ?? ''), value: Number(coupon.discount ?? coupon.value ?? 0) }];
+          }),
+          created_via: row.createdVia,
+          order_type: row.orderType,
+          order_number: row.orderNumber,
+          status: row.status,
+          created_at: row.createdAt,
+          order_status: row.orderStatus,
+          payment_status: row.paymentStatus,
+          table_id: row.tableId,
+          table_name: row.tableName,
+          zone_id: row.zoneId,
+          zone_name: row.zoneName,
+          guest_count: row.guestCount,
+          order_datetime: row.orderDatetime,
+          kot_count: row.createdVia === 'orderout' || row.createdVia === 'online' || row.orderType === 'online' ? 0 : row.kotCount,
+          kot_orders: (row.createdVia === 'orderout' || row.createdVia === 'online' || row.orderType === 'online' ? [] : (row.document?.kots ?? [])).map((kot) => {
+            const ticket = toFlutterKot(row.orderId, row.guestCount, row.document?.captain_id ?? null, kot);
+            return {
+              ...ticket,
+              id: kot.kot_id,
+              kot_id: kot.kot_id,
+              parent_order_id: row.orderId,
+              client_order_id: order.id,
+              order_id: row.orderId,
+              created_via: row.createdVia,
+              order_type: row.orderType,
+              table_name: row.tableName,
+              zone_id: row.zoneId,
+              zone_name: row.zoneName,
+              kot_status: displayKotStatus(kot.status),
+              kot_order_status: kot.revision > 1 ? 'Running' : 'New',
+              kot_order_by: orderByName(row.document?.customer_name),
+              kot_time: kot.kot_created_time ?? kot.status_history[0]?.at ?? null,
+              kot_created_time: kot.kot_created_time ?? kot.status_history[0]?.at ?? null,
+              kot_number: kot.kot_number,
+              kot_label: kot.kot_label,
+              status_history: kot.status_history,
+              placed_by_name: kot.status_history[0]?.actor ?? row.document?.captain_id ?? null,
+              kot_items: ticket.line_items,
+            };
+          }),
+        };
+      }),
     };
   }
 

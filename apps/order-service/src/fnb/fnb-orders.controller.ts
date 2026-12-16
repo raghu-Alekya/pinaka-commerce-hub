@@ -195,13 +195,10 @@ export class FnbOrdersController {
       @Headers('x-merchant-id') merchantHeader?: string,
     ) {
       const token = verifyAccessToken(extractBearerToken(authorization));
-      const storeId = String(storeHeader || '').trim();
+      const storeId = String(token.storeId || storeHeader || '').trim();
       const tokenStoreId = String(token.storeId || '').trim();
       if (!storeId) throw new BadRequestException('x-store-id header is required');
       if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
-      if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
-        throw new ForbiddenException('Bearer token is not authorized for the requested store');
-      }
       const requestedMerchantId = String(merchantHeader || '').trim();
       const tokenMerchantId = String(token.merchantId || '').trim();
       if (!requestedMerchantId) throw new BadRequestException('x-merchant-id header is required');
