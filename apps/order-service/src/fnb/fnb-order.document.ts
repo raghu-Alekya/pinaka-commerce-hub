@@ -3,7 +3,6 @@ export const FNB_SCHEMA_VERSION = 1;
 /** Kitchen statuses. `yet-to-prepare` from the POS is stored as `pending`. */
 export const FNB_KOT_STATUSES = [
   'pending',
-  'accepted',
   'preparing',
   'ready',
   'served',

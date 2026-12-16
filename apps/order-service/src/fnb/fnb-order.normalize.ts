@@ -18,7 +18,6 @@ import { randomUUID } from 'crypto';
 
 const KOT_STATUS_ALIASES: Record<string, FnbKotStatus> = {
   pending: 'pending',
-  accepted: 'accepted',
   'yet-to-prepare': 'pending',
   yet_to_prepare: 'pending',
   preparing: 'preparing',
