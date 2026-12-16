@@ -48,6 +48,26 @@ export class StoreVendorPaymentEntity {
       if (!shift) throw new NotFoundException('Shift not found');
       if (String(shift.store_id).toLowerCase() !== storeId || String(shift.merchant_id).toLowerCase() !== merchantId) throw new BadRequestException('Shift does not belong to the specified merchant and store');
       if (String(shift.status).toUpperCase() !== 'OPEN') throw new ConflictException('Vendor payments can only be added to an open shift');
+      const paymentMode = String(body.payment_mode).trim().toUpperCase();
+      const paymentAmount = Math.round((Number(body.amount) + Number.EPSILON) * 100) / 100;
+      let tillAmount: number | null = null;
+      if (paymentMode === 'CASH') {
+        const [till] = await manager.query(
+          `SELECT meta_value #>> '{}' AS till_amount
+             FROM public.pos_shift_meta
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
+            FOR UPDATE`,
+          [shift.id],
+        );
+        tillAmount = Number(till?.till_amount);
+        if (!Number.isFinite(tillAmount) || tillAmount < 0) {
+          throw new BadRequestException('Current till amount is unavailable; refresh shift totals before creating a vendor payment');
+        }
+        tillAmount = Math.round((tillAmount + Number.EPSILON) * 100) / 100;
+        if (paymentAmount > tillAmount) {
+          throw new BadRequestException(`Vendor payment amount ${paymentAmount.toFixed(2)} exceeds current till amount ${tillAmount.toFixed(2)}`);
+        }
+      }
       const [store] = await manager.query("SELECT s.id FROM public.stores s JOIN public.merchants m ON m.id=s.merchant_id WHERE s.id=$1::uuid AND m.id=$2::uuid AND COALESCE(s.is_deleted,false)=false AND COALESCE(m.is_deleted,false)=false AND m.status='ACTIVE'", [storeId,merchantId]);
       if (!store) throw new NotFoundException('Active merchant/store not found');
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [body.vendor_id]);
@@ -57,6 +77,14 @@ export class StoreVendorPaymentEntity {
          VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6::uuid,$7,$8,$9::numeric,$10::uuid) RETURNING *`,
         [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.id],
       );
+      if (tillAmount !== null) {
+        const remainingTill = Math.max(0, Math.round((tillAmount - paymentAmount + Number.EPSILON) * 100) / 100);
+        await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+          [shift.id, remainingTill],
+        );
+      }
       return payment;
     });
   }
@@ -123,8 +151,40 @@ export class StoreVendorPaymentEntity {
         return deleted;
       }
       const next = { ...current, ...patch };
+      const previousCash = String(current.payment_mode).trim().toUpperCase() === 'CASH'
+        ? Math.round((Number(current.amount) + Number.EPSILON) * 100) / 100
+        : 0;
+      const nextMode = String(next.payment_mode).trim().toUpperCase();
+      const nextAmount = Math.round((Number(next.amount) + Number.EPSILON) * 100) / 100;
+      let tillAfterPayment: number | null = null;
+      if (previousCash > 0 || nextMode === 'CASH') {
+        const [till] = await manager.query(
+          `SELECT meta_value #>> '{}' AS till_amount
+             FROM public.pos_shift_meta
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
+            FOR UPDATE`,
+          [shift.id],
+        );
+        const currentTill = Number(till?.till_amount);
+        if (!Number.isFinite(currentTill) || currentTill < 0) {
+          throw new BadRequestException('Current till amount is unavailable; refresh shift totals before updating a vendor payment');
+        }
+        const tillBeforePayment = Math.round((currentTill + previousCash + Number.EPSILON) * 100) / 100;
+        const nextCash = nextMode === 'CASH' ? nextAmount : 0;
+        if (nextCash > tillBeforePayment) {
+          throw new BadRequestException(`Vendor payment amount ${nextCash.toFixed(2)} exceeds current till amount ${currentTill.toFixed(2)}`);
+        }
+        tillAfterPayment = Math.max(0, Math.round((tillBeforePayment - nextCash + Number.EPSILON) * 100) / 100);
+      }
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [next.vendor_id]);
       if (!vendor) throw new NotFoundException('Active vendor not found');
+      if (tillAfterPayment !== null) {
+        await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+          [shift.id, tillAfterPayment],
+        );
+      }
       const [updated] = await manager.query(
         `UPDATE public.store_vendor_payments SET payment_name=$2,description=$3,vendor_id=$4::uuid,vendor_name=$5,
          payment_mode=$6,amount=$7::numeric,updated_by=$8::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *`,
