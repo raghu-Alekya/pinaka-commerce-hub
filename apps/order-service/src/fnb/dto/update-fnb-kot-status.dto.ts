@@ -16,6 +16,11 @@ export class UpdateFnbKotStatusDto {
   @IsOptional()
   @Transform(({ value }) => optionalText(value))
   @IsString()
+  created_via?: string | null;
+
+  @IsOptional()
+  @Transform(({ value }) => optionalText(value))
+  @IsString()
   parent_order_id?: string | null;
 
   @IsOptional()

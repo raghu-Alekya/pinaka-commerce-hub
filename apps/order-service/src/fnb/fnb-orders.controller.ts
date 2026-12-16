@@ -26,7 +26,6 @@ import { UpdateFnbOrderDto } from './dto/update-fnb-order.dto';
 import { AddFnbKotDto } from './dto/add-fnb-kot.dto';
 import { UpdateFnbKotDto } from './dto/update-fnb-kot.dto';
 import { UpdateFnbKotStatusDto } from './dto/update-fnb-kot-status.dto';
-import { CancelFnbKotDto } from './dto/cancel-fnb-kot.dto';
 import { ServeFnbKotItemsDto } from './dto/serve-fnb-kot-items.dto';
 import { AddFnbDiscountDto, AddFnbTipDto, ApplyFnbCouponDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
 import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
@@ -370,8 +369,12 @@ export class FnbOrdersController {
       @Headers('x-store-id') storeHeader?: string,
       @Headers('x-merchant-id') merchantHeader?: string,
     ) {
-      const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
       const token = verifyAccessToken(extractBearerToken(authorization));
+      const headerStoreId = String(storeHeader || '').trim();
+      this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader, false);
+      const tokenStoreId = String(token.storeId || '').trim();
+      const isOrderOut = body.created_via?.trim().toLowerCase() === 'orderout';
+      const storeId = isOrderOut && tokenStoreId ? tokenStoreId : headerStoreId;
       return this.fnbOrders.updateKotOrOnlineStatus(storeId, orderId.trim(), kotId.trim(), body, String(token.sub || 'POS System'));
     }
 
@@ -384,36 +387,10 @@ export class FnbOrdersController {
       @Headers('x-store-id') storeHeader?: string,
       @Headers('x-merchant-id') merchantHeader?: string,
     ) {
-      const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
+      const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader, false);
       const token = verifyAccessToken(extractBearerToken(authorization));
       return this.fnbOrders.updateKotOrOnlineStatus(storeId, orderId.trim(), kotId.trim(), body, String(token.sub || 'POS System'));
     }
-
-  @Patch('orders/:orderId/kots/:kotId/cancel')
-  async cancelKot(
-    @Param('orderId') orderId: string,
-    @Param('kotId') kotId: string,
-    @Body() body: CancelFnbKotDto,
-    @Headers('authorization') authorization?: string,
-    @Headers('x-store-id') storeHeader?: string,
-    @Headers('x-merchant-id') merchantHeader?: string,
-  ) {
-    const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
-    return this.fnbOrders.cancelKot(storeId, orderId.trim(), kotId.trim(), body ?? {});
-  }
-
-  @Put('orders/:orderId/kots/:kotId/cancel')
-  async replaceCancelledKot(
-    @Param('orderId') orderId: string,
-    @Param('kotId') kotId: string,
-    @Body() body: CancelFnbKotDto,
-    @Headers('authorization') authorization?: string,
-    @Headers('x-store-id') storeHeader?: string,
-    @Headers('x-merchant-id') merchantHeader?: string,
-  ) {
-    const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
-    return this.fnbOrders.cancelKot(storeId, orderId.trim(), kotId.trim(), body ?? {});
-  }
 
   @Patch('orders/:orderId/kots/:kotId/items/served')
   async markKotItemsServed(
@@ -596,6 +573,7 @@ export class FnbOrdersController {
     authorization?: string,
     storeHeader?: string,
     merchantHeader?: string,
+    enforceTokenStore = true,
   ): string {
     const token = verifyAccessToken(extractBearerToken(authorization));
     const storeId = String(storeHeader || '').trim();
@@ -605,9 +583,9 @@ export class FnbOrdersController {
 
     if (!storeId) throw new BadRequestException('x-store-id header is required');
     if (!merchantId) throw new BadRequestException('x-merchant-id header is required');
-    if (!tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
+    if (enforceTokenStore && !tokenStoreId) throw new UnauthorizedException('POS employee bearer token must include a storeId claim');
     if (!tokenMerchantId) throw new UnauthorizedException('POS employee bearer token must include a merchantId claim');
-    if (storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
+    if (enforceTokenStore && storeId.toLowerCase() !== tokenStoreId.toLowerCase()) {
       throw new ForbiddenException('Bearer token is not authorized for the requested store');
     }
     if (merchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
