@@ -1861,50 +1861,51 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     reason?: string;
   }): Promise<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string } | null> {
     const requested = input.status.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    const nextStatus = requested === 'accept' || requested === 'accepted' || requested === 'accepeted' ? 'preparing'
-      : requested === 'preparing' ? 'completed'
-        : requested === 'reject' || requested === 'rejected' ? 'cancelled'
-          : requested;
+    const nextStatus = requested === 'accept' ? 'accepted'
+      : requested === 'reject' || requested === 'rejected' ? 'cancelled'
+        : requested;
     const orderStatuses: Record<string, OrderStatus> = {
       accepted: OrderStatus.CONFIRMED,
       preparing: OrderStatus.IN_PREPARATION,
+      ready: OrderStatus.READY_FOR_DISPATCH,
+      handed_off: OrderStatus.DISPATCHED,
       completed: OrderStatus.COMPLETED,
       cancelled: OrderStatus.CANCELLED,
     };
     if (!orderStatuses[nextStatus]) {
-      throw new BadRequestException('status must be accepted, preparing, completed, or rejected');
+      throw new BadRequestException('status must be accepted, preparing, ready, handed_off, completed, or rejected');
     }
     const db = this.database();
     if (!db) throw new ServiceUnavailableException('Order database is unavailable');
     return db.transaction(async (manager) => {
       const rows = await manager.query(
-        `SELECT sale.order_id::text AS order_id, sale.client_order_id, sale.order_number,
-                sale.store_id::text AS store_id, sale.status, sale.order_status
-           FROM public.store_orders AS sale
-          WHERE sale.store_id = $1::uuid AND sale.order_id = $2::uuid
-            AND (sale.client_order_id = $3 OR sale.client_order_id IS NULL)
+        `SELECT order_id::text AS order_id, client_order_id, order_number, store_id::text AS store_id,
+                status, order_status
+           FROM public.store_orders
+          WHERE client_order_id = $1 AND store_id = $2::uuid
+            AND ($3::uuid IS NULL OR order_id = $3::uuid)
+            AND orderout_order_payload IS NOT NULL
           FOR UPDATE`,
-        [input.storeId, input.orderId || null, input.clientOrderId],
-      ) as Array<{ order_id: string; client_order_id: string | null; order_number: string; store_id: string; status: string; order_status: string }>;
+        [input.clientOrderId, input.storeId, input.orderId || null],
+      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string }>;
       const row = rows[0];
       if (!row) return null;
-
-
-
       const rawCurrent = String(row.status || '').toLowerCase().replace(/_/g, '-');
       const current = rawCurrent === 'confirmed' ? 'accepted'
         : rawCurrent === 'in-preparation' ? 'preparing'
           : rawCurrent === 'ready-for-dispatch' ? 'ready'
             : rawCurrent === 'dispatched' || rawCurrent === 'handed-off' ? 'handed_off'
               : rawCurrent === 'served' || rawCurrent === 'completed' ? 'completed' : rawCurrent;
-      if (current === nextStatus) return { ...row, client_order_id: input.clientOrderId, status: nextStatus };
+      if (current === nextStatus) return { ...row, status: nextStatus };
       const allowed: Record<string, string[]> = {
-        processing: ['preparing', 'cancelled'],
-        created: ['preparing', 'cancelled'],
-        pending: ['preparing', 'cancelled'],
-        received: ['preparing', 'cancelled'],
+        processing: ['accepted', 'cancelled'],
+        created: ['accepted', 'cancelled'],
+        pending: ['accepted', 'cancelled'],
+        received: ['accepted', 'cancelled'],
         accepted: ['preparing', 'cancelled'],
-        preparing: ['completed', 'cancelled'],
+        preparing: ['ready'],
+        ready: ['handed_off'],
+        handed_off: ['completed'],
       };
       if (!allowed[current]?.includes(nextStatus)) {
         throw new ConflictException(`OrderOut order cannot change from '${current}' to '${nextStatus}'`);
@@ -1950,7 +1951,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       }
       return {
         order_id: row.order_id,
-        client_order_id: input.clientOrderId,
+        client_order_id: row.client_order_id,
         order_number: row.order_number,
         store_id: row.store_id,
         status: nextStatus,
@@ -2597,7 +2598,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     after?: Date;
     before?: Date;
     orderBy?: 'created' | 'modified';
-    excludeTerminalStatuses?: boolean;
   }): Promise<{
     total: number;
     orders: Array<{
@@ -2653,7 +2653,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       ) AS payment_state ON true
       WHERE ($1::uuid IS NULL OR sale.merchant_id = $1::uuid)
         AND ($2::uuid IS NULL OR sale.store_id = $2::uuid)
-        ${criteria.excludeTerminalStatuses ? `AND (${effectiveStatus}) NOT IN ('completed', 'served', 'cancelled')` : ''}
         AND (
           $3::text[] IS NULL
           OR (${effectiveStatus}) = ANY($3::text[])

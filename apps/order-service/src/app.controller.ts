@@ -336,18 +336,15 @@ export class AppController {
     @Query('store_id') storeIdSnake?: string,
     @Headers('x-store-id') storeHeader?: string,
   ) {
-    const token = verifyAccessToken(extractBearerToken(authorization));
-    const headerStoreId = String(storeHeader || '').trim();
-    const tokenStoreId = String(token.storeId || '').trim();
-    const selectedStoreId = tokenStoreId || headerStoreId || storeId || storeIdSnake;
+    verifyAccessToken(extractBearerToken(authorization));
     const criteria = this.orderLists.criteria({
       page,
       perPage,
       status,
       createdVia,
-      storeId: selectedStoreId,
+      storeId: storeHeader || storeId || storeIdSnake,
     });
-    const listed = await this.orderRepository.listOrders({ ...criteria, excludeTerminalStatuses: true });
+    const listed = await this.orderRepository.listOrders(criteria);
     await this.hydrateCouponLines(listed.orders);
     const storeIds = [...new Set(listed.orders.map((row) => row.order.storeId).filter(Boolean))];
     const redemptionSettings = await this.orderRepository.loyaltyRedemptionSettings(storeIds);

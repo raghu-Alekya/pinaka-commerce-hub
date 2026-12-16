@@ -1087,16 +1087,6 @@ export class FnbOrderRepository {
         };
       }
 
-      const nextStatuses: Partial<Record<FnbKotStatus, FnbKotStatus[]>> = {
-        pending: ['accepted', 'preparing', 'cancelled'],
-        accepted: ['preparing', 'cancelled'],
-        preparing: ['ready', 'cancelled'],
-        ready: ['served', 'cancelled'],
-      };
-      if (!nextStatuses[kot.status]?.includes(input.status)) {
-        throw new ConflictException(`KOT cannot change from '${kot.status}' to '${input.status}'`);
-      }
-
       const previous = kot.status;
       const includedBefore = kot.include_in_totals;
       kot.status = input.status;
