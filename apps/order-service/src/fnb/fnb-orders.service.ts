@@ -1,3 +1,4 @@
+import { displayCreatedVia } from '../responses/created-via.presenter';
 import {
   BadGatewayException,
   BadRequestException,
@@ -560,7 +561,7 @@ export class FnbOrdersService {
             const coupon = entry as Record<string, unknown>;
             return [{ code: String(coupon.code ?? ''), value: Number(coupon.discount ?? coupon.value ?? 0) }];
           }),
-          created_via: row.createdVia,
+          created_via: displayCreatedVia(row.createdVia),
           order_type: row.orderType,
           order_number: row.orderNumber,
           status: row.status,
@@ -583,7 +584,7 @@ export class FnbOrdersService {
               parent_order_id: row.orderId,
               client_order_id: order.id,
               order_id: row.orderId,
-              created_via: row.createdVia,
+              created_via: displayCreatedVia(row.createdVia),
               order_type: row.orderType,
               table_name: row.tableName,
               zone_id: row.zoneId,

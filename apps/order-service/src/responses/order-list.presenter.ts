@@ -1,3 +1,4 @@
+import { displayCreatedVia } from './created-via.presenter';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { loyaltyAmountFromMeta, withLoyaltyDiscountFee } from '../loyalty/loyalty-line';
 import type { OrderEntity } from '../entities/order.entity';
@@ -120,7 +121,7 @@ export class OrderListPresenter {
       discount_tax: this.taxText(request.discount_tax),
       total_tax: this.taxText(tax),
       change_amount: this.money(this.metaValueFromPayloadOrOrder(request, order, 'pos_change_returned')),
-      created_via: String(request.created_via || this.metaValue(order, 'order_created_via') || 'rest-api'),
+      created_via: displayCreatedVia(String(request.created_via || this.metaValue(order, 'order_created_via') || 'rest-api')),
       author: String(storeOrder?.placedBy || this.metaValue(order, 'pos_placed_by') || ''),
       currency,
       currency_symbol: this.currencySymbol(currency),
