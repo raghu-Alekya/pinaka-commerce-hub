@@ -147,7 +147,8 @@ export class StoreVendorPaymentEntity {
         ['shift', 'shift_id', 'pos_shifts'], ['vendor', 'vendor_id', 'vendors'],
       ];
       for (const [name, column, table] of references) {
-        if (name !== 'shift') await manager.query(`CREATE UNIQUE INDEX IF NOT EXISTS store_vendor_payments_${name}_id_ref_uq ON public.${table}(id)`);
+        const uniqueIndex = name === 'shift' ? 'pos_shifts_id_uq' : `store_vendor_payments_${name}_id_ref_uq`;
+        await manager.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${uniqueIndex} ON public.${table}(id)`);
         await manager.query(`CREATE INDEX IF NOT EXISTS store_vendor_payments_${name}_idx ON public.store_vendor_payments(${column})`);
         const [constraint] = await manager.query("SELECT 1 FROM pg_constraint WHERE conrelid='public.store_vendor_payments'::regclass AND conname=$1", [`store_vendor_payments_${name}_fk`]);
         if (!constraint) await manager.query(`ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_${name}_fk FOREIGN KEY (${column}) REFERENCES public.${table}(id)`);

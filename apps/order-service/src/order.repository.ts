@@ -2842,8 +2842,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     try {
       const activeCouponFilter = includeDeleted
         ? ''
-        : `AND deleted_at IS NULL
-           AND sync_status <> 'DELETED'`;
+        : 'AND deleted_at IS NULL';
       const rows = await this.dataSource.query(
         `SELECT code, amount, discount_type, date_expires, individual_use,
                 product_ids, excluded_product_ids, usage_limit, usage_count,
@@ -2878,7 +2877,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
          FROM public.store_coupons
          WHERE store_id = $1::uuid
            AND deleted_at IS NULL
-           AND sync_status <> 'DELETED'
          ORDER BY lower(code)
          LIMIT 500`,
         [storeId],
