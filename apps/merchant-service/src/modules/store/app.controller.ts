@@ -1359,9 +1359,24 @@ export class AppController {
   }
 
   @Get('store/:storeId/store-categories')
-  async getSavedStoreCategories(@Param('storeId') storeId: string) {
+  @RequireAuth()
+  async getSavedStoreCategories(
+    @Param('storeId') storeId: string,
+    @Req() request: { user?: { merchantId?: string; storeId?: string } },
+  ) {
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
+    const actor = request.user;
+    const tokenStoreId = String(actor?.storeId ?? '').trim().toLowerCase();
+    const allowedStoreIds = [store.id, store.storeCode]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .map((value) => value.trim().toLowerCase());
+    if (!tokenStoreId || !allowedStoreIds.includes(tokenStoreId)) {
+      throw new ForbiddenException('Login token is not valid for this store');
+    }
+    if (!actor?.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    }
     const payload = await this.merchantRepository.getStoreCategoriesByStoreId(store.id);
     return payload;
   }
@@ -1410,25 +1425,51 @@ export class AppController {
 
 
   @Get('store/:storeId/products')
+  @RequireAuth()
   async getStoreCustomProducts(
     @Param('storeId') storeId: string,
     @Query('custom_products') customProducts?: string,
+    @Req() request?: { user?: { merchantId?: string; storeId?: string } },
   ) {
     if (customProducts !== 'true') {
       throw new BadRequestException('custom_products=true is required');
     }
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
+    const actor = request?.user;
+    const tokenStoreId = String(actor?.storeId ?? '').trim().toLowerCase();
+    const allowedStoreIds = [store.id, store.storeCode]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .map((value) => value.trim().toLowerCase());
+    if (!tokenStoreId || !allowedStoreIds.includes(tokenStoreId)) {
+      throw new ForbiddenException('Login token is not valid for this store');
+    }
+    if (!actor?.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    }
     return this.merchantRepository.getStoreCustomProducts(store.id);
   }
 
   @Get('store/:storeId/products/:productId/variations')
+  @RequireAuth()
   async getStoreProductVariations(
     @Param('storeId') storeId: string,
     @Param('productId') productId: string,
+    @Req() request: { user?: { merchantId?: string; storeId?: string } },
   ) {
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
+    const actor = request.user;
+    const tokenStoreId = String(actor?.storeId ?? '').trim().toLowerCase();
+    const allowedStoreIds = [store.id, store.storeCode]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .map((value) => value.trim().toLowerCase());
+    if (!tokenStoreId || !allowedStoreIds.includes(tokenStoreId)) {
+      throw new ForbiddenException('Login token is not valid for this store');
+    }
+    if (!actor?.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    }
     const variations = await this.merchantRepository.getStoreProductVariations(store.id, productId);
     if (!Array.isArray(variations) || variations.length === 0) return variations;
 
@@ -1449,12 +1490,25 @@ export class AppController {
   }
 
   @Get('store/:storeId/store-categories/:categoryId/products')
+  @RequireAuth()
   async getStoreProductsByCategory(
     @Param('storeId') storeId: string,
     @Param('categoryId') categoryId: string,
+    @Req() request: { user?: { merchantId?: string; storeId?: string } },
   ) {
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
+    const actor = request.user;
+    const tokenStoreId = String(actor?.storeId ?? '').trim().toLowerCase();
+    const allowedStoreIds = [store.id, store.storeCode]
+      .filter((value): value is string => Boolean(value?.trim()))
+      .map((value) => value.trim().toLowerCase());
+    if (!tokenStoreId || !allowedStoreIds.includes(tokenStoreId)) {
+      throw new ForbiddenException('Login token is not valid for this store');
+    }
+    if (!actor?.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
+      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    }
     return this.merchantRepository.getStoreProductsByCategoryId(store.id, categoryId);
   }
 

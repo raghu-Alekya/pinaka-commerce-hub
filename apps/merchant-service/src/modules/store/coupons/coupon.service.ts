@@ -79,6 +79,18 @@ export class CouponService implements OnModuleInit {
     return { coupons, total, page, perPage };
   }
 
+  async merchantIdForStore(storeId: string): Promise<string> {
+    const rows: Array<{ merchant_id: string }> = await this.repository().manager.query(
+      `SELECT merchant_id::text AS merchant_id
+         FROM public.stores
+        WHERE id = $1::uuid AND COALESCE(is_deleted, false) = false
+        LIMIT 1`,
+      [storeId],
+    );
+    if (!rows[0]) throw new NotFoundException(`Store '${storeId}' was not found`);
+    return rows[0].merchant_id;
+  }
+
   async remove(id: string) {
     const coupon = await this.get(id);
     coupon.deletedAt ||= new Date();

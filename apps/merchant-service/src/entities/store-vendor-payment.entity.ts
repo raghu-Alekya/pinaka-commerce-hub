@@ -119,9 +119,16 @@ export class StoreVendorPaymentEntity {
        ORDER BY created_at DESC,id DESC`, scope);
   }
 
-  static async changePayment(db: DataSource, id: string, patch: Record<string, unknown>, softDelete = false) {
+  static async changePayment(
+    db: DataSource,
+    id: string,
+    patch: Record<string, unknown>,
+    softDelete = false,
+    actorScope?: { merchantId: string; storeId: string },
+  ) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(id)) throw new BadRequestException('payment id must be a UUID');
+    if (!actorScope?.merchantId || !actorScope.storeId) throw new ForbiddenException('Merchant and store scope are required');
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new BadRequestException('Provide a payment JSON object');
     const allowed = ['payment_name','description','vendor_id','payment_mode','amount','merchant_id','store_id','shift_id'];
     if (Object.keys(patch).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported or server-managed payment field');
@@ -134,8 +141,12 @@ export class StoreVendorPaymentEntity {
     if (patch.vendor_id !== undefined && (typeof patch.vendor_id !== 'string' || !uuid.test(patch.vendor_id))) throw new BadRequestException('vendor_id must be a UUID');
     if (patch.amount !== undefined && (!['number','string'].includes(typeof patch.amount) || !/^\d{1,12}(\.\d{1,2})?$/.test(String(patch.amount)) || Number(patch.amount) <= 0)) throw new BadRequestException('amount must be positive with at most two decimal places');
     return db.transaction(async manager => {
-      const [initial] = await manager.query('SELECT shift_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
+      const [initial] = await manager.query('SELECT shift_id,merchant_id,store_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
       if (!initial) throw new NotFoundException('Vendor payment not found');
+      if (String(initial.merchant_id).toLowerCase() !== actorScope.merchantId.toLowerCase() ||
+          String(initial.store_id).toLowerCase() !== actorScope.storeId.toLowerCase()) {
+        throw new ForbiddenException('Payment scope does not match the authenticated session');
+      }
       // Use the same lock order as creation and shift closing.
       const [shift] = await manager.query('SELECT id,created_by,status FROM public.pos_shifts WHERE id=$1 FOR UPDATE', [initial.shift_id]);
       if (!shift) throw new NotFoundException('Shift not found');

@@ -1,5 +1,5 @@
 import { StoreVendorPaymentEntity } from '../../merchant-service/src/entities/store-vendor-payment.entity';
-import { Inject, Controller, Get, Post, Put, Delete, Body, Param, Query, Headers, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
+import { Inject, Controller, Get, Post, Put, Delete, Body, Param, Query, Headers, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { PosRepository } from './pos.repository';
 import { PosConfigRepository } from './pos-config.repository';
 import { FastkeyItem } from './pos-config.entity';
@@ -29,8 +29,9 @@ export class PosVendorPaymentController {
 
   @Get()
   async list(@Query('merchant_id') merchantId?: string, @Query('store_id') storeId?: string, @Query('shift_id') shiftId?: string, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
-    const payments = await StoreVendorPaymentEntity.listPayments(this.shifts.requireDataSource(), merchantId, storeId, shiftId);
+    const scope = this.authenticatedScope(authorization);
+    this.assertRequestedScope(scope, merchantId, storeId);
+    const payments = await StoreVendorPaymentEntity.listPayments(this.shifts.requireDataSource(), scope.merchantId, scope.storeId, shiftId);
     return { success: true, merchant_id: merchantId, store_id: storeId, shift_id: shiftId?.trim(), count: payments.length, payments };
   }
 
@@ -42,30 +43,56 @@ export class PosVendorPaymentController {
 
   @Put(':id')
   async update(@Param('id') id: string, @Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const scope = this.authenticatedScope(authorization);
     return { success: true, message: 'Vendor payment updated',
-      payment: await StoreVendorPaymentEntity.changePayment(this.shifts.requireDataSource(), id, body) };
+      payment: await StoreVendorPaymentEntity.changePayment(this.shifts.requireDataSource(), id, body, false, scope) };
   }
 
   @Delete(':id')
   async remove(@Param('id') id: string, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const scope = this.authenticatedScope(authorization);
     return { success: true, message: 'Vendor payment soft-deleted',
-      payment: await StoreVendorPaymentEntity.changePayment(this.shifts.requireDataSource(), id, {}, true) };
+      payment: await StoreVendorPaymentEntity.changePayment(this.shifts.requireDataSource(), id, {}, true, scope) };
   }
 
   @Post()
   async create(@Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const scope = this.authenticatedScope(authorization);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException('Provide a payment JSON object');
     if (typeof body.shift_id !== 'string' || !body.shift_id.trim()) throw new BadRequestException('shift_id is required');
+    this.assertRequestedScope(scope, body.merchant_id, body.store_id);
     const db = this.shifts.requireDataSource();
     const [shift] = await db.query(
       'SELECT created_by,merchant_id,store_id FROM public.pos_shifts WHERE id=$1', [body.shift_id.trim()]);
     if (!shift) throw new NotFoundException('Shift not found');
+    this.assertRequestedScope(scope, shift.merchant_id, shift.store_id);
     if (!UUID_PATTERN.test(String(shift.created_by ?? ''))) throw new BadRequestException('Shift must have a valid employee UUID in created_by');
     return { success: true, message: 'Vendor payment created', payment: await StoreVendorPaymentEntity.createPayment(db, body,
-      { id: shift.created_by, merchantId: shift.merchant_id, storeId: shift.store_id }) };
+      { id: shift.created_by, merchantId: scope.merchantId, storeId: scope.storeId }) };
+  }
+
+  private authenticatedScope(authorization?: string): { merchantId: string; storeId: string } {
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const merchantId = String(token.merchantId || '').trim();
+    const storeId = String(token.storeId || '').trim();
+    if (!merchantId || !storeId) {
+      throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    }
+    return { merchantId, storeId };
+  }
+
+  private assertRequestedScope(
+    scope: { merchantId: string; storeId: string },
+    merchantId: unknown,
+    storeId: unknown,
+  ): void {
+    if (typeof merchantId !== 'string' || typeof storeId !== 'string') {
+      throw new BadRequestException('merchant_id and store_id are required');
+    }
+    if (merchantId.trim().toLowerCase() !== scope.merchantId.toLowerCase() ||
+        storeId.trim().toLowerCase() !== scope.storeId.toLowerCase()) {
+      throw new ForbiddenException('Payment scope does not match the authenticated session');
+    }
   }
 
 }
@@ -156,6 +183,11 @@ export class AppController {
     const actor = verifyAccessToken(extractBearerToken(authorization));
     return this.traceShift('POST /shifts', request, async () => {
       const write = normalizeShiftCreate(request);
+      const requestedStoreId = write.master.store_id || actor.storeId;
+      const requestedMerchantId = write.master.merchant_id || actor.merchantId;
+      this.assertShiftTokenScope(actor, requestedStoreId, requestedMerchantId);
+      write.master.store_id = requestedStoreId;
+      write.master.merchant_id = requestedMerchantId;
       shiftDebug('normalized', { action: 'POST /shifts', save: summarizeShiftWrite(write) });
       const shift = await this.posRepository.createShift(write, actor);
       return {
@@ -235,6 +267,9 @@ export class AppController {
     const actor = verifyAccessToken(extractBearerToken(authorization));
     return this.traceShift('POST /shifts/close', request, async () => {
       const write = normalizeShiftClose(request);
+      const existing = await this.posRepository.getShiftView(write.shiftId);
+      if (!existing) throw new NotFoundException(`Shift '${write.shiftId}' not found`);
+      this.assertShiftTokenScope(actor, existing.store_id, existing.merchant_id);
       const shift = await this.posRepository.updateShift(write.shiftId, write, async () => {
         if (!write.fields.includes('closing_balance')) return;
         const preview = await this.shiftReport.previewClose(write.shiftId, Number(write.master.closing_balance));
@@ -267,8 +302,12 @@ export class AppController {
     @Query('employee_id') employee_id?: string,
     @Headers('authorization') authorization?: string,
   ) {
-    verifyAccessToken(extractBearerToken(authorization));
+    const actor = verifyAccessToken(extractBearerToken(authorization));
     const query = { shiftId, shift_id, employeeId, employee_id };
+    const id = shiftId || shift_id;
+    const existing = id ? await this.posRepository.getShiftView(id) : null;
+    if (!existing) throw new NotFoundException(`Shift '${id || ''}' not found`);
+    this.assertShiftTokenScope(actor, existing.store_id, existing.merchant_id);
     return this.traceShift('GET /shifts/get-shift-by-id', query, () => this.shiftReport.getShiftById(shiftId || shift_id, employeeId || employee_id));
   }
 
@@ -377,6 +416,24 @@ export class AppController {
     } catch (error) {
       shiftDebug('error', { action, ms: Date.now() - started, ...shiftErrorDetails(error) });
       throw error;
+    }
+  }
+
+  private assertShiftTokenScope(
+    actor: { storeId?: string; merchantId?: string },
+    storeId?: string,
+    merchantId?: string,
+  ): void {
+    const tokenStoreId = String(actor.storeId || '').trim();
+    const tokenMerchantId = String(actor.merchantId || '').trim();
+    if (!tokenStoreId || !tokenMerchantId) {
+      throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    }
+    if (!storeId || tokenStoreId.toLowerCase() !== String(storeId).trim().toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    if (!merchantId || tokenMerchantId.toLowerCase() !== String(merchantId).trim().toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
     }
   }
 }
