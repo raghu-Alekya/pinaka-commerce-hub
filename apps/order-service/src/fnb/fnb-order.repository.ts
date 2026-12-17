@@ -1446,6 +1446,11 @@ export class FnbOrderRepository {
         kot.status = 'cancelled';
         kot.include_in_totals = false;
         kot.status_history.push({ from: previous, to: 'cancelled', at, actor, reason: 'All KOT items cancelled' });
+      } else if (remaining.every((line) => line.item_status === 'served') && kot.status !== 'served' && kot.status !== 'completed') {
+        const previous = kot.status;
+        kot.status = 'served';
+        kot.include_in_totals = includeKotInTotals('served');
+        kot.status_history.push({ from: previous, to: 'served', at, actor, reason: 'All remaining KOT items served' });
       }
       document.revisions.push({
         revision: document.revisions.length + 1,
