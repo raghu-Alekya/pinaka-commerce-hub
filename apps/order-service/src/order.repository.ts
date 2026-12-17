@@ -365,6 +365,9 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     storeOrder.localShiftId = order.localShiftId;
     storeOrder.requestPayload = order.requestPayload;
     storeOrder.orderStatus = order.orderStatus;
+    if (String(order.orderStatus).toUpperCase() === OrderStatus.CANCELLED) {
+      this.ensureShiftOrderMetadata(storeOrder);
+    }
     storeOrder.statusHistory = [{
       id: `HST-${Date.now()}`,
       orderId: id,
@@ -1883,14 +1886,14 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     return db.transaction(async (manager) => {
       const rows = await manager.query(
         `SELECT order_id::text AS order_id, client_order_id, order_number, store_id::text AS store_id,
-                status, order_status
+                status, order_status, shift_id, local_shift_id
            FROM public.store_orders
           WHERE client_order_id = $1 AND store_id = $2::uuid
             AND ($3::uuid IS NULL OR order_id = $3::uuid)
             AND (orderout_order_payload IS NOT NULL OR $4::boolean)
           FOR UPDATE`,
         [input.clientOrderId, input.storeId, input.orderId || null, input.orderoutConfirmed === true],
-      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string }>;
+      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string; shift_id: string | null; local_shift_id: string | null }>;
       const row = rows[0];
       if (!row) return null;
       const rawCurrent = String(row.status || '').toLowerCase().replace(/_/g, '-');
@@ -1900,7 +1903,16 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
             : rawCurrent === 'dispatched' || rawCurrent === 'handed-off' ? 'handed_off'
               : rawCurrent === 'served' || rawCurrent === 'completed' ? 'completed' : rawCurrent;
       // Repeated button requests must not advance the order a second time.
-      if (current === nextStatus) return { ...row, status: nextStatus };
+      if (current === nextStatus) {
+        if (nextStatus === 'cancelled') {
+          const shiftMeta = [
+            { key: 'shift_id', value: row.shift_id },
+            { key: 'local_shift_id', value: row.local_shift_id },
+          ].filter((entry) => entry.value !== null && String(entry.value).trim() !== '');
+          await this.saveStoreOrderMeta(manager, row.order_id, shiftMeta);
+        }
+        return { ...row, status: nextStatus };
+      }
       const allowed: Record<string, string[]> = {
         processing: ['preparing', 'cancelled'],
         created: ['preparing', 'cancelled'],
@@ -1915,6 +1927,13 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         throw new ConflictException(`OrderOut order cannot change from '${current}' to '${nextStatus}'`);
       }
       const nextOrderStatus = orderStatuses[nextStatus];
+      if (nextStatus === 'cancelled') {
+        const shiftMeta = [
+          { key: 'shift_id', value: row.shift_id },
+          { key: 'local_shift_id', value: row.local_shift_id },
+        ].filter((entry) => entry.value !== null && String(entry.value).trim() !== '');
+        await this.saveStoreOrderMeta(manager, row.order_id, shiftMeta);
+      }
       const event = {
         id: `HST-${randomUUID()}`,
         orderId: row.order_id,
@@ -1995,7 +2014,16 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         reason: reason || 'State Machine Transition',
         createdAt: new Date(),
       }];
-      const saved = await this.storeOrderRepo.save(storeOrder);
+      if (normalizedStatus === OrderStatus.CANCELLED) this.ensureShiftOrderMetadata(storeOrder);
+      const saved = this.dataSource
+        ? await this.dataSource.transaction(async (manager) => {
+            const persisted = await manager.getRepository(StoreOrderEntity).save(storeOrder);
+            if (normalizedStatus === OrderStatus.CANCELLED) {
+              await this.saveStoreOrderMeta(manager, persisted.orderId, persisted.metaData);
+            }
+            return persisted;
+          })
+        : await this.storeOrderRepo.save(storeOrder);
       await this.dataSource?.query(
         `UPDATE public.store_pos_payments AS payment
             SET remaining = CASE
@@ -2228,8 +2256,12 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       storeId: current.order.storeId,
       merchantId: current.order.merchantId,
       deviceId: String(metaValue('pos_device_id') ?? metaValue('_pos_device_id') ?? current.storeOrder.deviceId ?? '').trim() || undefined,
-      shiftId: String(metaValue('shift_id') ?? current.storeOrder.shiftId ?? '').trim() || undefined,
-      localShiftId: current.storeOrder.localShiftId,
+      shiftId: String(metaValue('shift_id') ?? '').trim()
+        || String(current.storeOrder.shiftId || '').trim()
+        || undefined,
+      localShiftId: String(metaValue('local_shift_id') ?? '').trim()
+        || String(current.storeOrder.localShiftId || '').trim()
+        || undefined,
       clientOrderId: String(metaValue('_pos_client_order_id') ?? current.storeOrder.clientOrderId ?? '').trim() || undefined,
       offline: Boolean(payload.offline ?? current.storeOrder.offline),
       metadata,
@@ -2297,6 +2329,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     replacement.statusHistory = Array.isArray(current.storeOrder.statusHistory)
       ? [...current.storeOrder.statusHistory]
       : [];
+    if (orderStatus === OrderStatus.CANCELLED) this.ensureShiftOrderMetadata(replacement);
 
     const previousStatus = String(current.order.orderStatus);
     if (previousStatus !== String(orderStatus)) {
@@ -4180,6 +4213,28 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       else current.push({ key: entry.key, value: entry.value });
     });
     storeOrder.metaData = current;
+  }
+
+  private ensureShiftOrderMetadata(storeOrder: StoreOrderEntity): void {
+    const payload = storeOrder.requestPayload && typeof storeOrder.requestPayload === 'object'
+      ? storeOrder.requestPayload as Record<string, unknown>
+      : {};
+    const entries = Array.isArray(storeOrder.metaData)
+      ? storeOrder.metaData as Array<{ key?: string; value?: unknown }>
+      : [];
+    const metaValue = (key: string) => entries.find((entry) => String(entry?.key || '').toLowerCase() === key)?.value;
+    const shiftId = String(storeOrder.shiftId || metaValue('shift_id') || payload.shift_id || payload.shiftId || '').trim();
+    const localShiftId = String(storeOrder.localShiftId || metaValue('local_shift_id') || payload.local_shift_id || payload.localShiftId || '').trim();
+    const shiftMeta: Array<{ key: string; value: unknown }> = [];
+    if (shiftId) {
+      storeOrder.shiftId = shiftId;
+      shiftMeta.push({ key: 'shift_id', value: shiftId });
+    }
+    if (localShiftId) {
+      storeOrder.localShiftId = localShiftId;
+      shiftMeta.push({ key: 'local_shift_id', value: localShiftId });
+    }
+    if (shiftMeta.length) this.upsertOrderMeta(storeOrder, shiftMeta);
   }
 
   private async saveStoreOrderMeta(
