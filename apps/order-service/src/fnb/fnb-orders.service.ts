@@ -103,6 +103,7 @@ export class FnbOrdersService {
             AND doc.meta_key = 'fnb_order'
           WHERE sale.store_id = $1::uuid
             AND sale.status = 'processing'
+            AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
             AND doc.meta_value->>'order_type' = 'dine_in'
             AND doc.meta_value->>'table_id' = $2
           LIMIT 1`,
