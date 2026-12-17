@@ -82,18 +82,18 @@ export class VoidItemsService {
                       NULLIF(to_jsonb(matched_shift)->>'cashier_name','')) AS "shiftName",
              event.item_id AS "itemId",
              CASE
-               WHEN COALESCE(order_line_name.parent_item_id, product_name.parent_item_id) IS NOT NULL
-                AND lower(COALESCE(order_line_name.parent_item_id, product_name.parent_item_id)) <> lower(event.item_id)
-               THEN COALESCE(order_line_name.parent_item_id, product_name.parent_item_id)
+               WHEN COALESCE(product_name.parent_item_id, order_line_name.parent_item_id) IS NOT NULL
+                AND lower(COALESCE(product_name.parent_item_id, order_line_name.parent_item_id)) <> lower(event.item_id)
+               THEN COALESCE(product_name.parent_item_id, order_line_name.parent_item_id)
                ELSE NULL
              END AS "parentItemId",
              CASE
-               WHEN COALESCE(order_line_name.parent_item_id, product_name.parent_item_id) IS NOT NULL
-                AND lower(COALESCE(order_line_name.parent_item_id, product_name.parent_item_id)) <> lower(event.item_id)
+               WHEN COALESCE(product_name.parent_item_id, order_line_name.parent_item_id) IS NOT NULL
+                AND lower(COALESCE(product_name.parent_item_id, order_line_name.parent_item_id)) <> lower(event.item_id)
                THEN event.item_id
                ELSE NULL
              END AS "variantId",
-             COALESCE(order_line_name.name, product_name.name) AS "itemName",
+             COALESCE(product_name.name, order_line_name.name) AS "itemName",
              event.item_qty::text AS quantity,
              event.item_total::text AS total,
              COALESCE(NULLIF(concat_ws(' ', employee.first_name, employee.last_name), ''),
@@ -128,11 +128,16 @@ export class VoidItemsService {
                      THEN COALESCE(NULLIF(variant.payload->>'name', ''), variant.name)
                      ELSE concat_ws(' - ', parent.name, COALESCE(NULLIF(variant.payload->>'name', ''), variant.name))
                    END AS name,
-                   parent.id::text AS parent_item_id, -1 AS priority
+                   parent.id::text AS parent_item_id, 0 AS priority
               FROM public.store_product_items variant
               JOIN public.store_product_items parent
                 ON parent.store_id = variant.store_id
-               AND parent.id::text = variant.payload->>'parent_id'
+               AND (
+                 lower(parent.id::text) = lower(variant.payload->>'parent_id')
+                 OR lower(COALESCE(parent.payload->>'id', parent.payload->>'wordpressId',
+                                   parent.payload->>'wordpress_id', ''))
+                    = lower(variant.payload->>'parent_id')
+               )
                AND lower(COALESCE(parent.product_type, parent.payload->>'type', '')) = 'variable'
              WHERE variant.store_id::text = event.store_id::text
                AND lower(COALESCE(variant.product_type, variant.payload->>'type', '')) = 'variation'
@@ -140,11 +145,11 @@ export class VoidItemsService {
                  OR lower(variant.sku) = lower(event.item_id)
                  OR lower(variant.payload->>'id') = lower(event.item_id))
             UNION ALL
-            SELECT catalog.name, catalog.id::text AS parent_item_id, 0 AS priority
+            SELECT catalog.name, catalog.id::text AS parent_item_id, 1 AS priority
               FROM public.store_product_items catalog
              WHERE lower(catalog.id::text) = lower(event.item_id)
             UNION ALL
-            SELECT catalog.name, catalog.id::text AS parent_item_id, CASE WHEN lower(catalog.sku) = lower(event.item_id) THEN 1 ELSE 2 END AS priority
+            SELECT catalog.name, catalog.id::text AS parent_item_id, CASE WHEN lower(catalog.sku) = lower(event.item_id) THEN 2 ELSE 3 END AS priority
               FROM public.store_product_items catalog
              WHERE catalog.store_id::text = event.store_id::text
                AND (lower(catalog.sku) = lower(event.item_id)
@@ -167,7 +172,7 @@ export class VoidItemsService {
                        AND lower(variation->>'name') NOT LIKE lower(catalog.name) || ' - %'
                        THEN concat_ws(' - ', catalog.name, variation->>'name')
                      ELSE catalog.name
-                   END, catalog.id::text AS parent_item_id, 3
+                   END, catalog.id::text AS parent_item_id, -1
               FROM public.store_product_items catalog
               CROSS JOIN LATERAL jsonb_array_elements(
                 CASE WHEN jsonb_typeof(catalog.payload->'variations') = 'array'
@@ -178,7 +183,7 @@ export class VoidItemsService {
                          CASE
                            WHEN NULLIF(attribute->>'name', '') IS NOT NULL
                              AND NULLIF(COALESCE(attribute->>'option', attribute->>'value'), '') IS NOT NULL
-                             THEN (attribute->>'name') || ': ' || COALESCE(attribute->>'option', attribute->>'value')
+                             THEN COALESCE(attribute->>'option', attribute->>'value')
                            ELSE COALESCE(NULLIF(attribute->>'option', ''), NULLIF(attribute->>'value', ''), NULLIF(attribute->>'name', ''))
                          END,
                          ', ' ORDER BY attribute_ordinality
@@ -235,7 +240,6 @@ export class VoidItemsService {
                    OR lower(catalog.payload->>'id') = lower(event.item_id)
                    OR lower(catalog.payload->>'wordpressId') = lower(event.item_id)
                    OR lower(catalog.payload->>'wordpress_id') = lower(event.item_id)
-                   OR lower(catalog.payload->>'woocommerce_id') = lower(event.item_id)
                    OR lower(catalog.payload->>'product_id') = lower(event.item_id)
                    OR lower(catalog.payload->>'productId') = lower(event.item_id)
                    OR lower(catalog.payload->>'item_id') = lower(event.item_id)
@@ -254,7 +258,6 @@ export class VoidItemsService {
                  lower(COALESCE(matched_catalog.payload->>'id', '')),
                  lower(COALESCE(matched_catalog.payload->>'wordpressId', '')),
                  lower(COALESCE(matched_catalog.payload->>'wordpress_id', '')),
-                 lower(COALESCE(matched_catalog.payload->>'woocommerce_id', '')),
                  lower(COALESCE(matched_catalog.payload->>'product_id', '')),
                  lower(COALESCE(matched_catalog.payload->>'productId', '')),
                  lower(COALESCE(matched_catalog.payload->>'legacy_id', ''))
@@ -264,7 +267,6 @@ export class VoidItemsService {
                  lower(COALESCE(matched_catalog.payload->>'id', '')),
                  lower(COALESCE(matched_catalog.payload->>'wordpressId', '')),
                  lower(COALESCE(matched_catalog.payload->>'wordpress_id', '')),
-                 lower(COALESCE(matched_catalog.payload->>'woocommerce_id', '')),
                  lower(COALESCE(matched_catalog.payload->>'variation_id', '')),
                  lower(COALESCE(matched_catalog.payload->>'legacy_id', ''))
                )
