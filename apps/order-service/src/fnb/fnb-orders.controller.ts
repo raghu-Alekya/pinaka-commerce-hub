@@ -386,6 +386,18 @@ export class FnbOrdersController {
       return this.fnbOrders.updateKotOrOnlineStatus(storeId, orderId.trim(), kotId.trim(), body, String(token.sub || 'POS System'));
     }
 
+  @Patch('orders/:orderId/kots/:kotId/recall')
+  async recallKot(
+    @Param('orderId') orderId: string,
+    @Param('kotId') kotId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
+    return this.fnbOrders.recallKot(storeId, orderId.trim(), kotId.trim());
+  }
+
   @Patch('orders/:orderId/kots/:kotId/cancel')
   async cancelKot(
     @Param('orderId') orderId: string,

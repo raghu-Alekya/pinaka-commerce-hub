@@ -1886,14 +1886,14 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     return db.transaction(async (manager) => {
       const rows = await manager.query(
         `SELECT order_id::text AS order_id, client_order_id, order_number, store_id::text AS store_id,
-                status, order_status, shift_id, local_shift_id
+                status, order_status, shift_id, local_shift_id, status_history
            FROM public.store_orders
           WHERE client_order_id = $1 AND store_id = $2::uuid
             AND ($3::uuid IS NULL OR order_id = $3::uuid)
             AND (orderout_order_payload IS NOT NULL OR $4::boolean)
           FOR UPDATE`,
         [input.clientOrderId, input.storeId, input.orderId || null, input.orderoutConfirmed === true],
-      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string; shift_id: string | null; local_shift_id: string | null }>;
+      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string; shift_id: string | null; local_shift_id: string | null; status_history: Array<{ toStatus?: string; createdAt?: string }> }>;
       const row = rows[0];
       if (!row) return null;
       const rawCurrent = String(row.status || '').toLowerCase().replace(/_/g, '-');
@@ -1943,15 +1943,20 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         reason: input.reason || `OrderOut status changed to ${nextStatus}`,
         createdAt: new Date().toISOString(),
       };
+      const acceptedAt = [...(Array.isArray(row.status_history) ? row.status_history : [])].reverse()
+        .find((entry) => String(entry.toStatus ?? '').toUpperCase() === 'IN_PREPARATION')?.createdAt;
+      const preparationMinutes = nextStatus === 'completed' && acceptedAt && Number.isFinite(Date.parse(acceptedAt))
+        ? Math.max(0, Math.floor((Date.parse(event.createdAt) - Date.parse(acceptedAt)) / 60000)) : null;
       await manager.query(
         `UPDATE public.store_orders
             SET status = $3,
                 order_status = $4,
-                request_payload = COALESCE(request_payload, '{}'::jsonb) || jsonb_build_object('status', $3::varchar),
+                request_payload = COALESCE(request_payload, '{}'::jsonb) || jsonb_build_object('status', $3::varchar)
+                  || CASE WHEN $6::integer IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('preparation_time_minutes', $6::integer) END,
                 status_history = COALESCE(status_history, '[]'::jsonb) || $5::jsonb,
                 updated_at = now()
           WHERE order_id = $1::uuid AND store_id = $2::uuid`,
-        [row.order_id, input.storeId, nextStatus, nextOrderStatus, JSON.stringify([event])],
+        [row.order_id, input.storeId, nextStatus, nextOrderStatus, JSON.stringify([event]), preparationMinutes],
       );
       await manager.getRepository(OrderStatusHistoryEntity).save(manager.getRepository(OrderStatusHistoryEntity).create({
         id: event.id,
