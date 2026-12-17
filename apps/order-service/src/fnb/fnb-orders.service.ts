@@ -7,6 +7,7 @@ import {
   Inject,
   Injectable,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -666,7 +667,7 @@ export class FnbOrdersService {
     let kot;
     try {
       kot = normalizeFnbKot(
-        { ...body, status: body.status ?? 'preparing' },
+        body,
         { kotNumber: 1, actor: body.captain_id },
       );
     } catch (error) {
@@ -876,6 +877,21 @@ export class FnbOrdersService {
     return buildPricedFnbKot({ lines, configuration, modifiersTaxable });
   }
 
+  async authorizeStatusStore(storeId: string, merchantId: string): Promise<void> {
+    if (!isPchUuid(storeId) || !isPchUuid(merchantId)) {
+      throw new ForbiddenException('Store is not authorized for the requested merchant');
+    }
+    const db = this.orders.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    const stores = await db.query(
+      `SELECT 1 FROM public.stores
+        WHERE id = $1::uuid AND merchant_id = $2::uuid
+          AND COALESCE(is_deleted, false) = false LIMIT 1`,
+      [storeId, merchantId],
+    );
+    if (!stores.length) throw new ForbiddenException('Store is not authorized for the requested merchant');
+  }
+
   async updateKotOrOnlineStatus(
     storeId: string,
     orderId: string,
@@ -888,13 +904,18 @@ export class FnbOrdersService {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
       throw new BadRequestException('orderId must be a UUID');
     }
+    const orderoutRequested = String(body.created_via ?? '').trim().toLowerCase() === 'orderout';
     const online = await db.query(
       `SELECT 1 FROM public.store_orders
         WHERE order_id = $1::uuid AND store_id = $2::uuid
-          AND client_order_id = $3 AND orderout_order_payload IS NOT NULL
+          AND client_order_id = $3 AND (orderout_order_payload IS NOT NULL OR $4::boolean)
         LIMIT 1`,
-      [orderId, storeId, kotOrClientId],
+      [orderId, storeId, kotOrClientId, orderoutRequested],
     );
+    if (orderoutRequested && !online.length) {
+      Logger.warn(`OrderOut status lookup missed: phase=initial order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+      throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+    }
     if (online.length) {
       if (body.flag_type && body.flag_type !== 'update_kot_status' && body.flag_type !== 'update_kot_order_status') {
         throw new BadRequestException('flag_type must be update_kot_status');
@@ -907,9 +928,13 @@ export class FnbOrdersService {
         clientOrderId: kotOrClientId,
         storeId,
         status: body.status,
+        orderoutConfirmed: orderoutRequested,
         changedBy,
       });
-      if (!updated) throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      if (!updated) {
+        Logger.warn(`OrderOut status lookup missed: phase=update order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+        throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      }
       const action = body.status.trim().toLowerCase();
       const webhook = action === 'accepted' || action === 'accept' || action === 'accepeted' ? 'ACCEPTED'
         : action === 'rejected' || action === 'reject' || action === 'cancelled' ? 'REJECTED'
@@ -919,7 +944,7 @@ export class FnbOrdersService {
         `SELECT order_number, created_at, timezone, total, line_items, status_history
            FROM public.store_orders
           WHERE order_id = $1::uuid AND store_id = $2::uuid
-            AND client_order_id = $3 AND orderout_order_payload IS NOT NULL`,
+            AND client_order_id = $3`,
         [orderId, storeId, kotOrClientId],
       ) as Array<{
         order_number: string;
@@ -929,7 +954,10 @@ export class FnbOrdersService {
         line_items: Record<string, unknown>[];
         status_history: unknown[];
       }>;
-      if (!saved) throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      if (!saved) {
+        Logger.warn(`OrderOut status lookup missed: phase=response order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+        throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      }
       const clientIdNumber = Number(kotOrClientId);
       const responseId = Number.isSafeInteger(clientIdNumber) && String(clientIdNumber) === kotOrClientId
         ? clientIdNumber : kotOrClientId;
@@ -966,7 +994,13 @@ export class FnbOrdersService {
         revision: Array.isArray(saved.status_history) ? saved.status_history.length : 0,
       };
     }
-    return this.updateKotStatus(storeId, orderId, kotOrClientId, body, true);
+    // Native KOT requests advance to the next status. OrderOut is handled above.
+    const action = body.status.trim().toLowerCase();
+    const nextStatus = action === 'accepted' || action === 'accepeted' ? 'preparing'
+      : action === 'preparing' ? 'ready'
+        : action === 'ready' ? 'served'
+          : action === 'rejected' ? 'cancelled' : body.status;
+    return this.updateKotStatus(storeId, orderId, kotOrClientId, { ...body, status: nextStatus }, true);
   }
 
   private async sendOrderOutStatusWebhook(storeId: string, orderId: string, clientOrderId: string, action: 'ACCEPTED' | 'REJECTED' | 'READY') {
@@ -974,7 +1008,7 @@ export class FnbOrdersService {
     if (!db) throw new ServiceUnavailableException('Order database is unavailable');
     await db.transaction(async (manager) => {
       const rows = await manager.query(
-        "SELECT request_payload FROM public.store_orders WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3 AND orderout_order_payload IS NOT NULL FOR UPDATE",
+        "SELECT request_payload FROM public.store_orders WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3 FOR UPDATE",
         [orderId, storeId, clientOrderId],
       ) as Array<{ request_payload: Record<string, unknown> | null }>;
       if (!rows[0]) throw new NotFoundException('Online order was not found');
@@ -984,10 +1018,11 @@ export class FnbOrdersService {
       if (!key) throw new ServiceUnavailableException('ORDEROUT_API_KEY is not configured');
       const base = (process.env.ORDEROUT_API_BASE_URL || 'https://api.orderout.co').replace(/\/$/, '');
       const url = action === 'READY' ? base + '/api/channel/order/' + encodeURIComponent(clientOrderId) + '/mark-ready' : base + '/api/pos/order/status';
+      const method = action === 'READY' ? 'POST' : 'PUT';
       let response: Response;
       try {
         response = await fetch(url, {
-          method: action === 'READY' ? 'POST' : 'PUT',
+          method,
           headers: { accept: 'application/json', 'content-type': 'application/json', 'api-key': key },
           ...(action === 'READY' ? {} : { body: JSON.stringify({ order_id: clientOrderId, status: action }) }),
           signal: AbortSignal.timeout(20000),
@@ -1754,7 +1789,7 @@ export class FnbOrdersService {
       }
 
       const parents = await this.fnbOrders.listKitchenDocuments({ storeId, orderType, zoneId, date });
-      const queue = new Set(['pending', 'preparing', 'ready', 'recalled']);
+      const queue = new Set(['received', 'pending', 'preparing', 'ready', 'recalled']);
       const rows = [];
       for (const parent of parents) {
         for (const kot of parent.document.kots) {
@@ -2065,6 +2100,7 @@ function currentProductPrice(product: Record<string, unknown>, variationId: stri
 
 function displayKotStatus(status: FnbKot['status']): string {
   const labels: Record<FnbKot['status'], string> = {
+    received: 'Received',
     pending: 'Pending',
     preparing: 'Preparing',
     ready: 'Ready',

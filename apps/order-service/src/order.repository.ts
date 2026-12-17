@@ -1857,6 +1857,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     clientOrderId: string;
     storeId: string;
     status: string;
+    orderoutConfirmed?: boolean;
     changedBy: string;
     reason?: string;
   }): Promise<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string } | null> {
@@ -1886,9 +1887,9 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
            FROM public.store_orders
           WHERE client_order_id = $1 AND store_id = $2::uuid
             AND ($3::uuid IS NULL OR order_id = $3::uuid)
-            AND orderout_order_payload IS NOT NULL
+            AND (orderout_order_payload IS NOT NULL OR $4::boolean)
           FOR UPDATE`,
-        [input.clientOrderId, input.storeId, input.orderId || null],
+        [input.clientOrderId, input.storeId, input.orderId || null, input.orderoutConfirmed === true],
       ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string }>;
       const row = rows[0];
       if (!row) return null;
