@@ -2,6 +2,7 @@ import type { StoreEntity } from '../../entities/store.entity';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -285,13 +286,20 @@ export class StorePosConfigurationsService {
     origin?: string,
     user?: { merchantId?: string; storeId?: string; roleId?: string },
   ) {
-    const configuration = await this.getStoreInfo(storeId, origin);
-    const store = user?.merchantId && user.storeId === storeId
-      ? await this.merchants.getStoreById(storeId)
-      : null;
-    const rolePermissions = store && store.merchantId === user?.merchantId
-      ? await this.getStoreWizardRolePermissions(store)
-      : [];
+    const store = await this.merchants.getStoreById(storeId);
+    if (!store) throw new NotFoundException(`Store "${storeId}" not found`);
+
+    const tokenStoreId = String(user?.storeId ?? '').trim();
+    const tokenMerchantId = String(user?.merchantId ?? '').trim();
+    if (!tokenStoreId || tokenStoreId.toLowerCase() !== store.id.toLowerCase()) {
+      throw new ForbiddenException('Login token is not valid for this store');
+    }
+    if (!tokenMerchantId || tokenMerchantId.toLowerCase() !== store.merchantId.toLowerCase()) {
+      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    }
+
+    const configuration = await this.getStoreInfo(store.id, origin);
+    const rolePermissions = await this.getStoreWizardRolePermissions(store);
 
     return { ...configuration, role_permissions: snakeCaseKeys(rolePermissions) };
   }
