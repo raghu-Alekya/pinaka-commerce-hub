@@ -1179,6 +1179,11 @@ export class FnbOrderRepository {
       const previous = kot.status;
       const includedBefore = kot.include_in_totals;
       kot.status = input.status;
+      if (previous === 'served' && input.status === 'received') {
+        for (const line of kot.line_items) {
+          if (line.item_status === 'served') line.item_status = null;
+        }
+      }
       kot.include_in_totals = includeKotInTotals(input.status);
       kot.revision += 1;
       kot.status_history.push({
@@ -1223,6 +1228,7 @@ export class FnbOrderRepository {
     orderId: string;
     kotId: string;
     itemIds: string[];
+    itemUpdates?: Array<{ id: string; served: boolean }>;
     expectedRevision?: number;
     actor?: string | null;
   }): Promise<FnbParentRecord | null> {
@@ -1280,26 +1286,30 @@ export class FnbOrderRepository {
       if (kot.status === 'cancelled') throw new ConflictException(`KOT '${input.kotId}' is cancelled`);
 
       let changed = false;
-      let matched = false;
-      for (const raw of input.itemIds) {
-        const token = raw.trim().toLowerCase();
+      const updates = input.itemUpdates ?? input.itemIds.map((id) => ({ id, served: true }));
+      for (const update of updates) {
+        const token = update.id.trim().toLowerCase();
         const indexNumber = Number(token);
-        kot.line_items.forEach((line, index) => {
-          const hit = (line.item_id != null && line.item_id.toLowerCase() === token)
+        const matches = kot.line_items.filter((line, index) => {
+          return (line.item_id != null && line.item_id.toLowerCase() === token)
             || line.product_id.toLowerCase() === token
             || (Number.isInteger(indexNumber) && indexNumber === index + 1);
-          if (!hit) return;
-          matched = true;
+        });
+        if (!matches.length) throw new NotFoundException(`KOT item '${update.id}' was not found`);
+        for (const line of matches) {
           if (line.item_status === 'cancelled') {
             throw new ConflictException('Cancelled KOT items cannot be marked served');
           }
-          if (line.item_status !== 'served') {
-            line.item_status = 'served';
+          if (kot.status === 'completed' && !update.served) {
+            throw new ConflictException('Completed KOT items cannot be changed');
+          }
+          const next = update.served ? 'served' : null;
+          if ((line.item_status ?? null) !== next) {
+            line.item_status = next;
             changed = true;
           }
-        });
+        }
       }
-      if (!matched) throw new NotFoundException(`KOT item was not found`);
 
       const record = {
         orderId: row.order_id,
@@ -1326,6 +1336,11 @@ export class FnbOrderRepository {
           actor,
           reason: 'All items served',
         });
+      } else if (!allServed && kot.status === 'served') {
+        const previous = kot.status_history.at(-1)?.from;
+        const next = previous === 'ready' || previous === 'preparing' ? previous : 'preparing';
+        kot.status = next;
+        kot.status_history.push({ from: 'served', to: next, at, actor, reason: 'KOT item marked unserved' });
       }
       kot.revision += 1;
       document.revisions.push({
@@ -1409,9 +1424,12 @@ export class FnbOrderRepository {
       if (kot.status === 'cancelled') throw new ConflictException(`KOT '${input.kotId}' is cancelled`);
 
       const requested = [...new Set(input.itemIds.map((id) => id.trim().toLowerCase()).filter(Boolean))];
-      const selected = kot.line_items.filter((line) => line.item_id != null && requested.includes(line.item_id.toLowerCase()));
+      const selected = kot.line_items.filter((line) =>
+        (line.item_id != null && requested.includes(line.item_id.toLowerCase()))
+        || requested.includes(line.product_id.toLowerCase()),
+      );
       if (!selected.length) throw new NotFoundException('KOT item was not found');
-      const selectedIds = new Set(selected.map((line) => line.item_id!.toLowerCase()));
+      const selectedIds = new Set(selected.flatMap((line) => [line.item_id?.toLowerCase(), line.product_id.toLowerCase()].filter((id): id is string => !!id)));
       const missingIds = requested.filter((id) => !selectedIds.has(id));
       if (missingIds.length) throw new NotFoundException(`KOT item(s) not found: ${missingIds.join(', ')}`);
       if (selected.some((line) => line.item_status === 'served')) {
