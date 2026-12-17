@@ -4444,9 +4444,11 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     const configuredClass = taxClass
       ? taxConfiguration?.taxClasses.find(item => this.taxClassKey(item.name) === this.taxClassKey(taxClass))
       : undefined;
-    const explicitRate = this.numberOrNull(this.asRecord(explicitPercent)?.rate ?? explicitPercent);
     const classRate = this.numberOrNull(classPercent);
-    const taxPercent = explicitRate ?? classRate ?? configuredClass?.rate;
+    const explicitRate = this.numberOrNull(this.asRecord(explicitPercent)?.rate ?? explicitPercent);
+    // A stored category percent can be stale after its tax class changes.
+    // Prefer the store's current rate for the selected class when available.
+    const taxPercent = configuredClass?.rate ?? classRate ?? explicitRate;
     const percentText = taxPercent === undefined || taxPercent === null ? '' : String(taxPercent);
     return {
       id: id || null,
