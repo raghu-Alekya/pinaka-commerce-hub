@@ -17,6 +17,7 @@ import { randomUUID } from 'crypto';
 
 
 const KOT_STATUS_ALIASES: Record<string, FnbKotStatus> = {
+  received: 'received',
   pending: 'pending',
   'yet-to-prepare': 'pending',
   yet_to_prepare: 'pending',
@@ -30,7 +31,7 @@ const KOT_STATUS_ALIASES: Record<string, FnbKotStatus> = {
 };
 
 /** Statuses a newly submitted KOT may start in. Completion and cancellation are later actions. */
-const CREATABLE_KOT_STATUSES = new Set<FnbKotStatus>(['pending', 'preparing', 'ready', 'served', 'recalled']);
+const CREATABLE_KOT_STATUSES = new Set<FnbKotStatus>(['received', 'pending', 'preparing', 'ready', 'served', 'recalled']);
 
 export interface NormalizeFnbKotOptions {
   kotNumber: number;
@@ -108,7 +109,8 @@ export function normalizeFnbKotStatus(value: unknown): FnbKotStatus {
 export function normalizeFnbKot(value: unknown, options: NormalizeFnbKotOptions): FnbKot {
   const source = requireObject(value, 'kot');
   const kotId = readId(source.kot_id ?? source.kotId, 'kot_id', false) ?? randomUUID();
-  const status = readCreatableKotStatus(source.status);
+  readCreatableKotStatus(source.status);
+  const status: FnbKotStatus = 'received';
   const at = options.at ?? new Date().toISOString();
   const actor = options.actor ?? null;
   const kotNumber = options.kotNumber;
@@ -205,7 +207,7 @@ function readCreatableKotStatus(value: unknown): FnbKotStatus {
   if (!CREATABLE_KOT_STATUSES.has(status)) {
     throw new FnbValidationError(
       'status',
-      `A new KOT cannot start as '${status}'. Use pending, preparing, ready, served, or recalled.`,
+      `A new KOT cannot start as '${status}'.`,
     );
   }
   return status;

@@ -367,7 +367,7 @@ export class FnbOrdersController {
       @Headers('x-store-id') storeHeader?: string,
       @Headers('x-merchant-id') merchantHeader?: string,
     ) {
-      const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
+      const storeId = await this.authorizedStatusStore(authorization, storeHeader, merchantHeader);
       const token = verifyAccessToken(extractBearerToken(authorization));
       return this.fnbOrders.updateKotOrOnlineStatus(storeId, orderId.trim(), kotId.trim(), body, String(token.sub || 'POS System'));
     }
@@ -381,7 +381,7 @@ export class FnbOrdersController {
       @Headers('x-store-id') storeHeader?: string,
       @Headers('x-merchant-id') merchantHeader?: string,
     ) {
-      const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
+      const storeId = await this.authorizedStatusStore(authorization, storeHeader, merchantHeader);
       const token = verifyAccessToken(extractBearerToken(authorization));
       return this.fnbOrders.updateKotOrOnlineStatus(storeId, orderId.trim(), kotId.trim(), body, String(token.sub || 'POS System'));
     }
@@ -587,6 +587,23 @@ export class FnbOrdersController {
     }
 
     return this.fnbOrders.listKitchen(storeId, { orderType, zoneId, date });
+  }
+
+  private async authorizedStatusStore(
+    authorization?: string, storeHeader?: string, merchantHeader?: string,
+  ): Promise<string> {
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const storeId = String(storeHeader || '').trim();
+    const merchantId = String(merchantHeader || '').trim();
+    const tokenMerchantId = String(token.merchantId || '').trim();
+    if (!storeId) throw new BadRequestException('x-store-id header is required');
+    if (!merchantId) throw new BadRequestException('x-merchant-id header is required');
+    if (!tokenMerchantId) throw new UnauthorizedException('Bearer token must include merchantId');
+    if (merchantId.toLowerCase() !== tokenMerchantId.toLowerCase()) {
+      throw new ForbiddenException('Requested merchant does not match the bearer token');
+    }
+    await this.fnbOrders.authorizeStatusStore(storeId, tokenMerchantId);
+    return storeId;
   }
 
   private authorizedStoreAndMerchant(
