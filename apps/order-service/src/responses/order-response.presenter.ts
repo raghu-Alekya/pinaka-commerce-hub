@@ -1,3 +1,4 @@
+import { displayCreatedVia } from './created-via.presenter';
 import { Injectable } from '@nestjs/common';
 import { PaymentStatus } from '../entities/order.entity';
 
@@ -118,7 +119,7 @@ export class OrderResponsePresenter {
       transaction_id: request.transaction_id || '',
       customer_ip_address: request.customer_ip_address || '',
       customer_user_agent: request.customer_user_agent || '',
-      created_via: request.created_via || 'rest-api',
+      created_via: displayCreatedVia(String(request.created_via || 'rest-api')),
       customer_note: request.customer_note || '',
       date_completed: completedAt,
       date_paid: paidAt,
