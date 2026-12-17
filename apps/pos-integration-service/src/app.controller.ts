@@ -314,10 +314,19 @@ export class AppController {
     });
   }
 
-  @Get('stores/:store_id/shifts')
-  async getShiftsByStore(@Param('store_id') store_id: string) {
-    return this.traceShift('GET /stores/:store_id/shifts', { store_id }, async () => {
-      const storeId = store_id.trim();
+  @Get(['stores/:store_id/shifts', 'shifts/get-all-shifts'])
+  async getShiftsByStore(
+    @Param('store_id') store_id?: string,
+    @Query('storeId') queryStoreId?: string,
+    @Query('store_id') queryStoreIdSnake?: string,
+    @Headers('x-store-id') headerStoreId?: string,
+  ) {
+    return this.traceShift('GET /shifts/get-all-shifts', { store_id, queryStoreId, queryStoreIdSnake, headerStoreId }, async () => {
+      const ids = [store_id, queryStoreId, queryStoreIdSnake, headerStoreId]
+        .filter((id): id is string => Boolean(id?.trim()))
+        .map((id) => id.trim());
+      if (new Set(ids).size > 1) throw new BadRequestException('Conflicting store IDs');
+      const storeId = ids[0] || '';
       if (!storeId) throw new BadRequestException('store_id is required');
       const shifts = (await this.posRepository.getShiftsByStore(storeId)).map(withStoreShiftFields);
       return { success: true, store_id: storeId, merchant_id: shifts[0]?.merchant_id ?? null, count: shifts.length, shifts };
