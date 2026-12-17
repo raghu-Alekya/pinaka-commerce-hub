@@ -284,7 +284,22 @@ export class FnbOrderRepository {
             JSON.stringify([{ from: 'NONE', to: 'CREATED', at: now, reason: 'F&B parent created' }]),
         ],
         );
-
+        if (input.document.order_type === 'dine_in' && input.document.table_id) {
+          const blocked = await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'OCCUPIED',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status = 'AVAILABLE'
+              RETURNING uuid::text AS uuid`,
+            [input.document.table_id, input.storeId],
+          );
+          if (!blocked.length) {
+            throw new ConflictException(`Table '${input.document.table_id}' is not available`);
+          }
+        }
         await manager.query(
         `INSERT INTO public.store_orders_meta (order_id, meta_key, meta_value)
         VALUES
@@ -495,6 +510,7 @@ export class FnbOrderRepository {
               WHERE sale.store_id = $1::uuid
                 AND sale.order_id <> $2::uuid
                 AND sale.status = 'processing'
+                AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
                 AND doc.meta_value->>'order_type' = 'dine_in'
                 AND doc.meta_value->>'table_id' = $3
               LIMIT 1`,
@@ -700,7 +716,31 @@ export class FnbOrderRepository {
         );
         const couponCode = document.coupon_lines[0]?.code?.trim();
         if (couponCode) await countCouponUse(manager, input.storeId, couponCode);
-
+        if (document.order_type === 'dine_in' && document.table_id) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'AVAILABLE',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM public.store_orders AS sale
+                    JOIN public.store_orders_meta AS other
+                      ON other.order_id = sale.order_id
+                    AND other.meta_key = 'fnb_order'
+                  WHERE sale.store_id = $2::uuid
+                    AND sale.order_id <> $3::uuid
+                    AND sale.status = 'processing'
+                    AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+                    AND other.meta_value->>'order_type' = 'dine_in'
+                    AND other.meta_value->>'table_id' = $1
+                )`,
+            [document.table_id, input.storeId, input.orderId],
+          );
+        }
         return {
           orderId: row.order_id,
           orderNumber: row.order_number,
@@ -820,7 +860,31 @@ export class FnbOrderRepository {
             WHERE order_id = $1::uuid`,
           [input.orderId, JSON.stringify([{ from: row.order_status, to: 'CANCELLED', at, reason: 'F&B parent cancelled' }])],
         );
-
+        if (document.order_type === 'dine_in' && document.table_id) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'AVAILABLE',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM public.store_orders AS sale
+                    JOIN public.store_orders_meta AS other
+                      ON other.order_id = sale.order_id
+                    AND other.meta_key = 'fnb_order'
+                  WHERE sale.store_id = $2::uuid
+                    AND sale.order_id <> $3::uuid
+                    AND sale.status = 'processing'
+                    AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+                    AND other.meta_value->>'order_type' = 'dine_in'
+                    AND other.meta_value->>'table_id' = $1
+                )`,
+            [document.table_id, input.storeId, input.orderId],
+          );
+        }
         return {
           orderId: row.order_id,
           orderNumber: row.order_number,
@@ -907,6 +971,23 @@ export class FnbOrderRepository {
               AND meta_key = 'fnb_order'`,
           [input.orderId, JSON.stringify(document)],
         );
+
+        if (
+          nextNumber === 1 &&
+          document.order_type === 'dine_in' &&
+          document.table_id
+        ) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'DINE_IN',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('AVAILABLE', 'OCCUPIED')`,
+            [document.table_id, input.storeId],
+          );
+        }
 
         return {
           orderId: row.order_id,

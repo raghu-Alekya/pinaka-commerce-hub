@@ -49,6 +49,7 @@ export interface CreatePaymentSuccess {
   remaining_amount: number;
   order_total: number;
   order_status: string;
+  change: number;
 }
 
 export interface CreatePaymentDecline {
@@ -557,6 +558,7 @@ export class CreatePaymentService {
       remaining_amount: remaining,
       order_total: payable,
       order_status: orderStatus,
+      change: Math.max(0, money(totalPaid - payable)),
     };
   }
 
@@ -1062,6 +1064,33 @@ export class CreatePaymentService {
               updated_at = now()
         WHERE order_id = $1::uuid`,
       [order.order_id],
+    );
+    await this.query(
+      `UPDATE public.store_tables AS tbl
+          SET status = 'AVAILABLE',
+              updated_at = now()
+        FROM public.store_orders_meta AS doc
+        WHERE doc.order_id = $1::uuid
+          AND doc.meta_key = 'fnb_order'
+          AND doc.meta_value->>'order_type' = 'dine_in'
+          AND tbl.uuid = (doc.meta_value->>'table_id')::uuid
+          AND tbl.store_id = $2::uuid
+          AND COALESCE(tbl.is_deleted, false) = false
+          AND tbl.status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+          AND NOT EXISTS (
+            SELECT 1
+              FROM public.store_orders AS sale
+              JOIN public.store_orders_meta AS other
+                ON other.order_id = sale.order_id
+              AND other.meta_key = 'fnb_order'
+            WHERE sale.store_id = tbl.store_id
+              AND sale.order_id <> doc.order_id
+              AND sale.status = 'processing'
+              AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+              AND other.meta_value->>'order_type' = 'dine_in'
+              AND other.meta_value->>'table_id' = doc.meta_value->>'table_id'
+          )`,
+      [order.order_id, order.store_id],
     );
     return current;
   }
