@@ -1861,9 +1861,11 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     reason?: string;
   }): Promise<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string } | null> {
     const requested = input.status.trim().toLowerCase().replace(/[\s-]+/g, '_');
-    const nextStatus = requested === 'accept' ? 'accepted'
+    const action = requested === 'accept' || requested === 'accepeted' ? 'accepted'
       : requested === 'reject' || requested === 'rejected' ? 'cancelled'
         : requested;
+    const nextStatus = action === 'accepted' ? 'preparing'
+      : action === 'preparing' ? 'completed' : action;
     const orderStatuses: Record<string, OrderStatus> = {
       accepted: OrderStatus.CONFIRMED,
       preparing: OrderStatus.IN_PREPARATION,
@@ -1896,14 +1898,15 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
           : rawCurrent === 'ready-for-dispatch' ? 'ready'
             : rawCurrent === 'dispatched' || rawCurrent === 'handed-off' ? 'handed_off'
               : rawCurrent === 'served' || rawCurrent === 'completed' ? 'completed' : rawCurrent;
+      // Repeated button requests must not advance the order a second time.
       if (current === nextStatus) return { ...row, status: nextStatus };
       const allowed: Record<string, string[]> = {
-        processing: ['accepted', 'cancelled'],
-        created: ['accepted', 'cancelled'],
-        pending: ['accepted', 'cancelled'],
-        received: ['accepted', 'cancelled'],
-        accepted: ['preparing', 'cancelled'],
-        preparing: ['ready'],
+        processing: ['preparing', 'cancelled'],
+        created: ['preparing', 'cancelled'],
+        pending: ['preparing', 'cancelled'],
+        received: ['preparing', 'cancelled'],
+        accepted: ['preparing', 'completed', 'cancelled'],
+        preparing: ['completed', 'ready'],
         ready: ['handed_off'],
         handed_off: ['completed'],
       };

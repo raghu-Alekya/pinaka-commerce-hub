@@ -1,9 +1,12 @@
+import { displayCreatedVia } from '../responses/created-via.presenter';
 import {
+  BadGatewayException,
   BadRequestException,
   ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
+  InternalServerErrorException,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -558,7 +561,7 @@ export class FnbOrdersService {
             const coupon = entry as Record<string, unknown>;
             return [{ code: String(coupon.code ?? ''), value: Number(coupon.discount ?? coupon.value ?? 0) }];
           }),
-          created_via: row.createdVia,
+          created_via: displayCreatedVia(row.createdVia),
           order_type: row.orderType,
           order_number: row.orderNumber,
           status: row.status,
@@ -581,7 +584,7 @@ export class FnbOrdersService {
               parent_order_id: row.orderId,
               client_order_id: order.id,
               order_id: row.orderId,
-              created_via: row.createdVia,
+              created_via: displayCreatedVia(row.createdVia),
               order_type: row.orderType,
               table_name: row.tableName,
               zone_id: row.zoneId,
@@ -906,6 +909,11 @@ export class FnbOrdersService {
         changedBy,
       });
       if (!updated) throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      const action = body.status.trim().toLowerCase();
+      const webhook = action === 'accepted' || action === 'accept' || action === 'accepeted' ? 'ACCEPTED'
+        : action === 'rejected' || action === 'reject' || action === 'cancelled' ? 'REJECTED'
+          : action === 'preparing' ? 'READY' : null;
+      if (webhook) await this.sendOrderOutStatusWebhook(storeId, orderId, kotOrClientId, webhook);
       const [saved] = await db.query(
         `SELECT order_number, created_at, timezone, total, line_items, status_history
            FROM public.store_orders
@@ -960,6 +968,38 @@ export class FnbOrdersService {
     return this.updateKotStatus(storeId, orderId, kotOrClientId, body, true);
   }
 
+  private async sendOrderOutStatusWebhook(storeId: string, orderId: string, clientOrderId: string, action: 'ACCEPTED' | 'REJECTED' | 'READY') {
+    const db = this.orders.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    await db.transaction(async (manager) => {
+      const rows = await manager.query(
+        "SELECT request_payload FROM public.store_orders WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3 AND orderout_order_payload IS NOT NULL FOR UPDATE",
+        [orderId, storeId, clientOrderId],
+      ) as Array<{ request_payload: Record<string, unknown> | null }>;
+      if (!rows[0]) throw new NotFoundException('Online order was not found');
+      const payload = rows[0].request_payload ?? {};
+      if (action === 'READY' ? payload.orderout_ready_sent === true : payload.orderout_pos_status_sent === action) return;
+      const key = process.env.ORDEROUT_API_KEY?.trim();
+      if (!key) throw new ServiceUnavailableException('ORDEROUT_API_KEY is not configured');
+      const base = (process.env.ORDEROUT_API_BASE_URL || 'https://api.orderout.co').replace(/\/$/, '');
+      const url = action === 'READY' ? base + '/api/channel/order/' + encodeURIComponent(clientOrderId) + '/mark-ready' : base + '/api/pos/order/status';
+      let response: Response;
+      try {
+        response = await fetch(url, {
+          method: action === 'READY' ? 'POST' : 'PUT',
+          headers: { accept: 'application/json', 'content-type': 'application/json', 'api-key': key },
+          ...(action === 'READY' ? {} : { body: JSON.stringify({ order_id: clientOrderId, status: action }) }),
+          signal: AbortSignal.timeout(20000),
+        });
+      } catch { throw new BadGatewayException('OrderOut status webhook did not respond'); }
+      if (!response.ok) throw new BadGatewayException('OrderOut status webhook returned HTTP ' + response.status);
+      const marker = action === 'READY' ? { orderout_ready_sent: true } : { orderout_pos_status_sent: action };
+      await manager.query(
+        "UPDATE public.store_orders SET request_payload = COALESCE(request_payload, '{}'::jsonb) || $4::jsonb WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3",
+        [orderId, storeId, clientOrderId, JSON.stringify(marker)],
+      );
+    });
+  }
   async updateKotStatus(
     storeId: string,
     orderId: string,
