@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpStatus, Inject, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Get, Headers, HttpCode, HttpStatus, Inject, Post, Query, UnauthorizedException } from '@nestjs/common';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
 import { LoyaltyService } from './loyalty.service';
 
@@ -89,6 +89,14 @@ export class LoyaltyController {
     const store = String(storeId || '').trim();
     if (!merchant) throw new BadRequestException('x-merchant-id header is required');
     if (!store) throw new BadRequestException('x-store-id header is required');
+    const tokenMerchant = String(token.merchantId || '').trim();
+    const tokenStore = String(token.storeId || '').trim();
+    if (!tokenMerchant || !tokenStore) {
+      throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    }
+    if (merchant.toLowerCase() !== tokenMerchant.toLowerCase() || store.toLowerCase() !== tokenStore.toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
+    }
     return { merchantId: merchant, storeId: store, actorId: token.sub };
   }
 }

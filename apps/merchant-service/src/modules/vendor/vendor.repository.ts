@@ -24,8 +24,13 @@ export class VendorRepository {
     return StoreVendorPaymentEntity.listPayments(this.merchants.requireDataSource(), merchantId, storeId, shiftId);
   }
 
-  async changeStoreVendorPayment(id: string, patch: Record<string, unknown>, softDelete = false) {
-    return StoreVendorPaymentEntity.changePayment(this.merchants.requireDataSource(), id, patch, softDelete);
+  async changeStoreVendorPayment(
+    id: string,
+    patch: Record<string, unknown>,
+    softDelete = false,
+    actorScope?: { merchantId: string; storeId: string },
+  ) {
+    return StoreVendorPaymentEntity.changePayment(this.merchants.requireDataSource(), id, patch, softDelete, actorScope);
   }
 
   private store() {
