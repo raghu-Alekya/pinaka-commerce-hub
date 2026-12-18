@@ -20,24 +20,37 @@ export type CreateMediaRecord = {
 
 @Injectable()
 export class MediaLibraryRepository {
+  private schemaInitialization?: Promise<DataSource>;
+
   constructor(
     @Inject(MerchantRepository) private readonly merchants: MerchantRepository,
   ) {}
 
-  async ensureSchema() {
+  ensureSchema(): Promise<DataSource> {
     const db = this.merchants.getDataSource();
-    await db.query(`CREATE TABLE IF NOT EXISTS public.media (
-      id uuid PRIMARY KEY, merchant_id uuid NOT NULL REFERENCES public.merchants(id) ON DELETE CASCADE,
-      store_id uuid NOT NULL REFERENCES public.stores(id) ON DELETE CASCADE,
-      uploaded_by text, file_name text NOT NULL, title text NOT NULL, alt_text text NOT NULL DEFAULT '',
-      caption text NOT NULL DEFAULT '', description text NOT NULL DEFAULT '', url text NOT NULL,
-      mime_type varchar(255) NOT NULL, file_size bigint NOT NULL CHECK (file_size >= 0),
-      media_type varchar(16) NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
-      updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz
-    )`);
-    await db.query('CREATE INDEX IF NOT EXISTS media_store_created_idx ON public.media(store_id, created_at DESC)');
-    await db.query('CREATE INDEX IF NOT EXISTS media_store_type_idx ON public.media(store_id, media_type)');
-    return db;
+    if (!this.schemaInitialization) {
+      this.schemaInitialization = db.transaction(async (manager) => {
+        // Serialize first-use schema creation across concurrent requests and workers.
+        await manager.query('SELECT pg_advisory_xact_lock(724621, 2)');
+        await manager.query(`CREATE TABLE IF NOT EXISTS public.media (
+          id uuid PRIMARY KEY, merchant_id uuid NOT NULL REFERENCES public.merchants(id) ON DELETE CASCADE,
+          store_id uuid NOT NULL REFERENCES public.stores(id) ON DELETE CASCADE,
+          uploaded_by text, file_name text NOT NULL, title text NOT NULL, alt_text text NOT NULL DEFAULT '',
+          caption text NOT NULL DEFAULT '', description text NOT NULL DEFAULT '', url text NOT NULL,
+          mime_type varchar(255) NOT NULL, file_size bigint NOT NULL CHECK (file_size >= 0),
+          media_type varchar(16) NOT NULL, created_at timestamptz NOT NULL DEFAULT now(),
+          updated_at timestamptz NOT NULL DEFAULT now(), deleted_at timestamptz
+        )`);
+        await manager.query('CREATE INDEX IF NOT EXISTS media_store_created_idx ON public.media(store_id, created_at DESC)');
+        await manager.query('CREATE INDEX IF NOT EXISTS media_store_type_idx ON public.media(store_id, media_type)');
+      })
+        .then(() => db)
+        .catch((error: unknown) => {
+          this.schemaInitialization = undefined;
+          throw error;
+        });
+    }
+    return this.schemaInitialization;
   }
 
   async create(record: CreateMediaRecord) {
