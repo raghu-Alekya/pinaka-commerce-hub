@@ -628,7 +628,7 @@ export class AppController {
       ).trim() || undefined,
       shiftId: String(body?.shift_id ?? body?.shiftId ?? metaValue('shift_id') ?? '').trim() || undefined,
       localShiftId: String(body?.local_shift_id ?? body?.localShiftId ?? metaValue('local_shift_id') ?? ''),
-      clientOrderId: String(metaValue('_pos_client_order_id') ?? body?.clientOrderId ?? ''),
+      clientOrderId: String(metaValue('_pos_client_order_id') || body?.clientOrderId || '').trim(),
       offline: Boolean(body?.offline ?? metaValue('offline') ?? metaValue('is_offline')),
       metadata,
       requestPayload,
