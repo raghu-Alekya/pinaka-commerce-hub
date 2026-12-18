@@ -15,6 +15,7 @@ import { OrderUpdatePresenter } from '../order-update.presenter';
 import { OrderStatus } from '../../../entities/order.entity';
 import {
   calculateDiscountTotal,
+  isMerchantDiscountFee,
   listOrderTotal,
   orderTotalWithTax,
   sumCouponDiscounts,
@@ -167,12 +168,20 @@ export class OrderUpdateService {
     if (!requested.length) return [];
     const lines = this.lines.fromGraph(graph).map((line) => withCouponBase(line));
     const email = this.billingEmail(graph);
+    const feeLines = Array.isArray(graph.storeOrder?.feeLines) ? graph.storeOrder.feeLines as PosFeeLine[] : [];
+    const merchantFeeDiscount = feeLines.reduce((sum, fee) => {
+      if (!isMerchantDiscountFee(fee)) return sum;
+      const amount = Number(fee.total ?? fee.amount ?? 0);
+      return sum + (Number.isFinite(amount) ? Math.max(0, -amount) : 0);
+    }, 0);
+    const merchantDiscount = Math.max(this.coverage(graph).merchantDiscount, merchantFeeDiscount);
     return Promise.all(requested.map((line) => this.couponCatalog.resolve({
       storeId: graph.order.storeId,
       code: line.code,
       lines,
       email,
       couponCount: requested.length,
+      merchantDiscount,
     })));
   }
 

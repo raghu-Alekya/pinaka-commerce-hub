@@ -14,6 +14,7 @@ export interface CouponLookup {
   lines: OrderLine[];
   email?: string;
   couponCount: number;
+  merchantDiscount?: number;
 }
 
 @Injectable()
@@ -60,7 +61,7 @@ export class OrderCouponCatalog {
     }
     this.assertActive(savedCode, row);
     this.assertCustomer(savedCode, row, lookup);
-    this.assertSpend(savedCode, row, lookup.lines);
+    this.assertSpend(savedCode, row, lookup.lines, lookup.merchantDiscount ?? 0);
     if (row.individual_use === true && lookup.couponCount > 1) {
       throw new BadRequestException(`Coupon '${savedCode}' cannot be combined with other coupons`);
     }
@@ -102,10 +103,11 @@ export class OrderCouponCatalog {
     }
   }
 
-  private assertSpend(code: string, row: Record<string, unknown>, lines: OrderLine[]): void {
-    const cart = lines
+  private assertSpend(code: string, row: Record<string, unknown>, lines: OrderLine[], merchantDiscount: number): void {
+    const cartBeforeMerchantDiscount = lines
       .filter((line) => isMerchandiseLine(line))
       .reduce((sum, line) => sum + moneyAmount(line.total ?? line.subtotal), 0);
+    const cart = Math.max(0, cartBeforeMerchantDiscount - Math.max(0, moneyAmount(merchantDiscount)));
     const minimum = Number(row.minimum_amount || 0);
     const maximum = Number(row.maximum_amount || 0);
     if (minimum > 0 && cart + 0.0001 < minimum) {
