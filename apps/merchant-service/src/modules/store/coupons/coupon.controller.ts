@@ -5,6 +5,8 @@ import { parseIssuingCouponRequest } from './issuing-coupons';
 import { CouponInputDto, CouponSyncDto } from './coupon.dto';
 import { CouponService } from './coupon.service';
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const couponFieldAliases: Record<string, string> = {
   merchant_id: 'merchantId', store_id: 'storeId', discount_type: 'discountType', date_expires: 'dateExpires',
   individual_use: 'individualUse', product_ids: 'productIds', excluded_product_ids: 'excludedProductIds',
