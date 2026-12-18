@@ -28,6 +28,9 @@ export class StoreCouponEntity {
   @Column({ name: 'email_restrictions', type: 'jsonb', default: () => "'[]'::jsonb" }) emailRestrictions!: string[];
   @Column({ name: 'used_by', type: 'jsonb', default: () => "'[]'::jsonb" }) usedBy!: string[];
   @Column({ name: 'coupon_metadata', type: 'jsonb', nullable: true }) couponMetadata?: Record<string, unknown> | null;
+  @Column({ name: 'created_by', type: 'uuid', nullable: true }) createdBy?: string | null;
+  @Column({ name: 'updated_by', type: 'uuid', nullable: true }) updatedBy?: string | null;
+  @Column({ name: 'deleted_by', type: 'uuid', nullable: true }) deletedBy?: string | null;
   @Column({ name: 'deleted_at', type: 'timestamptz', nullable: true }) deletedAt?: Date | null;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt!: Date;
   @UpdateDateColumn({ name: 'updated_at', type: 'timestamptz' }) updatedAt!: Date;

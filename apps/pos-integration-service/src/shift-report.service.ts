@@ -54,6 +54,13 @@ type QueryError = { code?: string; driverError?: { code?: string } };
 export class ShiftReportService {
   constructor(@Inject(PosRepository) private readonly shifts: PosRepository) {}
 
+  async getEmployeeName(employeeId: string | null | undefined): Promise<string | null> {
+    const id = String(employeeId || '').trim();
+    if (!id) return null;
+    const employee = await this.loadEmployee(this.shifts.requireDataSource(), id);
+    return this.employeeName(employee) || null;
+  }
+
   async getCurrentShift(merchantId: string, storeId: string) {
     const db = this.shifts.requireDataSource();
     const [selected]: Array<{
