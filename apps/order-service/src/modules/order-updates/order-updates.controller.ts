@@ -1,6 +1,6 @@
-import { Body, CanActivate, Controller, ExecutionContext, Headers, HttpCode, Inject, Param, Patch, Post, Put, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, CanActivate, Controller, ExecutionContext, Headers, HttpCode, Inject, Param, Patch, Post, Put, UseGuards } from '@nestjs/common';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
-import { AddOrderItemsDto, ApplyCouponDto, ApplyDiscountDto, CancelOrderDto, UpdateOrderDto } from './dto/order-update.dto';
+import { AddOrderItemsDto, ApplyDiscountDto, CancelOrderDto, UpdateOrderDto } from './dto/order-update.dto';
 import { OrderUpdateService } from './services/order-update.service';
 
 class OrderUpdateAuthGuard implements CanActivate {
@@ -23,6 +23,12 @@ export class OrderUpdatesController {
     @Headers('x-store-id') storeId?: string,
     @Headers('x-merchant-id') merchantId?: string,
   ) {
+    const keys = Object.keys(body || {});
+    const couponOnlyUpdate = Array.isArray(body?.coupon_lines)
+      && !Array.isArray(body?.line_items)
+      && !Array.isArray(body?.items)
+      && keys.every((key) => key === 'coupon_lines' || key === 'status');
+    if (couponOnlyUpdate) return this.updates.update(id, body as unknown as UpdateOrderDto);
     return this.updates.replace(id, body, { storeId, merchantId });
   }
 
@@ -32,25 +38,10 @@ export class OrderUpdatesController {
     @Param('id') id: string,
     @Body() body: UpdateOrderDto,
   ) {
+    if (body.coupon_lines !== undefined) {
+      throw new BadRequestException('Apply coupons with PUT /api/v1/orders/:id');
+    }
     return this.updates.update(id, body);
-  }
-
-  @Post(':id')
-  @HttpCode(200)
-  updateByPost(
-    @Param('id') id: string,
-    @Body() body: UpdateOrderDto,
-  ) {
-    return this.updates.update(id, body);
-  }
-
-  @Post(':id/coupons')
-  @HttpCode(200)
-  applyCoupon(
-    @Param('id') id: string,
-    @Body() body: ApplyCouponDto,
-  ) {
-    return this.updates.applyCoupon(id, body);
   }
 
   @Post(':id/discounts')
