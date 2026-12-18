@@ -311,6 +311,38 @@ export class AppController {
     return this.traceShift('GET /shifts/get-shift-by-id', query, () => this.shiftReport.getShiftById(shiftId || shift_id, employeeId || employee_id));
   }
 
+  @Get('shifts/get-shift-by-store/:storeId/:shiftId')
+  async getShiftByStoreAndId(
+    @Param('storeId') storeId: string,
+    @Param('shiftId') shiftId: string,
+    @Headers('authorization') authorization?: string,
+  ) {
+    const actor = verifyAccessToken(extractBearerToken(authorization));
+    const shift = await this.posRepository.getShiftView(shiftId, storeId);
+    if (!shift) throw new NotFoundException(`Shift '${shiftId}' not found for store '${storeId}'`);
+    this.assertShiftReportTokenAccess(actor, shift.store_id, shift.merchant_id);
+    const [createdByName, updatedByName, closedByName] = await Promise.all([
+      this.shiftReport.getEmployeeName(shift.created_by),
+      this.shiftReport.getEmployeeName(shift.updated_by),
+      this.shiftReport.getEmployeeName(shift.closed_by),
+    ]);
+    return this.traceShift(
+      'GET /shifts/get-shift-by-store/:storeId/:shiftId',
+      { storeId, shiftId },
+      async () => ({
+        ...(await this.shiftReport.getShiftById(shiftId)),
+        created_by: shift.created_by,
+        updated_by: shift.updated_by,
+        closed_by: shift.closed_by,
+        created_by_name: createdByName,
+        updated_by_name: updatedByName,
+        closed_by_name: closedByName,
+        shift_emp: shift.shift_emp ?? [],
+        shift_absent_emp: shift.shift_absent_emp ?? [],
+      }),
+    );
+  }
+
   @Get('shifts/current-shift')
   getCurrentShift(
     @Query('store_id') storeId: string | undefined,
@@ -433,6 +465,27 @@ export class AppController {
       throw new ForbiddenException('Bearer token is not authorized for the requested store');
     }
     if (!merchantId || tokenMerchantId.toLowerCase() !== String(merchantId).trim().toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
+    }
+  }
+
+  private assertShiftReportTokenAccess(
+    actor: { storeId?: string; merchantId?: string; role?: string; roleCode?: string; roleName?: string },
+    storeId: string,
+    merchantId: string,
+  ): void {
+    const role = String(actor.role || actor.roleName || actor.roleCode || '').trim().toUpperCase();
+    if (['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(role)) return;
+
+    const tokenStoreId = String(actor.storeId || '').trim();
+    const tokenMerchantId = String(actor.merchantId || '').trim();
+    if (!tokenStoreId && !tokenMerchantId) {
+      throw new UnauthorizedException('Bearer token must include merchantId or storeId scope');
+    }
+    if (tokenStoreId && tokenStoreId.toLowerCase() !== storeId.trim().toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    if (tokenMerchantId && tokenMerchantId.toLowerCase() !== merchantId.trim().toLowerCase()) {
       throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
     }
   }

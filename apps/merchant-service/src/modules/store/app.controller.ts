@@ -1362,20 +1362,30 @@ export class AppController {
   @RequireAuth()
   async getSavedStoreCategories(
     @Param('storeId') storeId: string,
-    @Req() request: { user?: { merchantId?: string; storeId?: string } },
+    @Req() request: { user?: { merchantId?: string; storeId?: string; role?: string; accountType?: string } },
   ) {
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
     const actor = request.user;
     const tokenStoreId = String(actor?.storeId ?? '').trim().toLowerCase();
-    const allowedStoreIds = [store.id, store.storeCode]
-      .filter((value): value is string => Boolean(value?.trim()))
-      .map((value) => value.trim().toLowerCase());
-    if (!tokenStoreId || !allowedStoreIds.includes(tokenStoreId)) {
-      throw new ForbiddenException('Login token is not valid for this store');
-    }
-    if (!actor?.merchantId || !(await this.merchantRepository.storeMatchesMerchant(store, actor.merchantId))) {
-      throw new ForbiddenException('Login token is not valid for this merchant and store');
+    const tokenMerchantId = String(actor?.merchantId ?? '').trim();
+    const role = String(actor?.role ?? '').trim().toUpperCase();
+    const isPlatformAdmin = ['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(role);
+
+    if (!isPlatformAdmin) {
+      if (!tokenMerchantId || !(await this.merchantRepository.storeMatchesMerchant(store, tokenMerchantId))) {
+        throw new ForbiddenException('Login token is not valid for this merchant and store');
+      }
+      if (tokenStoreId) {
+        const allowedStoreIds = [store.id, store.storeCode]
+          .filter((value): value is string => Boolean(value?.trim()))
+          .map((value) => value.trim().toLowerCase());
+        if (!allowedStoreIds.includes(tokenStoreId)) {
+          throw new ForbiddenException('Login token is not valid for this store');
+        }
+      } else if (actor?.accountType !== 'merchant') {
+        throw new ForbiddenException('Login token is not valid for this store');
+      }
     }
     const payload = await this.merchantRepository.getStoreCategoriesByStoreId(store.id);
     return payload;

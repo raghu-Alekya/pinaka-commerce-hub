@@ -48,7 +48,14 @@ export class CouponController {
     this.assertScope(scope, merchantId, storeId);
     return toSnakeCase({ success: true, ...(await this.coupons.list(String(merchantId), String(storeId), Number(query.page || 1), Number(query.per_page ?? query.perPage ?? 25), (query.include_deleted ?? query.includeDeleted) === 'true')) });
   }
-  @Post() async create(@Body() body: CouponInputDto) { return toSnakeCase({ success: true, coupon: await this.coupons.create(normalizeCouponBody(body)) }); }
+  @Get('get-all-coupons')
+  listAll(
+    @Query() query: any,
+    @Headers('authorization') authorization?: string,
+  ) {
+    return this.list(query, authorization);
+  }
+  @Post() async create(@Body() body: CouponInputDto, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.create(normalizeCouponBody(body), this.auditActor(authorization)) }); }
   @Post('sync') async sync(@Body() body: CouponSyncDto) { const normalized = normalizeCouponBody(body as any) as any; return { success: true, ...(await this.coupons.synchronize(normalized.storeId, normalized.merchantId)) }; }
   @Get('issuing-coupons')
   @Post('issuing-coupons')
@@ -70,18 +77,27 @@ export class CouponController {
   }
   @Post(':id/retry-sync') async retry(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.retry(id) }); }
   @Get(':id') async get(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.get(id) }); }
-  @Put(':id') async update(@Param('id') id: string, @Body() body: CouponInputDto) { return toSnakeCase({ success: true, coupon: await this.coupons.update(id, normalizeCouponBody(body)) }); }
-  @Delete(':id') async remove(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.remove(id) }); }
+  @Put(':id') async update(@Param('id') id: string, @Body() body: CouponInputDto, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.update(id, normalizeCouponBody(body), this.auditActor(authorization)) }); }
+  @Delete(':id') async remove(@Param('id') id: string, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.remove(id, this.auditActor(authorization)) }); }
+
+  private auditActor(authorization?: string): string | undefined {
+    if (!authorization) return undefined;
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const actor = String(token.employeeId || (String(token.accountType || '').toLowerCase() === 'employee' ? token.sub : '') || '').trim();
+    return UUID.test(actor) ? actor : undefined;
+  }
 
   private authenticatedScope(authorization?: string): { merchantId: string; storeId: string } {
     const token = verifyAccessToken(extractBearerToken(authorization));
     const merchantId = String(token.merchantId || '').trim();
     const storeId = String(token.storeId || '').trim();
-    if (!merchantId || !storeId) {
+    if (!merchantId && !storeId) {
       const role = String(token.role || '').trim().toUpperCase();
       if (['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(role)) return { merchantId: '', storeId: '' };
       throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
     }
+    if (merchantId && !storeId) return { merchantId, storeId: '' };
+    if (!merchantId || !storeId) throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
     return { merchantId, storeId };
   }
 
@@ -94,8 +110,8 @@ export class CouponController {
       throw new ForbiddenException('A merchant and store scope is required');
     }
     if (!scope.merchantId && !scope.storeId) return;
-    if (merchantId.trim().toLowerCase() !== scope.merchantId.toLowerCase() ||
-        storeId.trim().toLowerCase() !== scope.storeId.toLowerCase()) {
+    if ((scope.merchantId && merchantId.trim().toLowerCase() !== scope.merchantId.toLowerCase()) ||
+        (scope.storeId && storeId.trim().toLowerCase() !== scope.storeId.toLowerCase())) {
       throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
     }
   }
