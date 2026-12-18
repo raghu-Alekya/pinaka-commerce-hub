@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BadRequestException } from '@nestjs/common';
-import { OrderRepository } from './order.repository';
+import { OrderRepository, createDiscountConfirmation, discountRequestHash, readDiscountConfirmation } from './order.repository';
+import { HttpException } from '@nestjs/common';
+import { OrderStatus, OrderType, PaymentMethod, PaymentStatus } from './entities/order.entity';
+import { StoreOrderEntity } from './entities/store-order.entity';
 
 type Update = { sql: string; parameters: unknown[] };
 
@@ -307,3 +310,252 @@ test('ordinary partial refund records no tax when only item subtotal was applied
     adjustment_refund_total: 0,
   });
 });
+
+{
+const storeId = '4f5d0b8a-6a55-4a1e-9a1a-0a0a0a0a0a0a';
+const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T;
+
+function fixture(usageCount: number, failSave = false, couponCount?: number) {
+  const repository = Object.create(OrderRepository.prototype) as OrderRepository;
+  const internals = repository as any;
+  let catalog = { auto: [{ id: 'rule-1', code: 'SAVE10', usage_count: usageCount, usage_limit: 1 }] };
+  let orders: any[] = [];
+  let couponWrites = 0;
+  let catalogPrice = 100;
+  const statements: string[] = [];
+  let queue = Promise.resolve();
+  const findOne = async ({ where }: any) => orders.find((order) => order.storeId === where.storeId && order.clientOrderId === where.clientOrderId) || null;
+  internals.isDbConnected = true;
+  internals.storeOrderRepo = { findOne };
+  internals.dataSource = {
+    query: async (sql: string) => {
+      if (sql.includes('public.stores')) return [{ id: storeId, merchant_id: 'merchant', currency: 'USD', timezone: 'UTC' }];
+      if (sql.includes('store_product_items')) return [{ id: 'product-1', product: { price: catalogPrice, tax_status: 'none' } }];
+      return [];
+    },
+    transaction: async (callback: (manager: any) => Promise<unknown>) => {
+      const run = queue.then(async () => {
+        const stagedCatalog = clone(catalog);
+        const stagedOrders = [...orders];
+        let stagedCouponWrites = couponWrites;
+        const orderRepository = {
+          findOne: async (options: any) => stagedOrders.find((order) => options.where.orderId
+            ? order.orderId === options.where.orderId
+            : order.storeId === options.where.storeId && order.clientOrderId === options.where.clientOrderId) || null,
+          create: (value: any) => value,
+          save: async (value: any) => { stagedOrders.push(value); return value; },
+        };
+        const result = await callback({
+          getRepository: (entity: unknown) => { assert.equal(entity, StoreOrderEntity); return orderRepository; },
+          query: async (sql: string, parameters: any[]) => {
+            statements.push(sql);
+            if (sql.includes('SELECT to_jsonb(coupon)')) return couponCount === undefined ? [] : [{ coupon: {
+              id: 'coupon-1', code: 'SAVE10', usage_count: couponCount, usage_limit: 1,
+            } }];
+            if (sql.includes('SELECT payload FROM public.store_discounts')) return [{ payload: clone(stagedCatalog) }];
+            if (sql.includes('UPDATE public.store_discounts')) stagedCatalog.auto = JSON.parse(parameters[1]).auto;
+            if (sql.includes('UPDATE public.store_coupons')) stagedCouponWrites++;
+            return [];
+          },
+        });
+        catalog = stagedCatalog;
+        orders = stagedOrders;
+        couponWrites = stagedCouponWrites;
+        return result;
+      });
+      queue = run.then(() => undefined, () => undefined);
+      return run;
+    },
+  };
+  internals.saveLineItems = async () => { if (failSave) throw new Error('line save failed'); };
+  internals.saveStatusHistory = async () => {};
+  internals.saveStoreOrderMeta = async () => {};
+  internals.withoutDuplicateCardTenders = async () => [];
+  internals.collapseDuplicateCardTenders = async () => {};
+  internals.cacheOrder = async () => {};
+  internals.notifyLoyaltyCompleted = async () => {};
+  internals.getOrderById = async (id: string) => {
+    const storeOrder = orders.find((order) => order.orderId === id);
+    return storeOrder ? { order: internals.projectOrder(storeOrder), items: [], storeOrder } : null;
+  };
+  return { repository, setPrice: (price: number) => { catalogPrice = price; }, state: () => ({ catalog, orders, couponWrites, statements }) };
+}
+
+function request(paid = false, extra: Record<string, unknown> = {}) {
+  return {
+    storeId, paymentStatus: paid ? PaymentStatus.PAID : PaymentStatus.PENDING,
+    paymentMethod: PaymentMethod.CASH, orderStatus: OrderStatus.CREATED, orderType: OrderType.IN_STORE_POS,
+    requestPayload: {
+      set_paid: paid, line_items: [{ name: 'Item', quantity: 1, subtotal: '100.00', total: '100.00', price: '100.00' }],
+      coupon_lines: [{ code: 'SAVE10', discount: '10.00' }], ...extra,
+    },
+    clientOrderId: String(extra.clientOrderId || ''),
+  };
+}
+
+async function responseOf(promise: Promise<unknown>): Promise<any> {
+  try { await promise; assert.fail('Expected a response'); }
+  catch (error) {
+    assert.ok(error instanceof HttpException);
+    assert.equal(error.getStatus(), 409);
+    return error.getResponse();
+  }
+}
+
+test('valid discounts retain the existing atomic creation and usage recording', async () => {
+  const { repository, state } = fixture(0);
+  // A pending payment does not consume usage. Use a paid order for the valid path.
+  const input = request(true);
+  const result = await repository.createOrder(input);
+  assert.equal(Number(result.order.totalAmount), 90);
+  assert.equal(state().orders.length, 1);
+  assert.equal(state().catalog.auto[0].usage_count, 1);
+  assert.equal(state().couponWrites, 1);
+  assert.ok(state().statements.some((sql) => sql.includes('FOR UPDATE')));
+});
+
+test('payment completion updates the discount snapshot once for the listing', async () => {
+  const { repository, state } = fixture(0);
+  const order = await repository.createOrder(request());
+  assert.equal(state().catalog.auto[0].usage_count, 0);
+  await repository.recordPaidDiscountUsage(order.order.id);
+  await repository.recordPaidDiscountUsage(order.order.id);
+  assert.equal(state().catalog.auto[0].usage_count, 1);
+});
+
+test('exceeded limits return revised pricing without persisting or consuming usage', async () => {
+  const { repository, state } = fixture(1);
+  const response = await responseOf(repository.createOrder(request()));
+  assert.equal(response.requiresConfirmation, true);
+  assert.equal(response.code, 'DISCOUNT_LIMIT_EXCEEDED');
+  assert.equal(response.rejectedDiscount.code, 'save10');
+  assert.equal(response.pricing.original.total, 90);
+  assert.equal(response.pricing.revised.total, 100);
+  assert.equal(state().orders.length, 0);
+  assert.equal(state().couponWrites, 0);
+  assert.equal(state().catalog.auto[0].usage_count, 1);
+  // Cancelling simply leaves the proposal unsubmitted.
+  assert.equal(state().orders.length, 0);
+});
+
+test('confirmation removes the discount and concurrent retries return one order', async () => {
+  const { repository, state } = fixture(1);
+  const response = await responseOf(repository.createOrder(request()));
+  const makeConfirmation = () => request(false, {
+    ...response.revisedOrder,
+    clientOrderId: response.clientOrderId, discountConfirmation: response.confirmationReference,
+  });
+  const results = await Promise.all([repository.createOrder(makeConfirmation()), repository.createOrder(makeConfirmation())]);
+  assert.equal(state().orders.length, 1);
+  assert.equal(results[0].order.id, results[1].order.id);
+  assert.equal(results.filter((result) => result.duplicate).length, 1);
+  assert.equal(Number(results[0].order.totalAmount), 100);
+  assert.deepEqual(state().orders[0].couponLines, []);
+  assert.equal(state().catalog.auto[0].usage_count, 1);
+  assert.ok(state().statements.some((sql) => sql.includes('pg_advisory_xact_lock')));
+  const retry = await repository.createOrder(makeConfirmation());
+  assert.equal(retry.duplicate, true);
+  assert.equal(retry.order.id, results[0].order.id);
+});
+
+test('store coupon limits are checked under a row lock', async () => {
+  const { repository, state } = fixture(0, false, 1);
+  const response = await responseOf(repository.createOrder(request()));
+  assert.equal(response.rejectedDiscount.group, 'coupon');
+  assert.equal(state().orders.length, 0);
+  assert.ok(state().statements.some((sql) => sql.includes('ORDER BY coupon.id FOR UPDATE')));
+});
+
+test('a discount rule from another store cannot create an order', async () => {
+  const { repository, state } = fixture(1);
+  const input = request(false, { line_items: [{ name: 'Item', quantity: 4, subtotal: '20.00', total: '15.00',
+    meta_data: [{ key: '_pos_discount_type', value: 'multipack' },
+      { key: '_pos_discount_rule_id', value: 'MP_93e4b8fe-87ab-4778-81d0-fae58fe16c49' }] }], coupon_lines: [] });
+  await assert.rejects(repository.createOrder(input), (error: any) =>
+    error.getResponse?.().code === 'DISCOUNT_RULE_NOT_FOUND');
+  assert.equal(state().orders.length, 0);
+  assert.equal(state().couponWrites, 0);
+});
+
+test('tax is recalculated when a rejected coupon is removed', async () => {
+  const { repository } = fixture(1);
+  const input = request(false, { line_items: [{ name: 'Item', quantity: 1, subtotal: '100.00',
+    total: '90.00', price: '100.00', tax_status: 'taxable', taxes: [{ rate_percent: 10, total: '9.00' }] }] });
+  const response = await responseOf(repository.createOrder(input));
+  assert.equal(response.pricing.original.total, 99);
+  assert.equal(response.pricing.revised.tax, 10);
+  assert.equal(response.pricing.revised.total, 110);
+});
+
+test('concurrent paid orders cannot both consume the last application', async () => {
+  const { repository, state } = fixture(0);
+  const results = await Promise.allSettled([
+    repository.createOrder(request(true, { clientOrderId: 'first' })),
+    repository.createOrder(request(true, { clientOrderId: 'second' })),
+  ]);
+  assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+  assert.equal(state().orders.length, 1);
+  assert.equal(state().catalog.auto[0].usage_count, 1);
+});
+
+test('a changed catalog price requires a new confirmation', async () => {
+  const { repository, setPrice, state } = fixture(1);
+  const input = request(false, { line_items: [{ product_id: 'product-1', name: 'Item', quantity: 1,
+    subtotal: '100.00', total: '100.00', price: '100.00' }] });
+  const first = await responseOf(repository.createOrder(input));
+  setPrice(120);
+  const second = await responseOf(repository.createOrder(request(false, {
+    ...first.revisedOrder, clientOrderId: first.clientOrderId, discountConfirmation: first.confirmationReference,
+  })));
+  assert.equal(second.pricing.revised.total, 120);
+  assert.equal(state().orders.length, 0);
+  const result = await repository.createOrder(request(false, {
+    ...second.revisedOrder, clientOrderId: second.clientOrderId, discountConfirmation: second.confirmationReference,
+  }));
+  assert.equal(Number(result.order.totalAmount), 120);
+});
+
+test('PCH item requests can confirm without the rejected discount', async () => {
+  const { repository, state } = fixture(1);
+  const payload = { set_paid: false, items: [{ productId: 'product-1', productName: 'Item', quantity: 1,
+    unitPrice: 100, totalPrice: 100 }], meta_data: [{ key: 'discount_code', value: 'SAVE10' }],
+    subtotal: 100, discountAmount: 10, taxAmount: 0, total: 90 };
+  const makeInput = (body: any) => ({ storeId, paymentStatus: PaymentStatus.PENDING,
+    paymentMethod: PaymentMethod.CASH, orderStatus: OrderStatus.CREATED, orderType: OrderType.IN_STORE_POS,
+    items: body.items, metadata: body.meta_data, subtotal: body.subtotal, discountAmount: body.discountAmount,
+    taxAmount: body.taxAmount, totalAmount: body.total, clientOrderId: body.clientOrderId, requestPayload: body });
+  const proposal = await responseOf(repository.createOrder(makeInput(payload)));
+  assert.equal(proposal.pricing.revised.total, 100);
+  assert.equal(proposal.revisedOrder.line_items, undefined);
+  const result = await repository.createOrder(makeInput({ ...proposal.revisedOrder,
+    clientOrderId: proposal.clientOrderId, discountConfirmation: proposal.confirmationReference }));
+  assert.equal(Number(result.order.totalAmount), 100);
+  assert.equal(state().orders.length, 1);
+});
+
+test('charged orders require payment adjustment and never create an order', async () => {
+  const { repository, state } = fixture(1);
+  const response = await responseOf(repository.createOrder(request(true)));
+  assert.equal(response.code, 'PAYMENT_ADJUSTMENT_REQUIRED');
+  assert.equal(response.requiresConfirmation, false);
+  assert.equal(state().orders.length, 0);
+  assert.equal(state().couponWrites, 0);
+});
+
+test('transaction failures roll back order and discount usage', async () => {
+  const { repository, state } = fixture(0, true);
+  await assert.rejects(repository.createOrder(request(true)), /line save failed/);
+  assert.equal(state().orders.length, 0);
+  assert.equal(state().catalog.auto[0].usage_count, 0);
+  assert.equal(state().couponWrites, 0);
+});
+
+test('confirmation references bind the request, store and client order ID', () => {
+  const hash = discountRequestHash({ total: 90, line_items: [] });
+  const reference = createDiscountConfirmation({ storeId, clientOrderId: 'client', requestHash: hash,
+    discounts: [], revisedTotal: 100 });
+  assert.equal(readDiscountConfirmation(reference, storeId, 'client', hash).revisedTotal, 100);
+  assert.throws(() => readDiscountConfirmation(reference, storeId, 'other', hash));
+  assert.throws(() => readDiscountConfirmation(reference, storeId, 'client', discountRequestHash({ total: 1 })));
+});
+}

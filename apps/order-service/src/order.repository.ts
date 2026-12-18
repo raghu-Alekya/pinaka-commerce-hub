@@ -1,5 +1,6 @@
-import { BadRequestException, ConflictException, ForbiddenException, Injectable, OnApplicationShutdown, OnModuleInit, ServiceUnavailableException, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { BadRequestException, ConflictException, ForbiddenException, HttpException, Injectable, OnApplicationShutdown, OnModuleInit, ServiceUnavailableException, NotFoundException } from '@nestjs/common';
+import { randomUUID, createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { jwtSecret } from '@pch/auth';
 import { DataSource, EntityManager, In, QueryFailedError, Repository } from 'typeorm';
 import Redis from 'ioredis';
 import { postgresConnectionOptions } from '@pinaka-delivery-hub/database';
@@ -263,6 +264,25 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       orderData.timezone = stores[0].timezone || 'UTC';
     }
     const clientOrderId = String(orderData.clientOrderId || '').trim() || undefined;
+    const requestHash = discountRequestHash(originalPayload);
+    const confirmation = originalPayload.discountConfirmation !== undefined
+      ? readDiscountConfirmation(originalPayload.discountConfirmation, String(orderData.storeId), clientOrderId || '', requestHash)
+      : undefined;
+    if (confirmation) {
+      if (clientOrderId) {
+        const existing = await this.findDuplicateClientOrder(orderData.storeId, clientOrderId);
+        const graph = existing && await this.confirmedDiscountDuplicate(existing.orderId, requestHash);
+        if (graph) return { order: graph.order, items: graph.items, storeOrder: graph.storeOrder, duplicate: true };
+      }
+      if (orderData.paymentStatus === PaymentStatus.PAID || hasChargedPayment(originalPayload)) {
+        throw new HttpException({ requiresConfirmation: false, code: 'PAYMENT_ADJUSTMENT_REQUIRED',
+          message: 'A charged payment requires adjustment or refund before repricing.' }, 409);
+      }
+      removeRejectedDiscounts(sourcePayload, confirmation.discounts);
+      delete sourcePayload.discountConfirmation;
+      sourcePayload._discount_confirmation_request_hash = requestHash;
+      orderData.requestPayload = sourcePayload;
+    }
     // A POS cancellation is sent through the create endpoint with the original
     // client order id. Resolve and cancel it before product/tax enrichment: the
     // navigation snapshot may contain stale coupon/item data, but cancellation
@@ -282,7 +302,8 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         };
       }
     }
-    await this.enrichWooCommerceCreateOrder(orderData, sourcePayload);
+    if (confirmation) await this.prepareDiscountConfirmationOrder(orderData, sourcePayload, confirmation.discounts);
+    else await this.enrichWooCommerceCreateOrder(orderData, sourcePayload);
     if (clientOrderId) {
       const duplicate = await this.findDuplicateClientOrder(orderData.storeId, clientOrderId);
       if (duplicate) {
@@ -382,6 +403,19 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       try {
         const saved = await this.dataSource.transaction(async manager => {
           const storeOrderRepository = manager.getRepository(StoreOrderEntity);
+          if (clientOrderId) {
+            await manager.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`${orderData.storeId}:${clientOrderId}`]);
+            const existing = await storeOrderRepository.findOne({ where: { storeId: orderData.storeId, clientOrderId } });
+            if (existing) throw new ConflictException(`An order with client order ID '${clientOrderId}' already exists`);
+          }
+          // Lock and validate the catalog before any order or payment is saved.
+          await this.recordCustomDiscountUsage(
+            manager, orderData.storeId, id, order.paymentStatus, order.orderStatus,
+            orderData.status, storeOrder.couponLines, storeOrder.metaData, storeOrder.lineItems, true,
+          );
+          if (confirmation && Math.round(Number(storeOrder.total) * 100) !== Math.round(confirmation.revisedTotal * 100)) {
+            throw new DiscountLimitExceeded(confirmation.discounts);
+          }
           const paymentRows = this.buildStorePosPaymentRows(id, order, orderData, sourcePayload, storeOrder);
           const persistedStoreOrder = await storeOrderRepository.save(storeOrderRepository.create(storeOrder));
           await this.recordCustomDiscountUsage(
@@ -420,6 +454,43 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         });
         savedStoreOrder = saved.persistedStoreOrder;
       } catch (error: unknown) {
+        if (confirmation && clientOrderId && (error instanceof ConflictException
+          || (error instanceof QueryFailedError && (error as any).driverError?.code === '23505'))) {
+          const existing = await this.findDuplicateClientOrder(orderData.storeId, clientOrderId);
+          const graph = existing && await this.confirmedDiscountDuplicate(existing.orderId, requestHash);
+          if (graph) return { order: graph.order, items: graph.items, storeOrder: graph.storeOrder, duplicate: true };
+        }
+        if (error instanceof DiscountLimitExceeded) {
+          const discounts = [...(confirmation?.discounts || [])];
+          for (const discount of error.discounts) {
+            if (!discounts.some((entry) => entry.group === discount.group && entry.id === discount.id)) discounts.push(discount);
+          }
+          const confirmationClientId = clientOrderId || randomUUID();
+          const revisedPayload = JSON.parse(JSON.stringify(confirmation ? sourcePayload : originalPayload));
+          delete revisedPayload.discountConfirmation;
+          delete revisedPayload._discount_confirmation_request_hash;
+          removeRejectedDiscounts(revisedPayload, discounts);
+          const revisedData = { ...orderData, requestPayload: revisedPayload };
+          await this.prepareDiscountConfirmationOrder(revisedData, revisedPayload, discounts);
+          const revisedTotal = Number(revisedData.totalAmount ?? revisedPayload.total ?? 0);
+          const revisedRequestHash = discountRequestHash(revisedPayload);
+          const pricing = {
+            currency: orderData.currency,
+            original: { subtotal: order.subtotal, discount: order.discountAmount, tax: order.taxAmount, total: order.totalAmount },
+            revised: { subtotal: Number(revisedData.subtotal || 0), discount: Number(revisedData.discountAmount || 0),
+              tax: Number(revisedData.taxAmount || 0), total: revisedTotal },
+          };
+          if (order.paymentStatus === PaymentStatus.PAID || hasChargedPayment(originalPayload)) {
+            throw new HttpException({ requiresConfirmation: false, code: 'PAYMENT_ADJUSTMENT_REQUIRED',
+              rejectedDiscounts: discounts, pricing, message: 'A charged payment requires adjustment or refund before repricing.' }, 409);
+          }
+          throw new HttpException({ requiresConfirmation: true, code: 'DISCOUNT_LIMIT_EXCEEDED',
+            rejectedDiscount: discounts[0], rejectedDiscounts: discounts, pricing, clientOrderId: confirmationClientId,
+            revisedOrder: revisedPayload,
+            confirmationReference: createDiscountConfirmation({ storeId: String(orderData.storeId),
+              clientOrderId: confirmationClientId, requestHash: revisedRequestHash, discounts, revisedTotal }),
+          }, 409);
+        }
         if (error instanceof QueryFailedError && (error as any).driverError?.code === '22P02') {
           throw new BadRequestException(
             'Invalid UUID identifier. Send shift_id as the UUID value returned by pos_shifts.',
@@ -460,6 +531,81 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
   async findStoreOrderByClientOrderId(storeId: string, clientOrderId: string): Promise<StoreOrderEntity | null> {
     if (!this.isDbConnected || !this.storeOrderRepo || !clientOrderId) return null;
     return this.storeOrderRepo.findOne({ where: { storeId, clientOrderId } });
+  }
+
+  private async confirmedDiscountDuplicate(orderId: string, requestHash: string) {
+    const graph = await this.getOrderById(orderId);
+    return graph?.order.requestPayload?._discount_confirmation_request_hash === requestHash ? graph : null;
+  }
+
+  private async prepareDiscountConfirmationOrder(orderData: any, payload: Record<string, any>, discounts: RejectedDiscount[]): Promise<void> {
+    const useItems = !Array.isArray(payload.line_items);
+    if (useItems) {
+      if (!Array.isArray(payload.items) || !payload.items.length) {
+        throw new BadRequestException('Order items are required to recalculate discount pricing');
+      }
+      const remainingCodes = (Array.isArray(payload.meta_data) ? payload.meta_data : []).filter((entry: any) =>
+        ['_pinaka_discount_code', 'pinaka_discount_code', 'discount_code', '_discount_code'].includes(String(entry?.key || '').toLowerCase()));
+      if (remainingCodes.length) throw new BadRequestException('Itemized coupon amounts are required to recalculate multiple discounts');
+      payload.line_items = payload.items.map((item: any) => {
+        const quantity = Number(item.quantity || 1);
+        const price = Number(item.unitPrice || 0);
+        return { product_id: item.productId, name: item.productName || item.name, quantity, price,
+          subtotal: price * quantity, total: item.totalPrice ?? price * quantity,
+          meta_data: Array.isArray(item.modifiers) ? item.modifiers : [],
+          ...(Array.isArray(item.taxes) ? { taxes: item.taxes } : {}), tax_status: item.tax_status, tax_class: item.tax_class };
+      });
+    }
+    try {
+      removeRejectedDiscounts(payload, discounts);
+      await this.repriceDiscountConfirmation(orderData.storeId, payload);
+      await this.enrichWooCommerceCreateOrder(orderData, payload);
+      if (useItems) {
+        payload.items = payload.items.map((item: any, index: number) => ({ ...item,
+          unitPrice: orderData.items[index].unitPrice, totalPrice: orderData.items[index].totalPrice,
+          modifiers: orderData.items[index].modifiers }));
+        payload.subtotal = orderData.subtotal;
+        payload.taxAmount = orderData.taxAmount;
+        payload.discountAmount = orderData.discountAmount;
+        payload.total = orderData.totalAmount;
+        if (Array.isArray(payload.meta_data)) orderData.metadata = payload.meta_data;
+      }
+    } finally {
+      if (useItems) delete payload.line_items;
+    }
+  }
+
+  private async repriceDiscountConfirmation(storeId: string, payload: Record<string, any>): Promise<void> {
+    const lines = Array.isArray(payload.line_items) ? payload.line_items : [];
+    const ids = [...new Set<string>(lines.map((line: any) => String(line?.product_id || '').trim()).filter(Boolean))];
+    if (!ids.length || !this.dataSource) return;
+    const products: Array<{ id: string; product: Record<string, any> }> = await this.dataSource.query(
+      `SELECT id::text AS id, payload AS product FROM public.store_product_items
+        WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false AND id::text=ANY($2::text[])`,
+      [storeId, ids],
+    );
+    const catalog = new Map(products.map((row) => [row.id, row.product]));
+    for (const line of lines) {
+      const product = catalog.get(String(line?.product_id || '').trim());
+      if (!product) {
+        if (line.product_id && String(line.type || '').toLowerCase() !== 'custom') {
+          throw new BadRequestException('A product in the discount confirmation is no longer available');
+        }
+        continue;
+      }
+      const variation = line.variation_id && Array.isArray(product.variations)
+        ? product.variations.find((entry: any) => String(entry.id) === String(line.variation_id)) : undefined;
+      if (line.variation_id && !variation) throw new BadRequestException('A product variation is no longer available');
+      const price = Number(variation?.price ?? product.price ?? product.sale_price ?? product.regular_price);
+      const quantity = Number(line.quantity || 1);
+      if (!Number.isFinite(price) || price < 0 || !Number.isFinite(quantity) || quantity <= 0) {
+        throw new BadRequestException('Invalid catalog price or quantity for discount confirmation');
+      }
+      line.price = price.toFixed(2);
+      line.unit_price = line.price;
+      line.subtotal = (price * quantity).toFixed(2);
+      line.total = line.subtotal;
+    }
   }
 
   async saveOrderOutPayload(orderId: string, payload: Record<string, unknown>, keepExisting = false): Promise<void> {
@@ -591,6 +737,19 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     };
   }
 
+  async recordPaidDiscountUsage(orderId: string): Promise<void> {
+    if (!this.dataSource) throw new ServiceUnavailableException('Order database is unavailable');
+    await this.dataSource.transaction(async manager => {
+      const order = await manager.getRepository(StoreOrderEntity).findOne({
+        where: { orderId }, lock: { mode: 'pessimistic_write' },
+      });
+      if (!order) throw new NotFoundException('Order not found');
+      await this.recordCustomDiscountUsage(manager, order.storeId, order.orderId,
+        PaymentStatus.PAID, order.orderStatus as OrderStatus, order.status,
+        order.couponLines, order.metaData, order.lineItems);
+    });
+  }
+
   private async recordCustomDiscountUsage(
     manager: EntityManager,
     storeId: string,
@@ -601,11 +760,12 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     couponLines: unknown,
     metadata: unknown,
     lineItems: unknown,
+    validateOnly = false,
   ): Promise<void> {
     const normalizedPaymentStatus = String(paymentStatus).trim().toUpperCase();
     const normalizedOrderStatus = String(orderStatus).trim().toUpperCase();
     const normalizedSourceStatus = String(sourceOrderStatus ?? '').trim().toLowerCase();
-    const eligible = normalizedPaymentStatus === PaymentStatus.PAID
+    const eligible = (validateOnly || normalizedPaymentStatus === PaymentStatus.PAID)
       && !['CANCELLED', 'CANCELED', 'REFUNDED', 'FAILED'].includes(normalizedOrderStatus)
       && !['cancelled', 'canceled', 'refunded', 'failed'].includes(normalizedSourceStatus);
     const couponCodes = eligible && Array.isArray(couponLines)
@@ -653,9 +813,28 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       }
     }
     const codes = (couponCodes.length ? couponCodes : metadataCodes).filter(Boolean);
+    const rejected: RejectedDiscount[] = [];
+    if (validateOnly && codes.length) {
+      const coupons: Array<{ coupon: Record<string, any> }> = await manager.query(
+        `SELECT to_jsonb(coupon) AS coupon FROM public.store_coupons AS coupon
+          WHERE coupon.store_id = $1::uuid AND lower(coupon.code) = ANY($2::text[])
+            AND coupon.deleted_at IS NULL ORDER BY coupon.id FOR UPDATE`,
+        [storeId, [...new Set(codes)]],
+      );
+      for (const { coupon } of coupons) {
+        const count = Math.max(Number(coupon.usage_count || 0), 0);
+        const limit = Number(coupon.usage_limit);
+        const used = Array.isArray(coupon.coupon_metadata?.usage_order_ids)
+          && coupon.coupon_metadata.usage_order_ids.includes(orderId);
+        if (!used && Number.isFinite(limit) && limit > 0 && count + 1 > limit) {
+          rejected.push({ group: 'coupon', id: String(coupon.id || coupon.code),
+            code: String(coupon.code || '').trim().toLowerCase(), applications: 1, usageCount: count, usageLimit: limit });
+        }
+      }
+    }
     // Store coupons are consumed by completed paid orders. Keep order IDs in
     // coupon metadata so order retries do not increment usage twice.
-    if (codes.length) {
+    if (codes.length && !validateOnly) {
       await manager.query(
         `UPDATE public.store_coupons AS coupon
             SET usage_count = COALESCE(coupon.usage_count, 0) + 1,
@@ -686,7 +865,13 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       throw error;
     });
     const payload = rows[0]?.payload;
-    if (!payload) return;
+    if (!payload) {
+      if (rejected.length) throw new DiscountLimitExceeded(rejected);
+      if (validateOnly && ruleApplications.length) {
+        throw new BadRequestException({ code: 'DISCOUNT_RULE_NOT_FOUND', message: 'A discount rule was not found for this store.' });
+      }
+      return;
+    }
     const ruleMatchesRecord = (ruleId: string, record: any, group: string) => {
       const recordIds = [record.id, record.pchId, record.wordpressId]
         .filter((value: unknown) => value !== undefined && value !== null)
@@ -703,6 +888,9 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
           if (ruleMatchesRecord(application.id, record, group)) matchedRuleIds.add(application.id);
         }
       }
+    }
+    if (validateOnly && ruleApplications.some(({ id }) => !matchedRuleIds.has(id))) {
+      throw new BadRequestException({ code: 'DISCOUNT_RULE_NOT_FOUND', message: 'A discount rule was not found for this store.' });
     }
     const productUsage = new Map<string, number>();
     const sameAmount = (left: unknown, right: number) => {
@@ -763,8 +951,16 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         const nextUsage = Math.max(usageCount + applications - previousApplications, 0);
         if (applications > previousApplications
           && usageLimit !== null && Number.isFinite(usageLimit) && usageLimit > 0 && nextUsage > usageLimit) {
+          if (validateOnly) {
+            rejected.push({ group, id: String(record.id ?? record.wordpressId ?? record.pchId ?? ''), code,
+              productId: String(record.product_id ?? record.main_product_id ?? '') || undefined,
+              ruleIds: ruleApplications.filter(({ id }) => ruleMatchesRecord(id, record, group)).map(({ id }) => id),
+              applications, usageCount, usageLimit });
+            continue;
+          }
           throw new BadRequestException(`Discount '${code || record.code || record.id}' has reached its usage limit`);
         }
+        if (validateOnly) continue;
         if (applications > 0 && !usedOrderIds.includes(orderId)) usedOrderIds.push(orderId);
         if (applications > 0) byOrder[orderId] = applications;
         else delete byOrder[orderId];
@@ -776,6 +972,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         changed = true;
       }
     }
+    if (rejected.length) throw new DiscountLimitExceeded(rejected);
     if (changed) {
       await manager.query(
         `UPDATE public.store_discounts SET payload=$2::jsonb, updated_at=now()
@@ -4634,4 +4831,115 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     ) as CardPaymentTransactionRow[];
     return groupOrderPaymentTransactions(rows);
   }
+}
+
+export interface RejectedDiscount {
+  group: string;
+  id: string;
+  code: string;
+  productId?: string;
+  ruleIds?: string[];
+  applications: number;
+  usageCount: number;
+  usageLimit: number;
+}
+
+export class DiscountLimitExceeded extends Error {
+  constructor(readonly discounts: RejectedDiscount[]) {
+    super('Discount usage limit exceeded');
+  }
+}
+
+interface Confirmation {
+  storeId: string;
+  clientOrderId: string;
+  requestHash: string;
+  discounts: RejectedDiscount[];
+  revisedTotal: number;
+  expires: number;
+}
+
+// The client resends the original request with this reference and clientOrderId.
+// Exclude transport fields so the same request can be retried unchanged.
+export function discountRequestHash(request: Record<string, unknown>): string {
+  const { discountConfirmation: _confirmation, clientOrderId: _clientId, ...order } = request;
+  const canonical = (value: unknown): unknown => Array.isArray(value) ? value.map(canonical)
+    : value && typeof value === 'object'
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([key, item]) => [key, canonical(item)]))
+      : value;
+  return createHash('sha256').update(JSON.stringify(canonical(order))).digest('hex');
+}
+
+function signature(payload: string): Buffer {
+  return createHmac('sha256', jwtSecret()).update(`order-discount-confirmation:${payload}`).digest();
+}
+
+export function createDiscountConfirmation(data: Omit<Confirmation, 'expires'>): string {
+  const payload = Buffer.from(JSON.stringify({ ...data, expires: Date.now() + 15 * 60_000 })).toString('base64url');
+  return `${payload}.${signature(payload).toString('base64url')}`;
+}
+
+export function readDiscountConfirmation(reference: unknown, storeId: string, clientOrderId: string, hash: string): Confirmation {
+  const invalid = () => new BadRequestException('Invalid or expired discount confirmation');
+  if (typeof reference !== 'string') throw invalid();
+  const [payload, supplied, extra] = reference.split('.');
+  if (!payload || !supplied || extra) throw invalid();
+  const expected = signature(payload);
+  const actual = Buffer.from(supplied, 'base64url');
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) throw invalid();
+  let data: Confirmation;
+  try { data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as Confirmation; } catch { throw invalid(); }
+  if (data.storeId !== storeId || data.clientOrderId !== clientOrderId || data.requestHash !== hash
+    || data.expires <= Date.now() || !Array.isArray(data.discounts)) throw invalid();
+  return data;
+}
+
+export function removeRejectedDiscounts(payload: Record<string, any>, discounts: RejectedDiscount[]): void {
+  const codes = new Set(discounts.map((discount) => discount.code.toLowerCase()).filter(Boolean));
+  const originalCoupons = Array.isArray(payload.coupon_lines) ? payload.coupon_lines : [];
+  const removedCoupon = originalCoupons.some((line: any) => codes.has(String(line?.code || '').trim().toLowerCase()));
+  if (Array.isArray(payload.coupon_lines)) {
+    payload.coupon_lines = payload.coupon_lines.filter((line: any) => !codes.has(String(line?.code || '').trim().toLowerCase()));
+  }
+  if (Array.isArray(payload.meta_data)) {
+    payload.meta_data = payload.meta_data.filter((entry: any) => !(
+      ['_pinaka_discount_code', 'pinaka_discount_code', 'discount_code', '_discount_code'].includes(String(entry?.key || '').toLowerCase())
+      && codes.has(String(entry?.value || '').trim().toLowerCase())
+    ));
+  }
+  if (Array.isArray(payload.fee_lines) && !(payload.coupon_lines?.length)) {
+    payload.fee_lines = payload.fee_lines.filter((fee: any) => !/^coupon[\s_-]+discount$/i.test(String(fee?.name || fee?.fee_name || '').trim()));
+  }
+  for (const line of Array.isArray(payload.line_items) ? payload.line_items : []) {
+    const entries = Array.isArray(line.meta_data) ? line.meta_data : [];
+    const value = (keys: string[]) => String(entries.find((entry: any) => keys.includes(String(entry?.key || '').toLowerCase()))?.value ?? '').trim().toLowerCase();
+    const rule = value(['_pos_discount_rule_id', 'pos_discount_rule_id', 'discount_rule_id']);
+    const match = discounts.some((discount) => rule
+      ? discount.ruleIds?.includes(rule) || rule === `${discount.group === 'auto' ? 'auto_' : discount.group === 'mix_match' ? 'mm_' : 'mp_'}${discount.id.toLowerCase()}`
+        || rule === discount.id.toLowerCase()
+      : Boolean(discount.productId && String(line.product_id ?? line.productId ?? '') === discount.productId));
+    if (!match && !removedCoupon) continue;
+    if (match) {
+      line.meta_data = entries.filter((entry: any) => !/^(?:_?pos_(?:auto_discount|discount_amount|discount_type|discount_rule_id|discount_application_count|multipack_discount|mix_match_discount|mixmatch_discount)|discount_rule_id|discount_application_count|application_count)$/i.test(String(entry?.key || '')));
+    }
+    if (line.subtotal !== undefined) {
+      line.total = line.subtotal;
+      const quantity = Number(line.quantity || 1);
+      if (quantity > 0) {
+        line.price = Number(line.subtotal) / quantity;
+        line.unit_price = line.price;
+      }
+    }
+  }
+}
+
+export function hasChargedPayment(payload: Record<string, any>): boolean {
+  if (payload.set_paid === true || payload.date_paid || payload.transaction_id || payload.transactionId
+    || Number(payload.amount_paid || 0) > 0) return true;
+  const metadata = Array.isArray(payload.meta_data) ? payload.meta_data : [];
+  const pos = metadata.find((entry: any) => entry?.key === '_pos_payments')?.value;
+  if (metadata.some((entry: any) => ['pos_cash_paid', '_pos_cash_paid'].includes(entry?.key) && Number(entry.value) > 0)) return true;
+  const payments = [...(Array.isArray(payload.payments) ? payload.payments : []), ...(Array.isArray(pos) ? pos : [])];
+  return payments.some((payment: any) => ['completed', 'paid', 'captured', 'success'].includes(String(payment?.status || '').toLowerCase())
+    || Boolean(payment?.transaction_id || payment?.provider_transaction_id || payment?.payment_gateway_response));
 }
