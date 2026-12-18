@@ -1,4 +1,4 @@
-import { ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { MerchantRepository } from '../../modules/merchant/merchant.repository';
 import { PosSessionService } from '../../modules/pos-auth/services/pos-session.service';
 import { CreateVoidItemsEventDto } from './void-items.dto';
@@ -7,12 +7,14 @@ type VoidItemsActor = { id?: string; accountId?: string; merchantId?: string; st
 
 @Injectable()
 export class VoidItemsService {
+  private schemaReady?: Promise<void>;
   constructor(
     @Inject(MerchantRepository) private readonly merchants: MerchantRepository,
     @Inject(PosSessionService) private readonly sessions: PosSessionService,
   ) {}
 
   async create(storeKey: string, body: CreateVoidItemsEventDto, authorization: string | undefined, actor: VoidItemsActor) {
+    if (!body) throw new BadRequestException('Request body is required');
     if (!actor?.id) throw new ForbiddenException('Authenticated user is required');
     const store = await this.merchants.getStoreById(storeKey);
     if (!store) throw new NotFoundException('Store not found');
@@ -73,6 +75,13 @@ export class VoidItemsService {
         WHERE store_id = $1::uuid`, [storeKey],
     );
     const rows = await source.query(`
+      WITH page_events AS MATERIALIZED (
+        SELECT *
+          FROM public.pos_void_items_events
+         WHERE store_id = $1::uuid
+         ORDER BY created_at DESC, id DESC
+         LIMIT $4 OFFSET $5
+      )
       SELECT event.id::text AS id,
              event.client_order_id AS "clientOrderId",
              event.shift_id AS "shiftId",
@@ -80,14 +89,27 @@ export class VoidItemsService {
                       NULLIF(to_jsonb(matched_shift)->>'name',''), NULLIF(to_jsonb(matched_shift)->>'title',''),
                       NULLIF(to_jsonb(matched_shift)->>'cashier_name','')) AS "shiftName",
              event.item_id AS "itemId",
-             product_name.name AS "itemName",
+             CASE
+               WHEN (COALESCE(product_name.is_variant, false)
+                  OR NULLIF(order_line_name.variant_id, '') IS NOT NULL)
+               THEN COALESCE(product_name.parent_item_id, order_line_name.parent_item_id)
+               ELSE NULL
+             END AS "parentItemId",
+             CASE
+               WHEN (COALESCE(product_name.is_variant, false)
+                  OR NULLIF(order_line_name.variant_id, '') IS NOT NULL)
+               THEN event.item_id
+               ELSE NULL
+             END AS "variantId",
+             COALESCE(product_name.name, order_line_name.name) AS "itemName",
+             COALESCE(product_name.variant_name, order_line_name.variant_name) AS "variantName",
              event.item_qty::text AS quantity,
              event.item_total::text AS total,
              COALESCE(NULLIF(concat_ws(' ', employee.first_name, employee.last_name), ''),
                       NULLIF(to_jsonb(employee)->>'username',''), event.deleted_by) AS "deletedBy",
              event.event_timestamp AS date,
              to_char(event.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS "dateKey"
-        FROM public.pos_void_items_events event
+        FROM page_events event
         LEFT JOIN public.employees employee ON employee.id::text = event.deleted_by
         LEFT JOIN LATERAL (
           SELECT shift_row.* FROM public.pos_shifts shift_row
@@ -108,12 +130,37 @@ export class VoidItemsService {
                     meta.id DESC LIMIT 1
         ) shift_name ON true
         LEFT JOIN LATERAL (
-          SELECT matched.name FROM (
-            SELECT catalog.name, 0 AS priority
+          SELECT matched.name, matched.parent_item_id, matched.variant_name, matched.is_variant FROM (
+            SELECT CASE
+                     WHEN parent.name IS NULL THEN COALESCE(NULLIF(variant.payload->>'name', ''), variant.name)
+                     WHEN lower(COALESCE(variant.name, variant.payload->>'name', '')) LIKE lower(parent.name) || ' - %'
+                       OR lower(COALESCE(variant.name, variant.payload->>'name', '')) LIKE lower(parent.name) || ' %'
+                     THEN COALESCE(NULLIF(variant.payload->>'name', ''), variant.name)
+                     ELSE concat_ws(' - ', parent.name, COALESCE(NULLIF(variant.payload->>'name', ''), variant.name))
+                   END AS name,
+                   COALESCE(parent.id::text, NULLIF(variant.payload->>'parent_id', '')) AS parent_item_id, 0 AS priority,
+                   COALESCE(NULLIF(variant.payload->>'name', ''), variant.name) AS variant_name,
+                   true AS is_variant
+              FROM public.store_product_items variant
+              LEFT JOIN public.store_product_items parent
+                ON parent.store_id = variant.store_id
+               AND (
+                 lower(parent.id::text) = lower(variant.payload->>'parent_id')
+                 OR lower(COALESCE(parent.payload->>'id', parent.payload->>'wordpressId',
+                                   parent.payload->>'wordpress_id', ''))
+                    = lower(variant.payload->>'parent_id')
+               )
+             WHERE variant.store_id::text = event.store_id::text
+               AND lower(COALESCE(variant.product_type, variant.payload->>'type', '')) = 'variation'
+               AND (lower(variant.id::text) = lower(event.item_id)
+                 OR lower(variant.sku) = lower(event.item_id)
+                 OR lower(variant.payload->>'id') = lower(event.item_id))
+            UNION ALL
+            SELECT catalog.name, catalog.id::text AS parent_item_id, 1 AS priority, NULL::text AS variant_name, false AS is_variant
               FROM public.store_product_items catalog
              WHERE lower(catalog.id::text) = lower(event.item_id)
             UNION ALL
-            SELECT catalog.name, CASE WHEN lower(catalog.sku) = lower(event.item_id) THEN 1 ELSE 2 END AS priority
+            SELECT catalog.name, catalog.id::text AS parent_item_id, CASE WHEN lower(catalog.sku) = lower(event.item_id) THEN 2 ELSE 3 END AS priority, NULL::text AS variant_name, false AS is_variant
               FROM public.store_product_items catalog
              WHERE catalog.store_id::text = event.store_id::text
                AND (lower(catalog.sku) = lower(event.item_id)
@@ -128,12 +175,51 @@ export class VoidItemsService {
                  OR lower(catalog.payload #>> '{product,id}') = lower(event.item_id)
                  OR lower(catalog.payload #>> '{item,id}') = lower(event.item_id))
             UNION ALL
-            SELECT COALESCE(variation->>'name', catalog.name), 3
+            SELECT CASE
+                     WHEN NULLIF(attributes.label, '') IS NOT NULL
+                       THEN concat_ws(' - ', catalog.name, attributes.label)
+                     WHEN NULLIF(variation->>'name', '') IS NOT NULL
+                       AND lower(variation->>'name') <> lower(catalog.name)
+                       AND lower(variation->>'name') NOT LIKE lower(catalog.name) || ' - %'
+                       THEN concat_ws(' - ', catalog.name, variation->>'name')
+                     ELSE catalog.name
+                   END, catalog.id::text AS parent_item_id, -1,
+                   COALESCE(NULLIF(variation->>'variantName', ''), NULLIF(variation->>'variant_name', ''),
+                            NULLIF(variation->>'name', ''), NULLIF(attributes.label, ''),
+                            NULLIF(variation->>'option', ''), NULLIF(variation->>'value', ''),
+                            NULLIF(variation->>'label', '')) AS variant_name,
+                   true AS is_variant
               FROM public.store_product_items catalog
               CROSS JOIN LATERAL jsonb_array_elements(
                 CASE WHEN jsonb_typeof(catalog.payload->'variations') = 'array'
                      THEN catalog.payload->'variations' ELSE '[]'::jsonb END
               ) variation
+              LEFT JOIN LATERAL (
+                SELECT COALESCE(
+                  (SELECT string_agg(
+                            CASE
+                              WHEN NULLIF(attribute->>'name', '') IS NOT NULL
+                                AND NULLIF(COALESCE(attribute->>'option', attribute->>'value'), '') IS NOT NULL
+                                THEN COALESCE(attribute->>'option', attribute->>'value')
+                              ELSE COALESCE(NULLIF(attribute->>'option', ''), NULLIF(attribute->>'value', ''), NULLIF(attribute->>'name', ''))
+                            END,
+                            ', ' ORDER BY attribute_ordinality
+                          )
+                     FROM jsonb_array_elements(
+                       CASE WHEN jsonb_typeof(variation->'attributes') = 'array'
+                            THEN variation->'attributes' ELSE '[]'::jsonb END
+                     ) WITH ORDINALITY AS variation_attribute(attribute, attribute_ordinality)),
+                  (SELECT string_agg(
+                            CASE WHEN NULLIF(attribute_value, '') IS NULL THEN attribute_name
+                                 ELSE concat_ws(': ', NULLIF(attribute_name, ''), attribute_value) END,
+                            ', ' ORDER BY attribute_name
+                          )
+                     FROM jsonb_each_text(
+                       CASE WHEN jsonb_typeof(variation->'attributes') = 'object'
+                            THEN variation->'attributes' ELSE '{}'::jsonb END
+                     ) AS variation_attribute(attribute_name, attribute_value))
+                ) AS label
+              ) attributes ON true
              WHERE catalog.store_id::text = event.store_id::text
                AND (lower(variation->>'id') = lower(event.item_id)
                  OR lower(variation->>'sku') = lower(event.item_id)
@@ -143,14 +229,122 @@ export class VoidItemsService {
                  OR lower(variation #>> '{}') = lower(event.item_id))
           ) matched ORDER BY matched.priority LIMIT 1
         ) product_name ON true
-       WHERE event.store_id = $1::uuid
-       ORDER BY event.created_at DESC, event.id DESC
-       LIMIT $4 OFFSET $5`,
+        LEFT JOIN LATERAL (
+          SELECT CASE
+                   WHEN lower(COALESCE(matched_catalog.product_type, matched_catalog.payload->>'type', '')) = 'variable'
+                    AND NULLIF(order_item->>'name', '') IS NOT NULL
+                    AND lower(left(order_item->>'name', length(matched_catalog.name))) <> lower(matched_catalog.name)
+                   THEN concat_ws(' - ', matched_catalog.name, order_item->>'name')
+                   ELSE NULLIF(order_item->>'name', '')
+                 END AS name,
+                 matched_catalog.parent_item_id,
+                 NULLIF(NULLIF(order_item->>'variation_id', ''), '0') AS variant_id,
+                 CASE WHEN NULLIF(NULLIF(order_item->>'variation_id', ''), '0') IS NOT NULL
+                            AND order_item->>'variation_id' <> '0'
+                      THEN NULLIF(order_item->>'name', '') ELSE NULL END AS variant_name
+            FROM public.store_orders order_row
+            CROSS JOIN LATERAL jsonb_array_elements(
+              CASE WHEN jsonb_typeof(order_row.line_items) = 'array'
+                   THEN order_row.line_items ELSE '[]'::jsonb END
+            ) order_item
+            JOIN LATERAL (
+              SELECT catalog.id::text AS id, catalog.name, catalog.sku, catalog.product_type::text AS product_type, catalog.payload,
+                     CASE
+                       WHEN lower(COALESCE(catalog.product_type, catalog.payload->>'type', '')) = 'variation'
+                       THEN COALESCE(NULLIF(catalog.payload->>'parent_id', ''), catalog.id::text)
+                       ELSE catalog.id::text
+                     END AS parent_item_id
+                FROM public.store_product_items catalog
+               WHERE catalog.store_id = event.store_id
+                 AND (lower(catalog.id::text) = lower(COALESCE(order_item->>'product_id', event.item_id))
+                   OR lower(catalog.id::text) = lower(event.item_id)
+                   OR EXISTS (
+                     SELECT 1
+                       FROM jsonb_array_elements(
+                         CASE WHEN jsonb_typeof(catalog.payload->'variations') = 'array'
+                              THEN catalog.payload->'variations' ELSE '[]'::jsonb END
+                       ) variation
+                      WHERE lower(variation->>'id') = lower(event.item_id)
+                   )
+                   OR lower(catalog.sku) = lower(event.item_id)
+                   OR lower(catalog.payload->>'id') = lower(event.item_id)
+                   OR lower(catalog.payload->>'wordpressId') = lower(event.item_id)
+                   OR lower(catalog.payload->>'wordpress_id') = lower(event.item_id)
+                   OR lower(catalog.payload->>'product_id') = lower(event.item_id)
+                   OR lower(catalog.payload->>'productId') = lower(event.item_id)
+                   OR lower(catalog.payload->>'item_id') = lower(event.item_id)
+                   OR lower(catalog.payload->>'itemId') = lower(event.item_id)
+                   OR lower(catalog.payload->>'legacy_id') = lower(event.item_id)
+                   OR lower(catalog.payload #>> '{product,id}') = lower(event.item_id)
+                   OR lower(catalog.payload #>> '{item,id}') = lower(event.item_id))
+               ORDER BY (lower(catalog.id::text) = lower(event.item_id)) DESC
+               LIMIT 1
+            ) matched_catalog ON true
+           WHERE order_row.store_id = event.store_id
+             AND order_row.client_order_id = event.client_order_id
+             AND product_name.name IS NULL
+             AND (
+               lower(COALESCE(order_item->>'product_id', '')) IN (
+                 lower(event.item_id), lower(matched_catalog.id),
+                 lower(COALESCE(matched_catalog.payload->>'id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'wordpressId', '')),
+                 lower(COALESCE(matched_catalog.payload->>'wordpress_id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'product_id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'productId', '')),
+                 lower(COALESCE(matched_catalog.payload->>'legacy_id', ''))
+               )
+               OR lower(COALESCE(order_item->>'variation_id', '')) IN (
+                 lower(event.item_id), lower(matched_catalog.id),
+                 lower(COALESCE(matched_catalog.payload->>'id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'wordpressId', '')),
+                 lower(COALESCE(matched_catalog.payload->>'wordpress_id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'variation_id', '')),
+                 lower(COALESCE(matched_catalog.payload->>'legacy_id', ''))
+               )
+               OR lower(COALESCE(order_item->>'sku', '')) = lower(COALESCE(matched_catalog.sku, ''))
+               OR lower(COALESCE(order_item->>'name', '')) = lower(COALESCE(matched_catalog.name, ''))
+               OR lower(COALESCE(order_item->>'name', '')) LIKE lower(COALESCE(matched_catalog.name, '')) || ' - %'
+               OR lower(COALESCE(order_item->>'name', '')) LIKE lower(COALESCE(matched_catalog.name, '')) || ' %'
+             )
+           ORDER BY CASE
+                      WHEN lower(COALESCE(order_item->>'variation_id', '')) = lower(event.item_id) THEN 0
+                      ELSE 1
+                    END,
+                    CASE
+                      WHEN NULLIF(order_item->>'variation_id', '') IS NOT NULL
+                       AND order_item->>'variation_id' <> '0' THEN 0
+                      ELSE 1
+                    END,
+                    CASE
+                      WHEN order_item->>'quantity' ~ '^[0-9]+([.][0-9]+)?$'
+                       AND (order_item->>'quantity')::numeric = event.item_qty THEN 0
+                      ELSE 1
+                    END,
+                    CASE
+                      WHEN order_item->>'total' ~ '^-?[0-9]+([.][0-9]+)?$'
+                       AND (order_item->>'total')::numeric = event.item_total THEN 0
+                      WHEN order_item->>'subtotal' ~ '^-?[0-9]+([.][0-9]+)?$'
+                       AND (order_item->>'subtotal')::numeric = event.item_total THEN 0
+                      ELSE 1
+                    END
+           LIMIT 1
+        ) order_line_name ON true
+       ORDER BY event.created_at DESC, event.id DESC`,
     [storeKey, store.storeCode, store.merchantId, perPage, offset]);
     return { success: true, data: rows, total: Number(count.total), page, perPage };
   }
 
   private async ensureSchema(source: ReturnType<MerchantRepository['requireDataSource']>) {
+    if (!this.schemaReady) {
+      this.schemaReady = this.createSchema(source).catch(error => {
+        this.schemaReady = undefined;
+        throw error;
+      });
+    }
+    return this.schemaReady;
+  }
+
+  private async createSchema(source: ReturnType<MerchantRepository['requireDataSource']>) {
     // Concurrent first requests can both observe the table as missing. Serialize
     // creation so PostgreSQL does not race while registering its table row type.
     await source.transaction(async manager => {
@@ -187,16 +381,6 @@ export class VoidItemsService {
         END $$;
         CREATE INDEX IF NOT EXISTS pos_void_items_events_store_order_idx
           ON public.pos_void_items_events(store_id, client_order_id);
-      `);
-      // Earlier versions stored the employee's display name in deleted_by while
-      // created_by already held the authenticated employee UUID. Normalize those
-      // existing rows so the column consistently stores the employee ID.
-      await manager.query(`
-        UPDATE public.pos_void_items_events event
-           SET deleted_by = event.created_by
-          FROM public.employees employee
-         WHERE employee.id::text = event.created_by
-           AND event.deleted_by !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
       `);
     });
   }

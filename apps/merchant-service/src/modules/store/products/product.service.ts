@@ -249,13 +249,13 @@ export class ProductService {
     };
   }
 
-  // Get products for one store, one page at a time.
-  async findAll(storeId: string, page = 1, limit = 10) {
+  // Get a page of products, or the full matching catalog when all=true.
+  async findAll(storeId: string, page = 1, limit = 10, all = false, search = '') {
     const safePage = Number.isFinite(page) && page >= 1 ? Math.floor(page) : 1;
     const safeLimit = Number.isFinite(limit) && limit >= 1
-      ? Math.min(Math.floor(limit), 100)
+      ? Math.min(Math.floor(limit), 10000)
       : 10;
-    return this.productRepository.findAll(storeId, safePage, safeLimit);
+    return this.productRepository.findAll(storeId, safePage, safeLimit, all, search);
   }
 
   // Get product by ID

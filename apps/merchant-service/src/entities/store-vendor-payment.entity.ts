@@ -21,6 +21,7 @@ export class StoreVendorPaymentEntity {
   @Column({ type: 'numeric', precision: 14, scale: 2 }) amount!: string;
   @Column({ name: 'created_by', type: 'uuid', nullable: true }) createdBy!: string | null;
   @Column({ name: 'updated_by', type: 'uuid', nullable: true }) updatedBy!: string | null;
+  @Column({ name: 'deleted_by', type: 'uuid', nullable: true }) deletedBy!: string | null;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt!: Date;
   @Column({ name: 'updated_at', type: 'timestamptz', nullable: true }) updatedAt!: Date | null;
   @Column({ name: 'is_deleted', type: 'boolean', default: false }) isDeleted!: boolean;
@@ -48,6 +49,26 @@ export class StoreVendorPaymentEntity {
       if (!shift) throw new NotFoundException('Shift not found');
       if (String(shift.store_id).toLowerCase() !== storeId || String(shift.merchant_id).toLowerCase() !== merchantId) throw new BadRequestException('Shift does not belong to the specified merchant and store');
       if (String(shift.status).toUpperCase() !== 'OPEN') throw new ConflictException('Vendor payments can only be added to an open shift');
+      const paymentMode = String(body.payment_mode).trim().toUpperCase();
+      const paymentAmount = Math.round((Number(body.amount) + Number.EPSILON) * 100) / 100;
+      let tillAmount: number | null = null;
+      if (paymentMode === 'CASH') {
+        const [till] = await manager.query(
+          `SELECT meta_value #>> '{}' AS till_amount
+             FROM public.pos_shift_meta
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
+            FOR UPDATE`,
+          [shift.id],
+        );
+        tillAmount = Number(till?.till_amount);
+        if (!Number.isFinite(tillAmount) || tillAmount < 0) {
+          throw new BadRequestException('Current till amount is unavailable; refresh shift totals before creating a vendor payment');
+        }
+        tillAmount = Math.round((tillAmount + Number.EPSILON) * 100) / 100;
+        if (paymentAmount > tillAmount) {
+          throw new BadRequestException(`Vendor payment amount ${paymentAmount.toFixed(2)} exceeds current till amount ${tillAmount.toFixed(2)}`);
+        }
+      }
       const [store] = await manager.query("SELECT s.id FROM public.stores s JOIN public.merchants m ON m.id=s.merchant_id WHERE s.id=$1::uuid AND m.id=$2::uuid AND COALESCE(s.is_deleted,false)=false AND COALESCE(m.is_deleted,false)=false AND m.status='ACTIVE'", [storeId,merchantId]);
       if (!store) throw new NotFoundException('Active merchant/store not found');
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [body.vendor_id]);
@@ -57,6 +78,14 @@ export class StoreVendorPaymentEntity {
          VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6::uuid,$7,$8,$9::numeric,$10::uuid) RETURNING *`,
         [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.id],
       );
+      if (tillAmount !== null) {
+        const remainingTill = Math.max(0, Math.round((tillAmount - paymentAmount + Number.EPSILON) * 100) / 100);
+        await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+          [shift.id, remainingTill],
+        );
+      }
       return payment;
     });
   }
@@ -86,14 +115,28 @@ export class StoreVendorPaymentEntity {
       `SELECT id FROM public.stores WHERE id::text=$2 AND merchant_id::text=$1 AND COALESCE(is_deleted,false)=false`, scope);
     if (!store) throw new NotFoundException('Store not found for this merchant');
     return db.query(
-      `SELECT * FROM public.store_vendor_payments
-       WHERE merchant_id=$1::uuid AND store_id=$2::uuid AND is_deleted=false
-       ORDER BY created_at DESC,id DESC`, scope);
+      `SELECT payment.*,
+              NULLIF(trim(concat_ws(' ', creator.first_name, creator.last_name)), '') AS created_by_name,
+              NULLIF(trim(concat_ws(' ', updater.first_name, updater.last_name)), '') AS updated_by_name,
+              NULLIF(trim(concat_ws(' ', deleter.first_name, deleter.last_name)), '') AS deleted_by_name
+         FROM public.store_vendor_payments payment
+         LEFT JOIN public.employees creator ON creator.id=payment.created_by
+         LEFT JOIN public.employees updater ON updater.id=payment.updated_by
+         LEFT JOIN public.employees deleter ON deleter.id=payment.deleted_by
+        WHERE payment.merchant_id=$1::uuid AND payment.store_id=$2::uuid AND payment.is_deleted=false
+        ORDER BY payment.created_at DESC,payment.id DESC`, scope);
   }
 
-  static async changePayment(db: DataSource, id: string, patch: Record<string, unknown>, softDelete = false) {
+  static async changePayment(
+    db: DataSource,
+    id: string,
+    patch: Record<string, unknown>,
+    softDelete = false,
+    actorScope?: { merchantId: string; storeId: string },
+  ) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(id)) throw new BadRequestException('payment id must be a UUID');
+    if (!actorScope?.merchantId || !actorScope.storeId) throw new ForbiddenException('Merchant and store scope are required');
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new BadRequestException('Provide a payment JSON object');
     const allowed = ['payment_name','description','vendor_id','payment_mode','amount','merchant_id','store_id','shift_id'];
     if (Object.keys(patch).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported or server-managed payment field');
@@ -106,8 +149,12 @@ export class StoreVendorPaymentEntity {
     if (patch.vendor_id !== undefined && (typeof patch.vendor_id !== 'string' || !uuid.test(patch.vendor_id))) throw new BadRequestException('vendor_id must be a UUID');
     if (patch.amount !== undefined && (!['number','string'].includes(typeof patch.amount) || !/^\d{1,12}(\.\d{1,2})?$/.test(String(patch.amount)) || Number(patch.amount) <= 0)) throw new BadRequestException('amount must be positive with at most two decimal places');
     return db.transaction(async manager => {
-      const [initial] = await manager.query('SELECT shift_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
+      const [initial] = await manager.query('SELECT shift_id,merchant_id,store_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
       if (!initial) throw new NotFoundException('Vendor payment not found');
+      if (String(initial.merchant_id).toLowerCase() !== actorScope.merchantId.toLowerCase() ||
+          String(initial.store_id).toLowerCase() !== actorScope.storeId.toLowerCase()) {
+        throw new ForbiddenException('Payment scope does not match the authenticated session');
+      }
       // Use the same lock order as creation and shift closing.
       const [shift] = await manager.query('SELECT id,created_by,status FROM public.pos_shifts WHERE id=$1 FOR UPDATE', [initial.shift_id]);
       if (!shift) throw new NotFoundException('Shift not found');
@@ -119,12 +166,44 @@ export class StoreVendorPaymentEntity {
         if (patch[key] !== undefined && String(patch[key]).toLowerCase() !== String(current[key]).toLowerCase()) throw new BadRequestException(`${key} cannot be changed`);
       }
       if (softDelete) {
-        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,shift.created_by]);
+        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,deleted_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,shift.created_by]);
         return deleted;
       }
       const next = { ...current, ...patch };
+      const previousCash = String(current.payment_mode).trim().toUpperCase() === 'CASH'
+        ? Math.round((Number(current.amount) + Number.EPSILON) * 100) / 100
+        : 0;
+      const nextMode = String(next.payment_mode).trim().toUpperCase();
+      const nextAmount = Math.round((Number(next.amount) + Number.EPSILON) * 100) / 100;
+      let tillAfterPayment: number | null = null;
+      if (previousCash > 0 || nextMode === 'CASH') {
+        const [till] = await manager.query(
+          `SELECT meta_value #>> '{}' AS till_amount
+             FROM public.pos_shift_meta
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
+            FOR UPDATE`,
+          [shift.id],
+        );
+        const currentTill = Number(till?.till_amount);
+        if (!Number.isFinite(currentTill) || currentTill < 0) {
+          throw new BadRequestException('Current till amount is unavailable; refresh shift totals before updating a vendor payment');
+        }
+        const tillBeforePayment = Math.round((currentTill + previousCash + Number.EPSILON) * 100) / 100;
+        const nextCash = nextMode === 'CASH' ? nextAmount : 0;
+        if (nextCash > tillBeforePayment) {
+          throw new BadRequestException(`Vendor payment amount ${nextCash.toFixed(2)} exceeds current till amount ${currentTill.toFixed(2)}`);
+        }
+        tillAfterPayment = Math.max(0, Math.round((tillBeforePayment - nextCash + Number.EPSILON) * 100) / 100);
+      }
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [next.vendor_id]);
       if (!vendor) throw new NotFoundException('Active vendor not found');
+      if (tillAfterPayment !== null) {
+        await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+          [shift.id, tillAfterPayment],
+        );
+      }
       const [updated] = await manager.query(
         `UPDATE public.store_vendor_payments SET payment_name=$2,description=$3,vendor_id=$4::uuid,vendor_name=$5,
          payment_mode=$6,amount=$7::numeric,updated_by=$8::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *`,
@@ -135,10 +214,12 @@ export class StoreVendorPaymentEntity {
 
   static async prepareSchema(db: DataSource): Promise<void> {
     await db.query('CREATE SEQUENCE IF NOT EXISTS public.store_vendor_payments_code_seq START WITH 1 MAXVALUE 99999 NO CYCLE');
+    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
   }
 
   // createMissingTables creates columns from entities but does not create foreign keys.
   static async ensureConstraints(db: DataSource): Promise<void> {
+    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
     await db.transaction(async manager => {
       await manager.query("SELECT pg_advisory_xact_lock(hashtextextended('store_vendor_payments:schema', 0))");
       await manager.query('ALTER SEQUENCE public.store_vendor_payments_code_seq OWNED BY public.store_vendor_payments.code');
@@ -147,7 +228,8 @@ export class StoreVendorPaymentEntity {
         ['shift', 'shift_id', 'pos_shifts'], ['vendor', 'vendor_id', 'vendors'],
       ];
       for (const [name, column, table] of references) {
-        if (name !== 'shift') await manager.query(`CREATE UNIQUE INDEX IF NOT EXISTS store_vendor_payments_${name}_id_ref_uq ON public.${table}(id)`);
+        const uniqueIndex = name === 'shift' ? 'pos_shifts_id_uq' : `store_vendor_payments_${name}_id_ref_uq`;
+        await manager.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${uniqueIndex} ON public.${table}(id)`);
         await manager.query(`CREATE INDEX IF NOT EXISTS store_vendor_payments_${name}_idx ON public.store_vendor_payments(${column})`);
         const [constraint] = await manager.query("SELECT 1 FROM pg_constraint WHERE conrelid='public.store_vendor_payments'::regclass AND conname=$1", [`store_vendor_payments_${name}_fk`]);
         if (!constraint) await manager.query(`ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_${name}_fk FOREIGN KEY (${column}) REFERENCES public.${table}(id)`);

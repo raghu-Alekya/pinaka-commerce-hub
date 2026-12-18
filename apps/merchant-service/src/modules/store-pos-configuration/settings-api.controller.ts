@@ -50,7 +50,7 @@ const settingsImageUpload = FileFieldsInterceptor([
 });
 
 @RequireAuth()
-@Controller(['api/v1/settings', 'connector/api/v1/settings', 'pinaka-pos/v1/settings', 'wp-json/pinaka-pos/v1/settings'])
+@Controller(['api/v1/settings', 'connector/api/v1/settings', 'pinaka-pos/v1/settings', 'wp-json/pinaka-pos/v1/settings', 'pinaka-kiosk/v1/settings', 'wp-json/pinaka-kiosk/v1/settings'])
 export class SettingsApiController {
   constructor(
     @Inject(SettingsApiService) private readonly settings: SettingsApiService,
@@ -181,6 +181,36 @@ export class SettingsApiController {
       await Promise.all(savedPaths.map((path) => unlink(path).catch(() => undefined)));
       throw error;
     }
+  }
+
+  @Get('kiosk-promotional-images')
+  getKioskPromotionalImages(@Req() request: AuthenticatedRequest, @Headers('x-merchant-id') merchantId?: string,
+    @Headers('x-store-id') storeId?: string) {
+    return this.settings.getKioskPromotionalImages(this.scope(request, merchantId, storeId));
+  }
+
+  @Put('kiosk-promotional-images') @HttpCode(HttpStatus.OK)
+  saveKioskPromotionalImages(@Body() body: Record<string, any>, @Req() request: AuthenticatedRequest,
+    @Headers('x-merchant-id') merchantId?: string, @Headers('x-store-id') storeId?: string) {
+    return this.settings.saveKioskPromotionalImages(body, this.scope(request, merchantId, storeId));
+  }
+
+  @Get('get-portrait-promotion-images')
+  getPortraitPromotionImages(@Req() request: AuthenticatedRequest, @Headers('x-merchant-id') merchantId?: string,
+    @Headers('x-store-id') storeId?: string) {
+    return this.settings.getKioskPromotionImages(this.scope(request, merchantId, storeId), 'portrait');
+  }
+
+  @Get('get-full-screen-promotion-images')
+  getFullScreenPromotionImages(@Req() request: AuthenticatedRequest, @Headers('x-merchant-id') merchantId?: string,
+    @Headers('x-store-id') storeId?: string) {
+    return this.settings.getKioskPromotionImages(this.scope(request, merchantId, storeId), 'fullScreen');
+  }
+
+  @Get('get-banner-promotion-images')
+  getBannerPromotionImages(@Req() request: AuthenticatedRequest, @Headers('x-merchant-id') merchantId?: string,
+    @Headers('x-store-id') storeId?: string) {
+    return this.settings.getKioskPromotionImages(this.scope(request, merchantId, storeId), 'banner');
   }
 
   @Post('device-settings') @HttpCode(HttpStatus.OK)

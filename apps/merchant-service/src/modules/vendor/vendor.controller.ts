@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Headers, Inject, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UnauthorizedException } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get, Headers, Inject, Param, ParseUUIDPipe, Patch, Post, Put, Query, Req, UnauthorizedException } from '@nestjs/common';
 import { extractBearerToken, verifyAccessToken } from '@pinaka-delivery-hub/auth';
 import { VendorRepository } from './vendor.repository';
 import { CreateVendorDto, UpdateVendorDto, normalizeVendorType } from './vendor.dto';
@@ -34,9 +34,12 @@ export class StoreVendorPaymentController {
     @Query('store_id') storeId?: string,
     @Query('shift_id') shiftId?: string,
     @Headers('authorization') authorization?: string,
+    @Req() request?: AuthenticatedRequest,
   ) {
     verifyAccessToken(extractBearerToken(authorization));
-    const payments = await this.repository.listStoreVendorPayments(merchantId, storeId, shiftId);
+    const scope = this.paymentScope(request);
+    this.assertPaymentScope(scope, merchantId, storeId);
+    const payments = await this.repository.listStoreVendorPayments(scope.merchantId, scope.storeId, shiftId);
     return {
       success: true,
       merchant_id: merchantId,
@@ -55,23 +58,44 @@ export class StoreVendorPaymentController {
   }
 
   @Put(':id')
-  async update(@Param('id') id: string, @Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string) {
+  async update(@Param('id') id: string, @Body() body: Record<string, unknown>, @Headers('authorization') authorization?: string, @Req() request?: AuthenticatedRequest) {
     verifyAccessToken(extractBearerToken(authorization));
+    const scope = this.paymentScope(request);
     return {
       success: true,
       message: 'Vendor payment updated',
-      payment: await this.repository.changeStoreVendorPayment(id, body),
+      payment: await this.repository.changeStoreVendorPayment(id, body, false, scope),
     };
   }
 
   @Delete(':id')
-  async remove(@Param('id') id: string, @Headers('authorization') authorization?: string) {
+  async remove(@Param('id') id: string, @Headers('authorization') authorization?: string, @Req() request?: AuthenticatedRequest) {
     verifyAccessToken(extractBearerToken(authorization));
+    const scope = this.paymentScope(request);
     return {
       success: true,
       message: 'Vendor payment soft-deleted',
-      payment: await this.repository.changeStoreVendorPayment(id, {}, true),
+      payment: await this.repository.changeStoreVendorPayment(id, {}, true, scope),
     };
+  }
+
+  private paymentScope(request?: AuthenticatedRequest): { merchantId: string; storeId: string } {
+    const merchantId = String(request?.user?.merchantId || '').trim();
+    const storeId = String(request?.user?.storeId || '').trim();
+    if (!merchantId || !storeId) throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    return { merchantId, storeId };
+  }
+
+  private assertPaymentScope(
+    scope: { merchantId: string; storeId: string },
+    merchantId?: string,
+    storeId?: string,
+  ): void {
+    if (!merchantId || !storeId) throw new BadRequestException('merchant_id and store_id are required');
+    if (merchantId.trim().toLowerCase() !== scope.merchantId.toLowerCase() ||
+        storeId.trim().toLowerCase() !== scope.storeId.toLowerCase()) {
+      throw new ForbiddenException('Payment scope does not match the authenticated session');
+    }
   }
 }
 

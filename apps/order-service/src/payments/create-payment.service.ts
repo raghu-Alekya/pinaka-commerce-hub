@@ -49,6 +49,7 @@ export interface CreatePaymentSuccess {
   remaining_amount: number;
   order_total: number;
   order_status: string;
+  change: number;
 }
 
 export interface CreatePaymentDecline {
@@ -78,6 +79,7 @@ interface SaleRow {
   status: string | null;
   order_status: string | null;
   request_payload?: unknown;
+  fnb?: boolean;
 }
 
 interface TenderInput {
@@ -556,6 +558,7 @@ export class CreatePaymentService {
       remaining_amount: remaining,
       order_total: payable,
       order_status: orderStatus,
+      change: Math.max(0, money(totalPaid - payable)),
     };
   }
 
@@ -755,8 +758,10 @@ export class CreatePaymentService {
   /**
    * WordPress replaces the order total with new_netpay_amt when that meta exists.
    * The stored order total, tax, and discounts are not recalculated.
+   * An F&B check is already billed onto store_orders.total, so that amount is the payable.
    */
   private async payableTotal(order: SaleRow): Promise<number> {
+    if (await this.orderIsFnb(order)) return money(numberValue(order.total));
     const rows = await this.query<{ meta_value: unknown }>(
       `SELECT COALESCE(
           (SELECT meta_value
@@ -991,6 +996,7 @@ export class CreatePaymentService {
    */
   private async applyOrderStatus(order: SaleRow, fullyPaid: boolean, userId: string): Promise<string> {
     if (String(order.order_status || '').toUpperCase() === 'CANCELLED') return 'cancelled';
+    if (await this.orderIsFnb(order)) return this.applyFnbPaymentStatus(order, fullyPaid);
     if (!fullyPaid) {
       await this.query(
         `UPDATE public.store_orders
@@ -1041,6 +1047,67 @@ export class CreatePaymentService {
       if (error instanceof ConflictException) return this.currentStatus(order);
       throw error;
     }
+  }
+
+  /**
+   * F&B dine-in and takeaway share this payment. The payable is the parent net total.
+   * A partial tender leaves the check processing. A full tender marks it paid and
+   * leaves completion on the F&B complete route.
+   */
+  private async applyFnbPaymentStatus(order: SaleRow, fullyPaid: boolean): Promise<string> {
+    const current = this.currentStatus(order);
+    if (!fullyPaid) return current;
+    await this.query(
+      `UPDATE public.store_orders
+          SET payment_status = 'PAID',
+              set_paid = true,
+              updated_at = now()
+        WHERE order_id = $1::uuid`,
+      [order.order_id],
+    );
+    await this.query(
+      `UPDATE public.store_tables AS tbl
+          SET status = 'AVAILABLE',
+              updated_at = now()
+        FROM public.store_orders_meta AS doc
+        WHERE doc.order_id = $1::uuid
+          AND doc.meta_key = 'fnb_order'
+          AND doc.meta_value->>'order_type' = 'dine_in'
+          AND tbl.uuid = (doc.meta_value->>'table_id')::uuid
+          AND tbl.store_id = $2::uuid
+          AND COALESCE(tbl.is_deleted, false) = false
+          AND tbl.status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+          AND NOT EXISTS (
+            SELECT 1
+              FROM public.store_orders AS sale
+              JOIN public.store_orders_meta AS other
+                ON other.order_id = sale.order_id
+              AND other.meta_key = 'fnb_order'
+            WHERE sale.store_id = tbl.store_id
+              AND sale.order_id <> doc.order_id
+              AND sale.status = 'processing'
+              AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+              AND other.meta_value->>'order_type' = 'dine_in'
+              AND other.meta_value->>'table_id' = doc.meta_value->>'table_id'
+          )`,
+      [order.order_id, order.store_id],
+    );
+    return current;
+  }
+
+  private async orderIsFnb(order: SaleRow): Promise<boolean> {
+    if (order.fnb !== undefined) return order.fnb;
+    const rows = await this.query<{ found: number }>(
+      `SELECT 1 AS found
+         FROM public.store_orders_meta
+        WHERE order_id = $1::uuid
+          AND meta_key = 'order_vertical'
+          AND meta_value = '"fnb"'::jsonb
+        LIMIT 1`,
+      [order.order_id],
+    );
+    order.fnb = rows.length > 0;
+    return order.fnb;
   }
 
   private currentStatus(order: SaleRow): string {

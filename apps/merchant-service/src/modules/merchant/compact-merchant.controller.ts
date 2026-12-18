@@ -27,7 +27,7 @@ import {
 import { SubscriptionPlanChangeController } from '../master/plans/subscription-plan-change.controller';
 import { MerchantRepository } from './merchant.repository';
 import { FileStorageService } from '../file-storage/file-storage.service';
-import { decryptMerchantPassword, encryptMerchantPassword } from './merchant-password-crypto';
+import { decryptMerchantPassword } from './merchant-password-crypto';
 import { isWebConsoleRequest } from '../shared/console-access';
 
 const fields = [
@@ -577,7 +577,7 @@ export class CompactMerchantController {
         if (input.password !== undefined) {
           const passwordHash = await this.hashMerchantPassword(input.password);
           setCol('password', passwordHash);
-          setCol('actual_password', encryptMerchantPassword(String(input.password)));
+          setCol('actual_password', String(input.password));
         }
         setCol('businessName', input.businessName);
         const nameParts = String(input.merchantName || '')
@@ -989,12 +989,6 @@ export class CompactMerchantController {
       const [saved] = await this.db.query('SELECT actual_password FROM public.merchants WHERE id=$1', [merchant.id]);
       if (saved?.actual_password) {
         merchant.password = decryptMerchantPassword(saved.actual_password);
-        if (!saved.actual_password.startsWith('enc:v1:')) {
-          await this.db.query(
-            'UPDATE public.merchants SET actual_password=$1 WHERE id=$2 AND actual_password=$3',
-            [encryptMerchantPassword(saved.actual_password), merchant.id, saved.actual_password],
-          );
-        }
       }
     }
     return { success: true, ...record };
@@ -1083,7 +1077,7 @@ export class CompactMerchantController {
         if (input.password !== undefined) {
           const passwordHash = await this.hashMerchantPassword(input.password);
           setCol('password', passwordHash);
-          setCol('actual_password', encryptMerchantPassword(String(input.password)));
+          setCol('actual_password', String(input.password));
           await manager.query(
             `UPDATE public.users SET password_hash = $1, updated_at = now()
              WHERE lower(email) = lower($2)`,

@@ -420,8 +420,13 @@ export function interpretPayrocPayment(raw: string): GatewayOutcome {
   if (isPayrocProblem(record)) return payrocProblem(record, parsed);
   const sanitized = sanitizeGatewayPayload(record) as Record<string, unknown>;
   const result = asRecord(record.transactionResult);
-  const paymentId = textValue(record.paymentId);
+  const paymentId = textValue(record.paymentId) || textValue(record.uniqueReference);
   if (!result) {
+    const code = textValue(record.responseCode || record.resultCode).toUpperCase();
+    const status = payrocStatus(record);
+    if (payrocPaymentApproved(code, status)) {
+      return { kind: 'approved', transactionId: paymentId, details: sanitized };
+    }
     return {
       kind: 'pending',
       transactionId: paymentId,
@@ -429,7 +434,7 @@ export function interpretPayrocPayment(raw: string): GatewayOutcome {
       details: sanitized,
     };
   }
-  const code = textValue(result.responseCode).toUpperCase();
+  const code = textValue(result.responseCode || result.resultCode).toUpperCase();
   const status = payrocStatus(result);
   const message = textValue(result.responseMessage) || textValue(result.approvalCode) || 'Card declined';
   if (payrocPaymentApproved(code, status)) {
@@ -805,9 +810,11 @@ async function finishPayrocInstruction(
       details: { instruction: current.body, paymentInstructionId: current.id || instructionId },
     }, withInstruction);
   }
-  const onSelectedHost = `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
-  const outcome = await readPayrocPayment(target.id, token, onSelectedHost, fetchImpl, withInstruction);
-  if (!paymentNotFound(outcome) || target.url === onSelectedHost) return outcome;
+  // The completed instruction only gives a payment id. UAT often puts that id
+  // inside a Worldnet href. Read it on the Payroc API that issued this token.
+  const originUrl = `${apiOrigin}/v1/payments/${encodeURIComponent(target.id)}`;
+  const primary = await readPayrocPayment(target.id, token, originUrl, fetchImpl, withInstruction);
+  if (primary.kind !== 'declined' || target.url === originUrl || !paymentRetryOnLink(primary)) return primary;
   return readPayrocPayment(target.id, token, target.url, fetchImpl, withInstruction);
 }
 
@@ -816,11 +823,11 @@ function pause(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function paymentNotFound(outcome: GatewayOutcome): boolean {
+function paymentRetryOnLink(outcome: GatewayOutcome): boolean {
   if (outcome.kind !== 'declined') return false;
-  const record = asRecord(outcome.response);
-  if (Number(record?.status) === 404) return true;
-  return /not found/i.test(outcome.message);
+  const record = asRecord(outcome.details) ?? asRecord(outcome.response);
+  const status = Number(record?.httpStatus ?? record?.status);
+  return status === 401 || status === 403 || status === 404;
 }
 
 async function readPayrocPayment(
@@ -873,7 +880,10 @@ async function requestPayroc(
           message,
           response: record ? sanitizeGatewayPayload(record) : raw,
           ...(instructionId ? { transactionId: instructionId } : {}),
-          details: record ? asRecord(sanitizeGatewayPayload(record)) ?? {} : {},
+          details: {
+            ...(record ? asRecord(sanitizeGatewayPayload(record)) ?? {} : {}),
+            httpStatus: response.status,
+          },
         },
       };
     }
@@ -907,6 +917,9 @@ function readPayrocInstruction(raw: string, httpStatus: number): PayrocInstructi
   const status = payrocStatus(record);
   const body = asRecord(sanitizeGatewayPayload(record)) ?? {};
   if (PAYROC_INSTRUCTION_STOP.has(status)) {
+    if (instructionStillOpen(record)) {
+      return { type: 'pending', id, message: payrocInstructionMessage(record, 'Payroc payment is in progress'), body };
+    }
     return { type: 'stopped', id, message: payrocInstructionMessage(record, 'Payroc payment failed'), body };
   }
   if (PAYROC_INSTRUCTION_DONE.has(status)) return { type: 'completed', id, message: '', body };
@@ -964,8 +977,13 @@ function paymentTargetFromLink(entry: unknown, apiOrigin: string): { id: string;
   if (rel && rel !== 'payment' && !rel.endsWith('/payment')) return null;
   try {
     const url = new URL(href, apiOrigin);
-    if (url.protocol !== 'https:' || !/(^|\.)payroc\.com$/i.test(url.hostname)) return null;
-    const match = url.pathname.replace(/\/+$/, '').match(/\/v1\/payments\/([^/]+)$/);
+    const payrocHost = /(^|\.)payroc\.com$/i.test(url.hostname);
+    const worldnetHost = /(^|\.)worldnettps\.com$/i.test(url.hostname);
+    if (url.protocol !== 'https:' || (!payrocHost && !worldnetHost)) return null;
+    const path = url.pathname.replace(/\/+$/, '');
+    const match = payrocHost
+      ? path.match(/\/v1\/payments\/([^/]+)$/)
+      : path.match(/\/payments\/([^/]+)$/);
     if (!match) return null;
     return { id: decodeURIComponent(match[1]), url: `${url.origin}${url.pathname.replace(/\/+$/, '')}` };
   } catch {
@@ -987,11 +1005,18 @@ function payrocStatus(record: Record<string, unknown>): string {
 }
 
 function payrocInstructionMessage(record: Record<string, unknown>, fallback: string): string {
+  const errorMessage = textValue(record.errorMessage);
+  if (errorMessage) return errorMessage;
   const detail = record.detail;
   if (!hasPayrocErrors(record.errors) && typeof detail === 'string' && detail.trim()) return detail;
   const result = asRecord(record.transactionResult);
   const message = textValue(result?.responseMessage) || textValue(record.title);
   return message || fallback;
+}
+
+/** Payroc can label a live terminal prompt as failure while the card read is still open. */
+function instructionStillOpen(record: Record<string, unknown>): boolean {
+  return textValue(record.errorMessage).toLowerCase().includes('transaction is currently in progress');
 }
 
 function payrocProblem(record: Record<string, unknown>, parsed: unknown): GatewayOutcome {

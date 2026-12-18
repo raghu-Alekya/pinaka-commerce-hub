@@ -300,27 +300,33 @@ export class ProductRepository {
     return Object.fromEntries(local.map(({ key, rows }) => [key, [...(synced?.[key] ?? []), ...rows]]));
   }
 
-  async findAll(storeId: string, page: number, limit: number) {
-    const [products, total] = await this.repository.findAndCount({
-      where: {
-        storeId,
-        isDeleted: false,
-      },
-      order: {
-        createdAt: 'DESC',
-      },
-      skip: (page - 1) * limit,
-      take: limit,
-    });
+  async findAll(storeId: string, page: number, limit: number, all = false, search = '') {
+    const query = this.repository.createQueryBuilder('product')
+      .where('product.store_id = :storeId', { storeId })
+      .andWhere('product.is_deleted = false');
+    const term = search.trim();
+    if (term) {
+      query.andWhere(`(
+        product.name ILIKE :term
+        OR COALESCE(product.sku, '') ILIKE :term
+        OR COALESCE(product.slug, '') ILIKE :term
+        OR COALESCE(product.payload->>'name', '') ILIKE :term
+      )`, { term: `%${term}%` });
+    }
+    const total = await query.getCount();
+    query.orderBy('product.created_at', 'DESC');
+    if (!all) query.skip((page - 1) * limit).take(limit);
+    const products = await query.getMany();
+    const responseLimit = all ? total : limit;
 
     return {
       count: total,
       products,
       pagination: {
-        page,
-        limit,
+        page: all ? 1 : page,
+        limit: responseLimit,
         total,
-        totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+        totalPages: total === 0 ? 0 : all ? 1 : Math.ceil(total / limit),
       },
     };
   }

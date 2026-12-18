@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Headers, HttpCode, HttpStatus, Inject, Post } from '@nestjs/common';
+import { BadRequestException, Body, Controller, ForbiddenException, Headers, HttpCode, HttpStatus, Inject, Post, UnauthorizedException } from '@nestjs/common';
 import { extractBearerToken, verifyAccessToken } from '@pch/auth';
 import { PartialOrderRefundService, type PartialOrderRefundRequest } from './partial-order-refund.service';
 
@@ -24,6 +24,12 @@ export class PartialOrderRefundController {
     const store = String(storeId || '').trim();
     if (!merchant) throw new BadRequestException('x-merchant-id header is required');
     if (!store) throw new BadRequestException('x-store-id header is required');
-    return this.refunds.refund(body, { merchantId: merchant, storeId: store, performedBy: token.sub });
+    const tokenMerchant = String(token.merchantId || '').trim();
+    const tokenStore = String(token.storeId || '').trim();
+    if (!tokenMerchant || !tokenStore) throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    if (merchant.toLowerCase() !== tokenMerchant.toLowerCase() || store.toLowerCase() !== tokenStore.toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
+    }
+    return this.refunds.refund(body, { merchantId: tokenMerchant, storeId: tokenStore, performedBy: token.sub });
   }
 }

@@ -52,6 +52,8 @@ export interface ListFnbParentsQuery {
 }
 
 export interface FnbParentListRow {
+  createdVia: string;
+  document: FnbOrderDocument | null;
   orderId: string;
   orderNumber: string;
   status: string;
@@ -282,7 +284,22 @@ export class FnbOrderRepository {
             JSON.stringify([{ from: 'NONE', to: 'CREATED', at: now, reason: 'F&B parent created' }]),
         ],
         );
-
+        if (input.document.order_type === 'dine_in' && input.document.table_id) {
+          const blocked = await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'OCCUPIED',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status = 'AVAILABLE'
+              RETURNING uuid::text AS uuid`,
+            [input.document.table_id, input.storeId],
+          );
+          if (!blocked.length) {
+            throw new ConflictException(`Table '${input.document.table_id}' is not available`);
+          }
+        }
         await manager.query(
         `INSERT INTO public.store_orders_meta (order_id, meta_key, meta_value)
         VALUES
@@ -344,36 +361,40 @@ export class FnbOrderRepository {
       const page = Math.max(1, query.page ?? 1);
       const limit = Math.min(100, Math.max(1, query.limit ?? 50));
       const offset = (page - 1) * limit;
+      const createdVia = "lower(COALESCE(NULLIF(sale.request_payload->>'created_via', ''), NULLIF(doc.meta_value->>'created_via', ''), NULLIF((SELECT entry->>'value' FROM jsonb_array_elements(COALESCE(sale.meta_data, '[]'::jsonb)) AS entry WHERE entry->>'key' IN ('order_created_via', 'created_via') LIMIT 1), ''), 'rest-api'))";
       const filters = [query.storeId, query.status ?? null, query.orderType ?? null, query.tableId ?? null, query.date ?? null];
       const where = `
         WHERE sale.store_id = $1::uuid
           AND ($2::text IS NULL OR sale.status = $2)
-          AND ($3::text IS NULL OR doc.meta_value->>'order_type' = $3)
+          AND ($3::text IS NULL OR COALESCE(doc.meta_value->>'order_type', CASE WHEN ${createdVia} IN ('orderout', 'online') THEN 'online' END) = $3)
           AND ($4::text IS NULL OR doc.meta_value->>'table_id' = $4)
           AND ($5::date IS NULL OR (sale.created_at AT TIME ZONE sale.timezone)::date = $5::date)
       `;
       const from = `
         FROM public.store_orders AS sale
-        JOIN public.store_orders_meta AS doc
+        LEFT JOIN public.store_orders_meta AS doc
           ON doc.order_id = sale.order_id
         AND doc.meta_key = 'fnb_order'
-        JOIN public.store_orders_meta AS vertical
+        LEFT JOIN public.store_orders_meta AS vertical
           ON vertical.order_id = sale.order_id
         AND vertical.meta_key = 'order_vertical'
         AND vertical.meta_value = '"fnb"'::jsonb
         ${where}
+          AND ((doc.order_id IS NOT NULL AND vertical.order_id IS NOT NULL) OR ${createdVia} IN ('orderout', 'online'))
       `;
       const countRows = await db.query(`SELECT count(*)::int AS total ${from}`, filters);
       const total = Number((countRows[0] as { total: number } | undefined)?.total ?? 0);
       const rows = await db.query(
         `SELECT sale.order_id::text AS order_id,
                 sale.order_number,
+                doc.meta_value AS document,
+                ${createdVia} AS created_via,
                 sale.status,
                 sale.order_status,
                 sale.payment_status,
                 sale.total::text AS total,
                 sale.created_at,
-                doc.meta_value->>'order_type' AS order_type,
+                COALESCE(doc.meta_value->>'order_type', CASE WHEN ${createdVia} IN ('orderout', 'online') THEN 'online' END) AS order_type,
                 doc.meta_value->>'table_id' AS table_id,
                 doc.meta_value->>'table_name' AS table_name,
                 doc.meta_value->>'zone_id' AS zone_id,
@@ -390,6 +411,8 @@ export class FnbOrderRepository {
         total,
         rows: (rows as Array<Record<string, unknown>>).map((row) => ({
           orderId: String(row.order_id),
+          createdVia: String(row.created_via ?? 'rest-api'),
+          document: row.document as FnbOrderDocument,
           orderNumber: String(row.order_number ?? ''),
           status: String(row.status),
           orderStatus: String(row.order_status),
@@ -487,6 +510,7 @@ export class FnbOrderRepository {
               WHERE sale.store_id = $1::uuid
                 AND sale.order_id <> $2::uuid
                 AND sale.status = 'processing'
+                AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
                 AND doc.meta_value->>'order_type' = 'dine_in'
                 AND doc.meta_value->>'table_id' = $3
               LIMIT 1`,
@@ -692,7 +716,31 @@ export class FnbOrderRepository {
         );
         const couponCode = document.coupon_lines[0]?.code?.trim();
         if (couponCode) await countCouponUse(manager, input.storeId, couponCode);
-
+        if (document.order_type === 'dine_in' && document.table_id) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'AVAILABLE',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM public.store_orders AS sale
+                    JOIN public.store_orders_meta AS other
+                      ON other.order_id = sale.order_id
+                    AND other.meta_key = 'fnb_order'
+                  WHERE sale.store_id = $2::uuid
+                    AND sale.order_id <> $3::uuid
+                    AND sale.status = 'processing'
+                    AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+                    AND other.meta_value->>'order_type' = 'dine_in'
+                    AND other.meta_value->>'table_id' = $1
+                )`,
+            [document.table_id, input.storeId, input.orderId],
+          );
+        }
         return {
           orderId: row.order_id,
           orderNumber: row.order_number,
@@ -812,7 +860,31 @@ export class FnbOrderRepository {
             WHERE order_id = $1::uuid`,
           [input.orderId, JSON.stringify([{ from: row.order_status, to: 'CANCELLED', at, reason: 'F&B parent cancelled' }])],
         );
-
+        if (document.order_type === 'dine_in' && document.table_id) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'AVAILABLE',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('OCCUPIED', 'DINE_IN', 'READY_TO_PAY')
+                AND NOT EXISTS (
+                  SELECT 1
+                    FROM public.store_orders AS sale
+                    JOIN public.store_orders_meta AS other
+                      ON other.order_id = sale.order_id
+                    AND other.meta_key = 'fnb_order'
+                  WHERE sale.store_id = $2::uuid
+                    AND sale.order_id <> $3::uuid
+                    AND sale.status = 'processing'
+                    AND COALESCE(sale.payment_status, 'PENDING') <> 'PAID'
+                    AND other.meta_value->>'order_type' = 'dine_in'
+                    AND other.meta_value->>'table_id' = $1
+                )`,
+            [document.table_id, input.storeId, input.orderId],
+          );
+        }
         return {
           orderId: row.order_id,
           orderNumber: row.order_number,
@@ -899,6 +971,23 @@ export class FnbOrderRepository {
               AND meta_key = 'fnb_order'`,
           [input.orderId, JSON.stringify(document)],
         );
+
+        if (
+          nextNumber === 1 &&
+          document.order_type === 'dine_in' &&
+          document.table_id
+        ) {
+          await manager.query(
+            `UPDATE public.store_tables
+                SET status = 'DINE_IN',
+                    updated_at = now()
+              WHERE uuid = $1::uuid
+                AND store_id = $2::uuid
+                AND COALESCE(is_deleted, false) = false
+                AND status IN ('AVAILABLE', 'OCCUPIED')`,
+            [document.table_id, input.storeId],
+          );
+        }
 
         return {
           orderId: row.order_id,
@@ -1090,6 +1179,11 @@ export class FnbOrderRepository {
       const previous = kot.status;
       const includedBefore = kot.include_in_totals;
       kot.status = input.status;
+      if (previous === 'served' && input.status === 'received') {
+        for (const line of kot.line_items) {
+          if (line.item_status === 'served') line.item_status = null;
+        }
+      }
       kot.include_in_totals = includeKotInTotals(input.status);
       kot.revision += 1;
       kot.status_history.push({
@@ -1130,6 +1224,145 @@ export class FnbOrderRepository {
   }
 
   async markKotItemsServed(input: {
+    storeId: string;
+    orderId: string;
+    kotId: string;
+    itemIds: string[];
+    itemUpdates?: Array<{ id: string; served: boolean }>;
+    expectedRevision?: number;
+    actor?: string | null;
+  }): Promise<FnbParentRecord | null> {
+    if (!input.itemIds.length) throw new BadRequestException('items is required');
+    const db = this.connection();
+    return db.transaction(async (manager) => {
+      const locked = await manager.query(
+        `SELECT sale.order_id::text AS order_id,
+                sale.order_number,
+                sale.status,
+                sale.order_status,
+                sale.payment_status
+          FROM public.store_orders AS sale
+          WHERE sale.store_id = $1::uuid
+            AND sale.order_id = $2::uuid
+          FOR UPDATE`,
+        [input.storeId, input.orderId],
+      );
+      const row = locked[0] as {
+        order_id: string;
+        order_number: string;
+        status: string;
+        order_status: string;
+        payment_status: string;
+      } | undefined;
+      if (!row) return null;
+      if (row.status === 'completed' || row.status === 'cancelled') {
+        throw new ConflictException(`F&B order '${input.orderId}' can no longer be updated`);
+      }
+
+      const meta = await manager.query(
+        `SELECT doc.meta_value AS document
+          FROM public.store_orders_meta AS doc
+          JOIN public.store_orders_meta AS vertical
+            ON vertical.order_id = doc.order_id
+            AND vertical.meta_key = 'order_vertical'
+            AND vertical.meta_value = '"fnb"'::jsonb
+          WHERE doc.order_id = $1::uuid
+            AND doc.meta_key = 'fnb_order'`,
+        [input.orderId],
+      );
+      if (!meta.length) return null;
+      const document = meta[0].document as FnbOrderDocument;
+      if (input.expectedRevision != null && document.revisions.length !== input.expectedRevision) {
+        throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
+      }
+
+      const key = input.kotId.trim().toLowerCase();
+      const kot = document.kots.find((item) =>
+        String(item.kot_number) === input.kotId.trim()
+        || item.kot_label.toLowerCase() === key
+        || item.kot_id.toLowerCase() === key,
+      );
+      if (!kot) throw new NotFoundException(`KOT '${input.kotId}' was not found`);
+      if (kot.status === 'cancelled') throw new ConflictException(`KOT '${input.kotId}' is cancelled`);
+
+      let changed = false;
+      const updates = input.itemUpdates ?? input.itemIds.map((id) => ({ id, served: true }));
+      for (const update of updates) {
+        const token = update.id.trim().toLowerCase();
+        const indexNumber = Number(token);
+        const matches = kot.line_items.filter((line, index) => {
+          return (line.item_id != null && line.item_id.toLowerCase() === token)
+            || line.product_id.toLowerCase() === token
+            || (Number.isInteger(indexNumber) && indexNumber === index + 1);
+        });
+        if (!matches.length) throw new NotFoundException(`KOT item '${update.id}' was not found`);
+        for (const line of matches) {
+          if (line.item_status === 'cancelled') {
+            throw new ConflictException('Cancelled KOT items cannot be marked served');
+          }
+          if (kot.status === 'completed' && !update.served) {
+            throw new ConflictException('Completed KOT items cannot be changed');
+          }
+          const next = update.served ? 'served' : null;
+          if ((line.item_status ?? null) !== next) {
+            line.item_status = next;
+            changed = true;
+          }
+        }
+      }
+
+      const record = {
+        orderId: row.order_id,
+        orderNumber: row.order_number,
+        status: row.status,
+        orderStatus: row.order_status,
+        paymentStatus: row.payment_status,
+        document,
+      };
+      if (!changed) return record;
+
+      const actor = input.actor ?? document.captain_id;
+      const at = new Date().toISOString();
+      const remainingLines = kot.line_items.filter((line) => line.item_status !== 'cancelled');
+      const allServed = remainingLines.length > 0 && remainingLines.every((line) => line.item_status === 'served');
+      if (allServed && kot.status !== 'served' && kot.status !== 'completed') {
+        const previous = kot.status;
+        kot.status = 'served';
+        kot.include_in_totals = includeKotInTotals('served');
+        kot.status_history.push({
+          from: previous,
+          to: 'served',
+          at,
+          actor,
+          reason: 'All items served',
+        });
+      } else if (!allServed && kot.status === 'served') {
+        const previous = kot.status_history.at(-1)?.from;
+        const next = previous === 'ready' || previous === 'preparing' ? previous : 'preparing';
+        kot.status = next;
+        kot.status_history.push({ from: 'served', to: next, at, actor, reason: 'KOT item marked unserved' });
+      }
+      kot.revision += 1;
+      document.revisions.push({
+        revision: document.revisions.length + 1,
+        action: 'serve_kot_item',
+        kot_id: kot.kot_id,
+        at,
+        actor,
+      });
+
+      await manager.query(
+        `UPDATE public.store_orders_meta
+            SET meta_value = $2::jsonb, updated_at = now()
+          WHERE order_id = $1::uuid
+            AND meta_key = 'fnb_order'`,
+        [input.orderId, JSON.stringify(document)],
+      );
+      return record;
+    });
+  }
+
+  async cancelKotItems(input: {
     storeId: string;
     orderId: string;
     kotId: string;
@@ -1190,59 +1423,63 @@ export class FnbOrderRepository {
       if (!kot) throw new NotFoundException(`KOT '${input.kotId}' was not found`);
       if (kot.status === 'cancelled') throw new ConflictException(`KOT '${input.kotId}' is cancelled`);
 
-      let changed = false;
-      let matched = false;
-      for (const raw of input.itemIds) {
-        const token = raw.trim().toLowerCase();
-        const indexNumber = Number(token);
-        kot.line_items.forEach((line, index) => {
-          const hit = (line.item_id != null && line.item_id.toLowerCase() === token)
-            || line.product_id.toLowerCase() === token
-            || (Number.isInteger(indexNumber) && indexNumber === index + 1);
-          if (!hit) return;
-          matched = true;
-          if (line.item_status !== 'served') {
-            line.item_status = 'served';
-            changed = true;
-          }
-        });
+      const requested = [...new Set(input.itemIds.map((id) => id.trim().toLowerCase()).filter(Boolean))];
+      const selected = kot.line_items.filter((line) =>
+        (line.item_id != null && requested.includes(line.item_id.toLowerCase()))
+        || requested.includes(line.product_id.toLowerCase()),
+      );
+      if (!selected.length) throw new NotFoundException('KOT item was not found');
+      const selectedIds = new Set(selected.flatMap((line) => [line.item_id?.toLowerCase(), line.product_id.toLowerCase()].filter((id): id is string => !!id)));
+      const missingIds = requested.filter((id) => !selectedIds.has(id));
+      if (missingIds.length) throw new NotFoundException(`KOT item(s) not found: ${missingIds.join(', ')}`);
+      if (selected.some((line) => line.item_status === 'served')) {
+        throw new ConflictException('Served KOT items cannot be cancelled');
       }
-      if (!matched) throw new NotFoundException(`KOT item was not found`);
+      const changed = selected.filter((line) => line.item_status !== 'cancelled');
+      if (!changed.length) {
+        return {
+          orderId: row.order_id,
+          orderNumber: row.order_number,
+          status: row.status,
+          orderStatus: row.order_status,
+          paymentStatus: row.payment_status,
+          document,
+        };
+      }
 
-      const record = {
-        orderId: row.order_id,
-        orderNumber: row.order_number,
-        status: row.status,
-        orderStatus: row.order_status,
-        paymentStatus: row.payment_status,
-        document,
-      };
-      if (!changed) return record;
-
+      for (const line of changed) line.item_status = 'cancelled';
       const actor = input.actor ?? document.captain_id;
       const at = new Date().toISOString();
-      const allServed = kot.line_items.every((line) => line.item_status === 'served');
-      if (allServed && kot.status !== 'served' && kot.status !== 'completed') {
+      const remaining = kot.line_items.filter((line) => line.item_status !== 'cancelled');
+      const cents = (value: unknown) => Math.round((Number(value) || 0) * 100);
+      const kotSubtotalCents = remaining.reduce((sum, line) => sum + cents(line.subtotal ?? line.total) + cents(fnbLineModifierAmount(line)), 0);
+      const kotTaxCents = remaining.reduce((sum, line) => sum + cents(line.total_tax ?? line.subtotal_tax), 0);
+      kot.kot_subtotal = kotSubtotalCents / 100;
+      kot.kot_tax_total = kotTaxCents / 100;
+      kot.kot_total = (kotSubtotalCents + kotTaxCents) / 100;
+      kot.revision += 1;
+
+      if (remaining.length === 0) {
+        const previous = kot.status;
+        kot.status = 'cancelled';
+        kot.include_in_totals = false;
+        kot.status_history.push({ from: previous, to: 'cancelled', at, actor, reason: 'All KOT items cancelled' });
+      } else if (remaining.every((line) => line.item_status === 'served') && kot.status !== 'served' && kot.status !== 'completed') {
         const previous = kot.status;
         kot.status = 'served';
         kot.include_in_totals = includeKotInTotals('served');
-        kot.status_history.push({
-          from: previous,
-          to: 'served',
-          at,
-          actor,
-          reason: 'All items served',
-        });
+        kot.status_history.push({ from: previous, to: 'served', at, actor, reason: 'All remaining KOT items served' });
       }
-      kot.revision += 1;
       document.revisions.push({
         revision: document.revisions.length + 1,
-        action: 'serve_kot_item',
+        action: 'cancel_kot_item',
         kot_id: kot.kot_id,
+        item_ids: changed.map((line) => line.item_id!).sort(),
         at,
         actor,
       });
 
+      await syncFnbParentBill(manager, input.storeId, input.orderId, document);
       await manager.query(
         `UPDATE public.store_orders_meta
             SET meta_value = $2::jsonb, updated_at = now()
@@ -1250,7 +1487,15 @@ export class FnbOrderRepository {
             AND meta_key = 'fnb_order'`,
         [input.orderId, JSON.stringify(document)],
       );
-      return record;
+
+      return {
+        orderId: row.order_id,
+        orderNumber: row.order_number,
+        status: row.status,
+        orderStatus: row.order_status,
+        paymentStatus: row.payment_status,
+        document,
+      };
     });
   }
 
@@ -1366,6 +1611,22 @@ const STORE_TAX_SQL = `SELECT configuration_value AS "configurationValue"
  WHERE store_id = $1::uuid
    AND configuration_name = 'currency_taxes'
  LIMIT 1`;
+
+function fnbLineModifierAmount(line: FnbLineItem): number {
+  const recorded = line.meta_data.find((entry) => entry.key === '_extra_modifier_amount')?.value;
+  if (typeof recorded === 'number' && Number.isFinite(recorded)) return recorded;
+  if (typeof recorded === 'string' && Number.isFinite(Number(recorded))) return Number(recorded);
+  return line.meta_data
+    .filter((entry) => entry.key === '_addons' || entry.key === '_modifiers')
+    .reduce((sum, entry) => {
+      if (!Array.isArray(entry.value)) return sum;
+      return sum + entry.value.reduce((amount, raw) => {
+        if (!raw || typeof raw !== 'object') return amount;
+        const total = (raw as { total?: unknown }).total;
+        return amount + (typeof total === 'number' && Number.isFinite(total) ? total : 0);
+      }, 0);
+    }, 0);
+}
 
 async function syncFnbParentBill(
   manager: EntityManager,

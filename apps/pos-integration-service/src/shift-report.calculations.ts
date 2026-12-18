@@ -369,6 +369,33 @@ export function getVoidItems(orders: ReportOrder[], shiftId: string): Array<Reco
   return results;
 }
 
+function isCancelledLine(line: Record<string, unknown>): boolean {
+  const status = String(line.item_status ?? line.status ?? '').trim().toLowerCase();
+  const flag = line.is_cancelled ?? line.cancelled ?? line.isCanceled ?? line.canceled;
+  return status === 'cancelled' || status === 'canceled'
+    || flag === true || flag === 1 || flag === '1' || flag === 'true' || flag === 'yes';
+}
+
+export function getCancelledItems(orders: ReportOrder[], shiftId: string): Array<Record<string, unknown>> {
+  const results: Array<Record<string, unknown>> = [];
+  for (const order of orders) {
+    for (const line of linesOf(order)) {
+      if (!isCancelledLine(line)) continue;
+      results.push({
+        item_id: String(line.item_id ?? line.product_id ?? line.productId ?? line.id ?? ''),
+        title: String(line.title ?? lineName(line)),
+        order_id: String(line.offline_orderid ?? order.client_order_id ?? order.order_id),
+        quantity: String(line.item_qty ?? line.quantity ?? line.qty ?? ''),
+        product_name: variationName(line),
+        shift_id: String(line.shift_id ?? shiftId),
+        timestamp: String(line.timestamp ?? formatTimestamp(order.created_at)),
+        date: formatTimestamp(order.created_at),
+      });
+    }
+  }
+  return results;
+}
+
 export type ShiftReportInput = {
   shiftId: string;
   title: string;
@@ -582,6 +609,11 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
     + paidIn;
   const saleCount = new Set(included.map((payment) => payment.order_id || payment.id)).size;
   const voidItems = getVoidItems(input.orders, input.shiftId);
+  const cancelledItems = getCancelledItems(input.orders, input.shiftId);
+  const cancelledOrderIds = new Set(input.orders
+    .filter((order) => ['cancelled', 'canceled'].includes(String(order.status ?? order.order_status ?? '').trim().toLowerCase()))
+    .map((order) => String(order.order_id ?? order.client_order_id ?? order.id ?? ''))
+    .filter(Boolean));
   const opening_balance = Number(input.openingBalance || 0) + Number(input.openingSafeCash || 0)
   return {
     tillAmount,
@@ -610,6 +642,9 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
       payout_total: payoutAmount ? -roundMoney(payoutAmount) : 0,
       void_items_count: voidItems.length,
       void_items: voidItems,
+      cancelled_orders_count: cancelledOrderIds.size,
+      cancelled_items_count: cancelledItems.length,
+      cancelled_items: cancelledItems,
       closing_balance: roundMoney(input.closingBalance) || 0,
       notes: sanitizeText(input.notes),
       shift_closing_notes: sanitizeText(input.closingNotes),

@@ -2,7 +2,7 @@ import { BadRequestException, ConflictException, Injectable, NotFoundException, 
 import { DataSource, Repository } from 'typeorm';
 import { postgresConnectionOptions } from '@pinaka-delivery-hub/database';
 import { CouponInputDto } from './coupon.dto';
-import { CouponSyncStatus, StoreCouponEntity } from './store-coupon.entity';
+import { StoreCouponEntity } from './store-coupon.entity';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -15,28 +15,11 @@ export class CouponService implements OnModuleInit {
     try {
       this.dataSource = new DataSource({ ...postgresConnectionOptions([StoreCouponEntity]), synchronize: true });
       await this.dataSource.initialize();
-      await this.dataSource.query(`
-        UPDATE public.store_coupons AS coupon
-           SET required_product_ids = (
-            SELECT meta->'value' AS value
-              FROM jsonb_array_elements(CASE
-                WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
-                  THEN coupon.woocommerce_payload->'meta_data'
-                ELSE '[]'::jsonb END) AS meta
-             WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
-               AND jsonb_typeof(meta->'value') = 'array'
-             LIMIT 1
-          )
-         WHERE coupon.required_product_ids = '[]'::jsonb
-           AND EXISTS (
-             SELECT 1 FROM jsonb_array_elements(CASE
-               WHEN jsonb_typeof(coupon.woocommerce_payload->'meta_data') = 'array'
-                 THEN coupon.woocommerce_payload->'meta_data'
-               ELSE '[]'::jsonb END) AS meta
-              WHERE meta->>'key' IN ('required_product_ids', '_required_product_ids')
-                AND jsonb_typeof(meta->'value') = 'array'
-           )
-      `);
+      await this.dataSource.query(`ALTER TABLE public.store_coupons ADD COLUMN IF NOT EXISTS coupon_metadata jsonb`);
+      await this.dataSource.query(`ALTER TABLE public.store_coupons
+        ADD COLUMN IF NOT EXISTS created_by uuid,
+        ADD COLUMN IF NOT EXISTS updated_by uuid,
+        ADD COLUMN IF NOT EXISTS deleted_by uuid`);
       await this.dataSource.query(`
         DO $$ DECLARE constraint_kind "char"; BEGIN
           SELECT c.contype INTO constraint_kind FROM pg_constraint c
@@ -52,23 +35,19 @@ export class CouponService implements OnModuleInit {
     }
   }
 
-  async create(input: CouponInputDto) {
+  async create(input: CouponInputDto, actorId?: string) {
     const repo = this.repository();
     await this.validateOwner(input.merchantId, input.storeId);
     await this.validateReferences(input.storeId, input);
     await this.assertCodeAvailable(input.storeId, input.code);
     const coupon = repo.create({
       ...this.fromInput(input),
-      woocommerceCouponId: null,
-      syncStatus: CouponSyncStatus.SYNCED,
-      syncError: null,
-      lastSyncAt: new Date(),
-      source: 'PCH',
+      createdBy: actorId ?? null,
     });
     return repo.save(coupon);
   }
 
-  async update(id: string, input: CouponInputDto) {
+  async update(id: string, input: CouponInputDto, actorId?: string) {
     const coupon = await this.get(id);
     if (coupon.merchantId !== input.merchantId || coupon.storeId !== input.storeId) {
       throw new BadRequestException('A coupon cannot be moved to another merchant or store');
@@ -78,15 +57,11 @@ export class CouponService implements OnModuleInit {
     const localInput = {
       ...input,
       requiredProductIds: input.requiredProductIds ?? coupon.requiredProductIds,
-      meta_data: input.meta_data ?? coupon.woocommercePayload?.meta_data as Record<string, unknown>[] | undefined,
+      meta_data: input.meta_data ?? coupon.couponMetadata?.meta_data as Record<string, unknown>[] | undefined,
     };
     Object.assign(coupon, this.fromInput(localInput), {
-      woocommerceCouponId: null,
-      syncStatus: CouponSyncStatus.SYNCED,
-      syncError: null,
-      lastSyncAt: new Date(),
-      source: 'PCH',
       deletedAt: null,
+      updatedBy: actorId ?? coupon.updatedBy ?? null,
     });
     return this.repository().save(coupon);
   }
@@ -107,24 +82,46 @@ export class CouponService implements OnModuleInit {
     if (!includeDeleted) qb.andWhere('coupon.deleted_at IS NULL');
     const [coupons, total] = await qb.orderBy('coupon.updated_at', 'DESC')
       .skip((page - 1) * perPage).take(perPage).getManyAndCount();
+    const employeeIds = [...new Set(coupons.flatMap(coupon => [coupon.createdBy, coupon.updatedBy, coupon.deletedBy]).filter((id): id is string => !!id))];
+    const employeeNames = new Map<string, string>();
+    if (employeeIds.length) {
+      const employees: Array<{ id: string; user_id: string | null; name: string }> = await this.repository().manager.query(
+        `SELECT id::text AS id, user_id::text AS user_id, trim(concat_ws(' ', first_name, last_name)) AS name
+           FROM public.employees WHERE id::text = ANY($1::text[]) OR user_id::text = ANY($1::text[])`, [employeeIds]);
+      for (const employee of employees) {
+        employeeNames.set(employee.id, employee.name || '');
+        if (employee.user_id) employeeNames.set(employee.user_id, employee.name || '');
+      }
+    }
+    for (const coupon of coupons) {
+      (coupon as any).createdByName = coupon.createdBy ? employeeNames.get(coupon.createdBy) ?? null : null;
+      (coupon as any).updatedByName = coupon.updatedBy ? employeeNames.get(coupon.updatedBy) ?? null : null;
+      (coupon as any).deletedByName = coupon.deletedBy ? employeeNames.get(coupon.deletedBy) ?? null : null;
+    }
     return { coupons, total, page, perPage };
   }
 
-  async remove(id: string) {
+  async merchantIdForStore(storeId: string): Promise<string> {
+    const rows: Array<{ merchant_id: string }> = await this.repository().manager.query(
+      `SELECT merchant_id::text AS merchant_id
+         FROM public.stores
+        WHERE id = $1::uuid AND COALESCE(is_deleted, false) = false
+        LIMIT 1`,
+      [storeId],
+    );
+    if (!rows[0]) throw new NotFoundException(`Store '${storeId}' was not found`);
+    return rows[0].merchant_id;
+  }
+
+  async remove(id: string, actorId?: string) {
     const coupon = await this.get(id);
     coupon.deletedAt ||= new Date();
-    coupon.syncStatus = CouponSyncStatus.DELETED;
-    coupon.syncError = null;
-    coupon.lastSyncAt = new Date();
-    coupon.source = 'PCH';
+    coupon.deletedBy = actorId ?? coupon.deletedBy ?? null;
     return this.repository().save(coupon);
   }
 
   async retry(id: string) {
     const coupon = await this.get(id);
-    coupon.syncStatus = coupon.deletedAt ? CouponSyncStatus.DELETED : CouponSyncStatus.SYNCED;
-    coupon.syncError = null;
-    coupon.lastSyncAt = new Date();
     return this.repository().save(coupon);
   }
 
@@ -209,7 +206,7 @@ export class CouponService implements OnModuleInit {
       minimumAmount: input.minimumAmount || '0', maximumAmount: input.maximumAmount || '0',
       emailRestrictions: input.emailRestrictions || [],
       ...(input.requiredProductIds !== undefined || input.meta_data !== undefined || input.generateCoupon !== undefined || input.generateType !== undefined || input.generateLimit !== undefined
-        ? { woocommercePayload: { meta_data: meta } } : {}),
+        ? { couponMetadata: { meta_data: meta } } : {}),
     };
   }
 

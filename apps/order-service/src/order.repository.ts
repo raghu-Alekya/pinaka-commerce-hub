@@ -365,6 +365,9 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     storeOrder.localShiftId = order.localShiftId;
     storeOrder.requestPayload = order.requestPayload;
     storeOrder.orderStatus = order.orderStatus;
+    if (String(order.orderStatus).toUpperCase() === OrderStatus.CANCELLED) {
+      this.ensureShiftOrderMetadata(storeOrder);
+    }
     storeOrder.statusHistory = [{
       id: `HST-${Date.now()}`,
       orderId: id,
@@ -650,6 +653,29 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       }
     }
     const codes = (couponCodes.length ? couponCodes : metadataCodes).filter(Boolean);
+    // Store coupons are consumed by completed paid orders. Keep order IDs in
+    // coupon metadata so order retries do not increment usage twice.
+    if (codes.length) {
+      await manager.query(
+        `UPDATE public.store_coupons AS coupon
+            SET usage_count = COALESCE(coupon.usage_count, 0) + 1,
+                coupon_metadata = jsonb_set(
+                  COALESCE(coupon.coupon_metadata, '{}'::jsonb),
+                  '{usage_order_ids}',
+                  COALESCE(coupon.coupon_metadata->'usage_order_ids', '[]'::jsonb) || to_jsonb(ARRAY[$3::text]),
+                  true
+                ),
+                updated_at = now()
+          WHERE coupon.store_id = $1::uuid
+            AND lower(coupon.code) = ANY($2::text[])
+            AND coupon.deleted_at IS NULL
+            AND NOT (COALESCE(coupon.coupon_metadata->'usage_order_ids', '[]'::jsonb) @> to_jsonb(ARRAY[$3::text]))`,
+        [storeId, [...new Set(codes)], orderId],
+      ).catch((error: unknown) => {
+        const code = error && typeof error === 'object' ? (error as any).driverError?.code : undefined;
+        if (code !== '42P01' && code !== '42703') throw error;
+      });
+    }
     const rows = await manager.query(
       `SELECT payload FROM public.store_discounts
         WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false FOR UPDATE`,
@@ -1829,6 +1855,139 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     });
   }
 
+  async updateOrderOutStatus(input: {
+    orderId?: string;
+    clientOrderId: string;
+    storeId: string;
+    status: string;
+    orderoutConfirmed?: boolean;
+    changedBy: string;
+    reason?: string;
+  }): Promise<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string } | null> {
+    const requested = input.status.trim().toLowerCase().replace(/[\s-]+/g, '_');
+    const action = requested === 'accept' || requested === 'accepeted' ? 'accepted'
+      : requested === 'reject' || requested === 'rejected' ? 'cancelled'
+        : requested;
+    const nextStatus = action === 'accepted' ? 'preparing'
+      : action === 'preparing' ? 'completed' : action;
+    const orderStatuses: Record<string, OrderStatus> = {
+      accepted: OrderStatus.CONFIRMED,
+      preparing: OrderStatus.IN_PREPARATION,
+      ready: OrderStatus.READY_FOR_DISPATCH,
+      handed_off: OrderStatus.DISPATCHED,
+      completed: OrderStatus.COMPLETED,
+      cancelled: OrderStatus.CANCELLED,
+    };
+    if (!orderStatuses[nextStatus]) {
+      throw new BadRequestException('status must be accepted, preparing, ready, handed_off, completed, or rejected');
+    }
+    const db = this.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    return db.transaction(async (manager) => {
+      const rows = await manager.query(
+        `SELECT order_id::text AS order_id, client_order_id, order_number, store_id::text AS store_id,
+                status, order_status, shift_id, local_shift_id, status_history
+           FROM public.store_orders
+          WHERE client_order_id = $1 AND store_id = $2::uuid
+            AND ($3::uuid IS NULL OR order_id = $3::uuid)
+            AND (orderout_order_payload IS NOT NULL OR $4::boolean)
+          FOR UPDATE`,
+        [input.clientOrderId, input.storeId, input.orderId || null, input.orderoutConfirmed === true],
+      ) as Array<{ order_id: string; client_order_id: string; order_number: string; store_id: string; status: string; order_status: string; shift_id: string | null; local_shift_id: string | null; status_history: Array<{ toStatus?: string; createdAt?: string }> }>;
+      const row = rows[0];
+      if (!row) return null;
+      const rawCurrent = String(row.status || '').toLowerCase().replace(/_/g, '-');
+      const current = rawCurrent === 'confirmed' ? 'accepted'
+        : rawCurrent === 'in-preparation' ? 'preparing'
+          : rawCurrent === 'ready-for-dispatch' ? 'ready'
+            : rawCurrent === 'dispatched' || rawCurrent === 'handed-off' ? 'handed_off'
+              : rawCurrent === 'served' || rawCurrent === 'completed' ? 'completed' : rawCurrent;
+      // Repeated button requests must not advance the order a second time.
+      if (current === nextStatus) {
+        if (nextStatus === 'cancelled') {
+          const shiftMeta = [
+            { key: 'shift_id', value: row.shift_id },
+            { key: 'local_shift_id', value: row.local_shift_id },
+          ].filter((entry) => entry.value !== null && String(entry.value).trim() !== '');
+          await this.saveStoreOrderMeta(manager, row.order_id, shiftMeta);
+        }
+        return { ...row, status: nextStatus };
+      }
+      const allowed: Record<string, string[]> = {
+        processing: ['preparing', 'cancelled'],
+        created: ['preparing', 'cancelled'],
+        pending: ['preparing', 'cancelled'],
+        received: ['preparing', 'cancelled'],
+        accepted: ['preparing', 'completed', 'cancelled'],
+        preparing: ['completed', 'ready'],
+        ready: ['handed_off'],
+        handed_off: ['completed'],
+      };
+      if (!allowed[current]?.includes(nextStatus)) {
+        throw new ConflictException(`OrderOut order cannot change from '${current}' to '${nextStatus}'`);
+      }
+      const nextOrderStatus = orderStatuses[nextStatus];
+      if (nextStatus === 'cancelled') {
+        const shiftMeta = [
+          { key: 'shift_id', value: row.shift_id },
+          { key: 'local_shift_id', value: row.local_shift_id },
+        ].filter((entry) => entry.value !== null && String(entry.value).trim() !== '');
+        await this.saveStoreOrderMeta(manager, row.order_id, shiftMeta);
+      }
+      const event = {
+        id: `HST-${randomUUID()}`,
+        orderId: row.order_id,
+        fromStatus: row.order_status,
+        toStatus: nextOrderStatus,
+        changedBy: input.changedBy,
+        reason: input.reason || `OrderOut status changed to ${nextStatus}`,
+        createdAt: new Date().toISOString(),
+      };
+      const acceptedAt = [...(Array.isArray(row.status_history) ? row.status_history : [])].reverse()
+        .find((entry) => String(entry.toStatus ?? '').toUpperCase() === 'IN_PREPARATION')?.createdAt;
+      const preparationMinutes = nextStatus === 'completed' && acceptedAt && Number.isFinite(Date.parse(acceptedAt))
+        ? Math.max(0, Math.floor((Date.parse(event.createdAt) - Date.parse(acceptedAt)) / 60000)) : null;
+      await manager.query(
+        `UPDATE public.store_orders
+            SET status = $3,
+                order_status = $4,
+                request_payload = COALESCE(request_payload, '{}'::jsonb) || jsonb_build_object('status', $3::varchar)
+                  || CASE WHEN $6::integer IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('preparation_time_minutes', $6::integer) END,
+                status_history = COALESCE(status_history, '[]'::jsonb) || $5::jsonb,
+                updated_at = now()
+          WHERE order_id = $1::uuid AND store_id = $2::uuid`,
+        [row.order_id, input.storeId, nextStatus, nextOrderStatus, JSON.stringify([event]), preparationMinutes],
+      );
+      await manager.getRepository(OrderStatusHistoryEntity).save(manager.getRepository(OrderStatusHistoryEntity).create({
+        id: event.id,
+        orderId: row.order_id,
+        fromStatus: event.fromStatus,
+        toStatus: event.toStatus,
+        changedBy: event.changedBy,
+        reason: event.reason,
+        createdAt: new Date(event.createdAt),
+      }));
+      if (nextStatus === 'completed' || nextStatus === 'cancelled') {
+        await manager.query(
+          `UPDATE public.store_pos_payments
+              SET remaining = 0, updated_at = now()
+            WHERE order_id = $1::uuid
+              AND entry_type = 'payment'
+              AND deleted_at IS NULL`,
+          [row.order_id],
+        );
+      }
+      return {
+        order_id: row.order_id,
+        client_order_id: row.client_order_id,
+        order_number: row.order_number,
+        store_id: row.store_id,
+        status: nextStatus,
+        order_status: nextOrderStatus,
+      };
+    });
+  }
+
   async updateOrderStatus(orderId: string, toStatus: OrderStatus, changedBy: string, reason?: string): Promise<OrderEntity | null> {
     const normalizedStatus = String(toStatus || '').trim().replace(/-/g, '_').toUpperCase() as OrderStatus;
     if (!Object.values(OrderStatus).includes(normalizedStatus)) {
@@ -1860,7 +2019,16 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
         reason: reason || 'State Machine Transition',
         createdAt: new Date(),
       }];
-      const saved = await this.storeOrderRepo.save(storeOrder);
+      if (normalizedStatus === OrderStatus.CANCELLED) this.ensureShiftOrderMetadata(storeOrder);
+      const saved = this.dataSource
+        ? await this.dataSource.transaction(async (manager) => {
+            const persisted = await manager.getRepository(StoreOrderEntity).save(storeOrder);
+            if (normalizedStatus === OrderStatus.CANCELLED) {
+              await this.saveStoreOrderMeta(manager, persisted.orderId, persisted.metaData);
+            }
+            return persisted;
+          })
+        : await this.storeOrderRepo.save(storeOrder);
       await this.dataSource?.query(
         `UPDATE public.store_pos_payments AS payment
             SET remaining = CASE
@@ -2093,8 +2261,12 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       storeId: current.order.storeId,
       merchantId: current.order.merchantId,
       deviceId: String(metaValue('pos_device_id') ?? metaValue('_pos_device_id') ?? current.storeOrder.deviceId ?? '').trim() || undefined,
-      shiftId: String(metaValue('shift_id') ?? current.storeOrder.shiftId ?? '').trim() || undefined,
-      localShiftId: current.storeOrder.localShiftId,
+      shiftId: String(metaValue('shift_id') ?? '').trim()
+        || String(current.storeOrder.shiftId || '').trim()
+        || undefined,
+      localShiftId: String(metaValue('local_shift_id') ?? '').trim()
+        || String(current.storeOrder.localShiftId || '').trim()
+        || undefined,
       clientOrderId: String(metaValue('_pos_client_order_id') ?? current.storeOrder.clientOrderId ?? '').trim() || undefined,
       offline: Boolean(payload.offline ?? current.storeOrder.offline),
       metadata,
@@ -2162,6 +2334,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     replacement.statusHistory = Array.isArray(current.storeOrder.statusHistory)
       ? [...current.storeOrder.statusHistory]
       : [];
+    if (orderStatus === OrderStatus.CANCELLED) this.ensureShiftOrderMetadata(replacement);
 
     const previousStatus = String(current.order.orderStatus);
     if (previousStatus !== String(orderStatus)) {
@@ -2711,8 +2884,7 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     try {
       const activeCouponFilter = includeDeleted
         ? ''
-        : `AND deleted_at IS NULL
-           AND sync_status <> 'DELETED'`;
+        : 'AND deleted_at IS NULL';
       const rows = await this.dataSource.query(
         `SELECT code, amount, discount_type, date_expires, individual_use,
                 product_ids, excluded_product_ids, usage_limit, usage_count,
@@ -2747,7 +2919,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
          FROM public.store_coupons
          WHERE store_id = $1::uuid
            AND deleted_at IS NULL
-           AND sync_status <> 'DELETED'
          ORDER BY lower(code)
          LIMIT 500`,
         [storeId],
@@ -4047,6 +4218,28 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
       else current.push({ key: entry.key, value: entry.value });
     });
     storeOrder.metaData = current;
+  }
+
+  private ensureShiftOrderMetadata(storeOrder: StoreOrderEntity): void {
+    const payload = storeOrder.requestPayload && typeof storeOrder.requestPayload === 'object'
+      ? storeOrder.requestPayload as Record<string, unknown>
+      : {};
+    const entries = Array.isArray(storeOrder.metaData)
+      ? storeOrder.metaData as Array<{ key?: string; value?: unknown }>
+      : [];
+    const metaValue = (key: string) => entries.find((entry) => String(entry?.key || '').toLowerCase() === key)?.value;
+    const shiftId = String(storeOrder.shiftId || metaValue('shift_id') || payload.shift_id || payload.shiftId || '').trim();
+    const localShiftId = String(storeOrder.localShiftId || metaValue('local_shift_id') || payload.local_shift_id || payload.localShiftId || '').trim();
+    const shiftMeta: Array<{ key: string; value: unknown }> = [];
+    if (shiftId) {
+      storeOrder.shiftId = shiftId;
+      shiftMeta.push({ key: 'shift_id', value: shiftId });
+    }
+    if (localShiftId) {
+      storeOrder.localShiftId = localShiftId;
+      shiftMeta.push({ key: 'local_shift_id', value: localShiftId });
+    }
+    if (shiftMeta.length) this.upsertOrderMeta(storeOrder, shiftMeta);
   }
 
   private async saveStoreOrderMeta(

@@ -909,7 +909,11 @@ export class PosAuthService {
   ) {
     const scope = await this.authorizeStoreCatalog(authorization, merchantHeader, storeHeader);
     try {
-      return await this.merchantRepository.getStoreCategoriesWithTax(scope.store.id);
+      const response = await this.merchantRepository.getStoreCategoriesWithTax(scope.store.id);
+      return {
+        ...response,
+        categories: response.categories.filter(category => String(category.parent ?? '0') === '0'),
+      };
     } catch (error) {
       if (this.postgresCode(error) === '42P01' || this.postgresCode(error) === '42703') {
         return { status: 'success' as const, categories: [] };
@@ -1491,15 +1495,17 @@ export class PosAuthService {
   }
 
   private categoryTaxPercent(category: Record<string, any>, configuration: Record<string, any>): string {
-    const explicit = category?.pos_tax_percent ?? category?.posTaxPercent ?? category?.tax_percent ?? category?.taxPercent;
-    if (explicit !== undefined && explicit !== null && explicit !== '') return this.taxClassRate(explicit);
     const selected = category?.pos_tax_class ?? category?.posTaxClass ?? category?.tax_class ?? category?.taxClass;
     const selectedName = this.taxClassName(selected).trim().toLowerCase();
-    if (!selectedName) return '';
     const classes = Array.isArray(configuration.taxClasses) ? configuration.taxClasses : [];
-    const taxClass = classes.find((item: any) => [item?.name, item?.slug].some((name: unknown) =>
-      String(name ?? '').trim().toLowerCase() === selectedName));
-    return this.taxClassRate(taxClass?.rate ?? taxClass?.percent ?? taxClass?.taxRate ?? '');
+    const taxClass = selectedName
+      ? classes.find((item: any) => [item?.name, item?.slug].some((name: unknown) =>
+          String(name ?? '').trim().toLowerCase() === selectedName))
+      : undefined;
+    const configuredRate = this.taxClassRate(taxClass?.rate ?? taxClass?.percent ?? taxClass?.taxRate ?? '');
+    if (configuredRate !== '') return configuredRate;
+    const explicit = category?.pos_tax_percent ?? category?.posTaxPercent ?? category?.tax_percent ?? category?.taxPercent;
+    return this.taxClassRate(explicit);
   }
 
   private taxClassName(value: unknown): string {
