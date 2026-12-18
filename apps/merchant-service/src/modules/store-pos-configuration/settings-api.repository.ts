@@ -1,5 +1,6 @@
 import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { MerchantRepository } from '../merchant/merchant.repository';
+import { ensureStorePosConfigurationSchema } from './store-pos-configuration.schema';
 
 export type SettingsJson = Record<string, any>;
 
@@ -14,6 +15,7 @@ export class SettingsApiRepository {
   private readonly configurationName = 'settings';
   private readonly promotionalImagesConfigurationName = 'promotional_images';
   private readonly legacyPromotionalImagesConfigurationName = 'customer_display_promotional_images';
+  private readonly kioskPromotionalImagesConfigurationName = 'kiosk_promotional_images';
 
   constructor(@Inject(MerchantRepository) private readonly merchants: MerchantRepository) {}
 
@@ -162,6 +164,76 @@ export class SettingsApiRepository {
     const row = rows[0];
     if (!row) return { enabled: false, images: [] };
     return { ...(row.configuration_value ?? {}), createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  async readKioskPromotionalImages(scope: SettingsScope): Promise<SettingsJson> {
+    const { db, storeId } = await this.resolveScope(scope);
+    await this.assertKioskRestaurant(db, storeId);
+    const rows = await db.query(
+      `SELECT configuration_value FROM public.store_pos_configurations
+       WHERE store_id = $1::uuid AND configuration_name = $2 LIMIT 1`,
+      [storeId, this.kioskPromotionalImagesConfigurationName],
+    );
+    return rows[0]?.configuration_value ?? { enabled: false, portrait: [], fullScreen: [], banner: [] };
+  }
+
+  async saveKioskPromotionalImages(scope: SettingsScope, value: SettingsJson): Promise<SettingsJson> {
+    const { db, storeId, actorId } = await this.resolveScope(scope);
+    await ensureStorePosConfigurationSchema(db);
+    await this.assertKioskRestaurant(db, storeId);
+    const rows = await db.query(
+      `INSERT INTO public.store_pos_configurations
+         (store_id, configuration_name, configuration_value, created_by, updated_by)
+       VALUES ($1::uuid, $2, $3::jsonb, $4::uuid, $4::uuid)
+       ON CONFLICT (store_id, configuration_name) DO UPDATE
+         SET configuration_value = EXCLUDED.configuration_value,
+             updated_by = EXCLUDED.updated_by, updated_at = now()
+       RETURNING configuration_value`,
+      [storeId, this.kioskPromotionalImagesConfigurationName, JSON.stringify(value), actorId],
+    );
+    return rows[0].configuration_value;
+  }
+
+  async readKioskPromotionUrls(scope: SettingsScope, group: 'portrait' | 'fullScreen' | 'banner'): Promise<string[]> {
+    const saved = await this.readKioskPromotionalImages(scope);
+    if (saved.enabled !== true) return [];
+    const images = Array.isArray(saved[group]) ? saved[group] : [];
+    return images
+      .filter((image: unknown) => image && typeof image === 'object' && !Array.isArray(image))
+      .map((image: SettingsJson) => this.text(image.url))
+      .filter((url: string) => Boolean(this.sanitizeImageUrl(url)));
+  }
+
+  private async assertKioskRestaurant(db: any, storeId: string): Promise<void> {
+    const stores = await db.query(
+      `SELECT COALESCE(
+         to_jsonb(st)->>'name', to_jsonb(st)->>'store_type_name', to_jsonb(st)->>'storeTypeName',
+         to_jsonb(s)->>'storeTypeName', to_jsonb(s)->>'store_type_name', to_jsonb(s)->>'storeType', to_jsonb(s)->>'store_type', ''
+       ) AS "storeTypeName"
+       FROM public.stores s
+       LEFT JOIN public.store_types st
+         ON st.id::text = COALESCE(to_jsonb(s)->>'store_type_id', to_jsonb(s)->>'storeTypeId')
+       WHERE s.id = $1::uuid LIMIT 1`,
+      [storeId],
+    );
+    if (!/restaurant/i.test(String(stores[0]?.storeTypeName || '').replace(/[_-]+/g, ' '))) {
+      throw new ForbiddenException('Kiosk promotional images are available only for restaurant stores');
+    }
+    const features = await db.query(
+      `SELECT 1 FROM public.store_features
+       WHERE store_id = $1::uuid AND enabled = true AND feature_name ILIKE '%kiosk%' LIMIT 1`,
+      [storeId],
+    );
+    if (!features[0]) throw new ForbiddenException('The Kiosk feature is not enabled for this store');
+  }
+
+  private sanitizeImageUrl(value: unknown): string {
+    const raw = this.text(value);
+    if (raw.startsWith('/uploads/')) return raw;
+    try {
+      const url = new URL(raw);
+      return url.protocol === 'http:' || url.protocol === 'https:' ? url.toString() : '';
+    } catch { return ''; }
   }
 
   async savePromotionalImages(scope: SettingsScope, value: SettingsJson): Promise<SettingsJson> {

@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { SettingsApiRepository, SettingsJson as Json, SettingsScope } from './settings-api.repository';
 
@@ -464,6 +464,60 @@ export class SettingsApiService {
     });
     const data = await this.repository.savePromotionalImages(scope, { enabled: body.enabled, images, removeIds });
     return { success: true, message: 'Promotional images saved successfully', data: this.presentPromotionalImages(data) };
+  }
+
+  async getKioskPromotionalImages(scope: SettingsScope) {
+    const value = await this.repository.readKioskPromotionalImages(scope);
+    return { success: true, data: this.presentKioskPromotionalImages(value) };
+  }
+
+  async saveKioskPromotionalImages(body: Json, scope: SettingsScope) {
+    if (typeof body.enabled !== 'boolean') throw new BadRequestException('enabled must be true or false');
+    const groups = ['portrait', 'fullScreen', 'banner'] as const;
+    const value: Json = { enabled: body.enabled };
+    for (const group of groups) {
+      const images = body[group] ?? [];
+      if (!Array.isArray(images)) throw new BadRequestException(`${group} must be an array`);
+      if (images.length > 20) throw new BadRequestException(`A maximum of 20 ${group} promotional images is allowed`);
+      value[group] = images.map((image: unknown, index: number) => {
+        if (!image || typeof image !== 'object' || Array.isArray(image)) {
+          throw new BadRequestException(`${group}[${index}] must be an object`);
+        }
+        const item = image as Json;
+        const url = this.sanitizeImageUrl(item.url);
+        if (!url) throw new BadRequestException(`${group}[${index}].url must be an http(s) URL or /uploads path`);
+        return { id: this.text(item.id) || randomUUID(), url, name: this.text(item.name) };
+      });
+    }
+    const saved = await this.repository.saveKioskPromotionalImages(scope, value);
+    return { success: true, message: 'Kiosk promotional images saved successfully', data: this.presentKioskPromotionalImages(saved) };
+  }
+
+  async getKioskPromotionImages(scope: SettingsScope, group: 'portrait' | 'fullScreen' | 'banner') {
+    const urls = await this.repository.readKioskPromotionUrls(scope, group);
+    const groupLabel = group === 'fullScreen' ? 'FULL SCREEN' : group.toUpperCase();
+    if (!urls.length) throw new NotFoundException({
+      success: false,
+      message: `No ${groupLabel} promotion images found.`,
+      data: [],
+    });
+    return {
+      success: true,
+      message: `${groupLabel} promotion images fetched successfully.`,
+      data: urls,
+    };
+  }
+
+  private presentKioskPromotionalImages(value: Json | null) {
+    const groups = ['portrait', 'fullScreen', 'banner'] as const;
+    return {
+      enabled: value?.enabled === true,
+      ...Object.fromEntries(groups.map((group) => [group, (Array.isArray(value?.[group]) ? value[group] : [])
+        .map((item: unknown) => {
+          const image = item && typeof item === 'object' && !Array.isArray(item) ? item as Json : {};
+          return { id: this.text(image.id) || randomUUID(), url: this.sanitizeImageUrl(image.url) || '', name: this.text(image.name) };
+        }).filter((image: { url: string }) => Boolean(image.url))])),
+    };
   }
 
   private presentPromotionalImages(value: Json | null) {
