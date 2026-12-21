@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, OnModuleInit } from '@nestjs/common';
+import { BadRequestException, ConflictException, Inject, Injectable, Logger, NotFoundException, OnModuleInit } from '@nestjs/common';
 import { DataSource, Repository } from 'typeorm';
 import { SessionEntity } from '@pinaka-delivery-hub/auth';
 import { connectPostgres } from '@pinaka-delivery-hub/database';
@@ -18,6 +18,13 @@ const platforms: Record<string, string> = {
     'dine-in': 'DINE-IN',
     takeaway: 'TAKEAWAY',
     mobile: 'MOBILE',
+    'pos-dine-in': 'POS-DINE-IN',
+    'pos-takeaway': 'POS-TAKEAWAY',
+    'kiosk-dine-in': 'KIOSK-DINE-IN',
+    'kiosk-takeaway': 'KIOSK-TAKEAWAY',
+    'mobile-dine-in': 'MOBILE-DINE-IN',
+    'website-dine-in': 'WEBSITE-DINE-IN',
+    'website-takeaway': 'WEBSITE-TAKEAWAY',
 };
 const weekdays = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'];
 type Obj = Record<string, any>;
@@ -484,6 +491,7 @@ export function buildOrderOutMenu(input: { menuName: string; menuDescription: st
 
 @Injectable()
 export class MenuBuilderService implements OnModuleInit {
+  private readonly logger = new Logger(MenuBuilderService.name);
   private source!: DataSource;
   private menus!: Repository<StorePosMenuEntity>;
   private groups!: Repository<StorePosModifierGroupEntity>;
@@ -533,16 +541,75 @@ export class MenuBuilderService implements OnModuleInit {
     return { configuration, currency, currency_symbol: currencySymbol };
   }
 
-  async list(storeId: string, actor: ModifierActor, filters: { platform?: string; includeAll?: boolean } = {}) {
+  async list(storeId: string, actor: ModifierActor, filters: { platform?: string; deviceId?: string; includeAll?: boolean } = {}) {
     const store = await this.access.storeForActor(storeId, actor);
     const currencySettings = await this.currencySettings(store.id, store.currency);
     const records = await this.menus.find({ where: { storeId: store.id }, order: { updatedAt: 'DESC' } });
     const normalizeFilter = (value?: string) => value?.trim().toLowerCase();
-    const platformFilter = normalizeFilter(filters.platform);
-    return records.filter((record) => {
-      if (platformFilter && String(record.platform).trim().toLowerCase() !== platformFilter) return false;
-      return filters.includeAll || (record.isPublished && !record.isDeleted);
-    }).map((record) => ({
+    const normalizePlatform = (value?: string) => normalizeFilter(value)?.replace(/[\s_]+/g, '-');
+    let platformFilter = normalizePlatform(filters.platform);
+    const deviceId = filters.deviceId?.trim();
+    let devicePlatforms: string[] | null = null;
+    this.logger.log(`Menu list request: store=${store.id} merchant=${store.merchantId} device=${deviceId || '(none)'} platform=${platformFilter || '(all)'} includeAll=${filters.includeAll === true} savedMenus=${records.length}`);
+    if (deviceId) {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(deviceId)) {
+        throw new BadRequestException('device_id must be a UUID');
+      }
+      const devices = await this.source.query(
+        `SELECT d.device_type
+           FROM public.devices AS d
+           JOIN public.store_devices AS mapping ON mapping.device_id::text = d.id::text
+          WHERE d.id = $1::uuid
+            AND mapping.store_id = $2::text
+            AND d.merchant_id = $3::uuid
+            AND COALESCE(d.is_deleted, false) = false
+            AND COALESCE(mapping.is_deleted, false) = false
+            AND mapping.is_mapped = true
+          LIMIT 1`,
+        [deviceId, store.id, store.merchantId],
+      ) as Array<{ device_type: string }>;
+      if (!devices.length) {
+        this.logger.warn(`Menu list device lookup missed: store=${store.id} device=${deviceId}`);
+        throw new NotFoundException('Device was not found for this store');
+      }
+      const deviceType = normalizePlatform(devices[0].device_type);
+      const typeWords = new Set((deviceType || '').split('-').filter(Boolean));
+      const prefix = typeWords.has('kiosk') ? 'kiosk'
+        : typeWords.has('pos') || typeWords.has('terminal') || (typeWords.has('point') && typeWords.has('sale')) ? 'pos' : null;
+      this.logger.log(`Menu list device matched: store=${store.id} device=${deviceId} deviceType=${deviceType || '(empty)'} menuPrefix=${prefix || '(single-platform or unsupported)'}`);
+      if (prefix) {
+        devicePlatforms = [`${prefix}-dine-in`, `${prefix}-takeaway`];
+        if (platformFilter) {
+          const orderType = platformFilter;
+          if (orderType !== 'dine-in' && orderType !== 'takeaway') {
+            throw new BadRequestException('platform must be dine-in or takeaway for POS and Kiosk devices');
+          }
+          platformFilter = `${prefix}-${orderType}`;
+        }
+      } else if (typeWords.has('mobile') || typeWords.has('website')) {
+        this.logger.log(`Menu list device type allowed: store=${store.id} device=${deviceId} deviceType=${deviceType} platform=${platformFilter || '(all)'}`);
+      } else {
+        throw new BadRequestException(`Device type '${devices[0].device_type || '(empty)'}' is not supported for menus. Use a POS/Terminal, Kiosk, Mobile, or Website device.`);
+      }
+    }
+    const visibleRecords = records.filter((record) => filters.includeAll || (record.isPublished && !record.isDeleted));
+    const selectedRecords = devicePlatforms
+      ? (platformFilter ? [platformFilter] : devicePlatforms).flatMap((specificPlatform) => {
+          const orderType = specificPlatform.endsWith('dine-in') ? 'dine-in' : 'takeaway';
+          const devicePrefix = specificPlatform.slice(0, -(orderType.length + 1));
+          const specific = visibleRecords.filter((record) => {
+            const savedPlatform = normalizePlatform(record.platform);
+            return savedPlatform === specificPlatform
+              || (savedPlatform?.startsWith(`${devicePrefix}-`) && savedPlatform.endsWith(`-${orderType}`));
+          });
+          if (specific.length) return specific;
+          const legacy = visibleRecords.filter((record) => normalizePlatform(record.platform) === orderType);
+          this.logger.log(`Menu list legacy fallback: store=${store.id} requested=${specificPlatform} fallback=${orderType} matches=${legacy.length}`);
+          return legacy;
+        })
+      : visibleRecords.filter((record) => !platformFilter || normalizePlatform(record.platform) === platformFilter);
+    this.logger.log(`Menu list result: store=${store.id} device=${deviceId || '(none)'} platform=${platformFilter || '(all)'} visible=${visibleRecords.length} selected=${selectedRecords.length} savedPlatforms=${records.map((record) => `${record.platform}:${record.isPublished ? 'published' : 'draft'}${record.isDeleted ? ':deleted' : ''}`).join(',') || '(none)'}`);
+    return [...new Map(selectedRecords.map((record) => [record.id, record])).values()].map((record) => ({
       id: record.id,
       merchant_id: record.merchantId,
       store_id: record.storeId,
@@ -561,6 +628,24 @@ export class MenuBuilderService implements OnModuleInit {
       created_at: record.createdAt,
       updated_at: record.updatedAt,
     }));
+  }
+
+  async listDeviceTypes(storeId: string, actor: ModifierActor) {
+    const store = await this.access.storeForActor(storeId, actor);
+    const rows = await this.source.query(
+      `SELECT DISTINCT btrim(d.device_type) AS device_type
+         FROM public.devices AS d
+         JOIN public.store_devices AS mapping ON mapping.device_id::text = d.id::text
+        WHERE mapping.store_id = $1::text
+          AND d.merchant_id = $2::uuid
+          AND COALESCE(d.is_deleted, false) = false
+          AND COALESCE(mapping.is_deleted, false) = false
+          AND mapping.is_mapped = true
+          AND NULLIF(btrim(d.device_type), '') IS NOT NULL
+        ORDER BY device_type`,
+      [store.id, store.merchantId],
+    ) as Array<{ device_type: string }>;
+    return { store_id: store.id, device_types: rows.map((row) => row.device_type) };
   }
 
   async orderOutTemplate(storeId: string, actor: ModifierActor) {

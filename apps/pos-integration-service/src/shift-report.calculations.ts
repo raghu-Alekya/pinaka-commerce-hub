@@ -587,6 +587,27 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
   const paidIn = sumDrawer(activeDrawer(input.drawerTransactions, 'PAID_IN'));
   const recognizedOrderPayout = saleOrders.reduce((total, order) => total + payoutOnOrder(order), 0);
   const orderPayoutSubtracted = paidOut || payoutTransactions ? 0 : cashPayoutOutsideTender(saleOrders, cashPayments);
+  // A mixed payout order can have a negative net total and therefore no
+  // captured payment row. Its merchandise still represents a sale and cash
+  // entering the drawer before the payout leaves it.
+  const untenderedMixedOrders = input.orders.filter((order) => {
+    if (!isSuccessfulSaleOrder(order)) return false;
+    const tender = included.filter((payment) => payment.order_id === order.order_id)
+      .reduce((sum, payment) => sum + Number(payment.amount || 0) - paymentChange(payment), 0);
+    if (Math.abs(tender) >= 0.005) return false;
+    return Number(order.total || 0) <= 0 && payoutOnOrder(order) > 0 && linesOf(order).some((line) =>
+      !lineName(line).toLowerCase().includes('payout') && lineTotal(line) > 0);
+  });
+  const untenderedMerchandise = untenderedMixedOrders.reduce((sum, order) =>
+    sum + Math.max(0, Number(order.total || 0) + payoutOnOrder(order)), 0);
+  const missingPayout = untenderedMixedOrders.reduce((sum, order) =>
+    sum + (saleOrderIds.has(order.order_id) ? 0 : payoutOnOrder(order)), 0);
+  const merchandisePayoutRecovery = saleOrders.reduce((sum, order) => {
+    if (untenderedMixedOrders.includes(order)) return sum;
+    const hasMerchandise = linesOf(order).some((line) =>
+      !lineName(line).toLowerCase().includes('payout') && lineTotal(line) > 0);
+    return hasMerchandise ? sum + payoutOnOrder(order) : sum;
+  }, 0);
 
   const safeDropValue = input.safeDrops.reduce((sum, drop) => sum + Number(drop.total || 0), 0);
   const safeDropInTill = input.safeDrops.reduce((sum, drop) => (
@@ -595,13 +616,16 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
   const vendorCash = getVendorCashPayouts(input.vendorPayouts);
   const cashNet = cashIn - cashRefund;
   const cardNet = cardIn - cardRefund;
-  const payoutAmount = recognizedOrderPayout + paidOut + payoutTransactions;
-  const totalSaleAmount = cashNet + cardNet + cashbackFeeAmount + payoutAmount;
+  const payoutAmount = recognizedOrderPayout + missingPayout + paidOut + payoutTransactions;
+  const totalSaleAmount = cashNet + cardNet + cashbackFeeAmount + payoutAmount
+    + merchandisePayoutRecovery + untenderedMerchandise;
   const tillAmount = Number(input.openingBalance || 0)
     + cashIn
     - cashRefund
     - cashbackAmount
     - orderPayoutSubtracted
+    + untenderedMerchandise
+    - (paidOut || payoutTransactions ? 0 : missingPayout)
     - paidOut
     - payoutTransactions
     - vendorCash

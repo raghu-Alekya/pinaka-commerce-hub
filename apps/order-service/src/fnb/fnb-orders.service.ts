@@ -493,7 +493,7 @@ export class FnbOrdersService {
           data: {
             order_id: String(row.order_number ?? ''),
             order_type: 'Online',
-            table_id: null,
+            table_id: '',
             table_name: '-',
             kot_order_id: String(row.client_order_id ?? row.order_id),
             kot_number: String(row.order_number ?? ''),
@@ -501,7 +501,7 @@ export class FnbOrdersService {
             prep_time: cancelled || prepDuration === null ? '' : `${Math.max(1, prepDuration)} Min`,
             status: cancelled ? 'Cancelled' : 'Completed',
             restaurant_id: storeId,
-            zone_id: null,
+            zone_id: '',
             can_recall: false,
           },
         });
@@ -2228,7 +2228,7 @@ function toFlutterKot(orderId: string, guestCount: number | null, captainFallbac
       const productId = Number(line.product_id);
       const variationId = line.variation_id == null ? null : Number(line.variation_id);
       return {
-        id: line.item_id || line.product_id,
+        id: line.item_id || line.variation_id || line.product_id,
         product_id: Number.isFinite(productId) ? productId : line.product_id,
         variation_id: line.variation_id == null ? null : (Number.isFinite(variationId) ? variationId : line.variation_id),
         name: line.name,

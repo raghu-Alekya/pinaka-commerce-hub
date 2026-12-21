@@ -126,25 +126,32 @@ export class ShiftReportService {
 
   /**
    * Read-only close check. Uses the same till as get-shift and does not write.
-   * Over/short = counted cash - that till.
+   * Over/short compares all counted cash with the drawer till plus safe cash.
    */
   async previewClose(shiftId: string, actualClosingCash: number): Promise<{
     shiftId: string;
     actualClosingCash: number;
     expectedTillAmount: number;
+    expectedClosingCash: number;
     overShort: number;
     payoutTotal: number;
+    tubeTotalAmount: number;
   }> {
     const actual = roundMoney(Number(actualClosingCash));
     if (!Number.isFinite(actual)) throw new BadRequestException('closing_cash_actual must be a number');
-    const { shift, report, tillAmount } = await this.assembleShiftReport(shiftId);
+    const { shift, report, tillAmount, meta } = await this.assembleShiftReport(shiftId);
     const expectedTillAmount = roundMoney(tillAmount);
+    const openingSafeCash = roundMoney(this.metaNumber(meta, 'opening_safe_cash'));
+    const expectedClosingCash = roundMoney(expectedTillAmount + openingSafeCash);
+    const tubeTotalAmount = roundMoney(this.metaNumber(meta, 'tube_total_amount'));
     return {
       shiftId: shift.id,
       actualClosingCash: actual,
       expectedTillAmount,
-      overShort: roundMoney(actual - expectedTillAmount),
+      expectedClosingCash,
+      overShort: roundMoney(actual + tubeTotalAmount - expectedClosingCash),
       payoutTotal: roundMoney(Number(report.payout_total) || 0),
+      tubeTotalAmount,
     };
   }
 
@@ -267,6 +274,7 @@ export class ShiftReportService {
       cashbackSettings: settings,
       drawerTransactions,
     });
+    report.tube_total_amount = roundMoney(this.metaNumber(meta, 'tube_total_amount'));
     const recordedVoids = await this.getShiftVoidItems(db, shift.id, shift.store_id);
     const cancelledOrders = await this.getShiftCancelledOrders(db, shift.id);
     const cancelledOrderKeys = new Set(cancelledOrders.map(order => String(order.order_id ?? order.client_order_id ?? '')));
@@ -719,12 +727,22 @@ export class ShiftReportService {
 
   private async saveTillAmount(db: DataSource, shiftId: string, tillAmount: number): Promise<void> {
     const rounded = Math.round((tillAmount + Number.EPSILON) * 100) / 100;
-    await this.rows(db, `
-      INSERT INTO public.pos_shift_meta (id, shift_id, meta_name, meta_value, status)
-      VALUES ($1, $2, 'shift_post_till_amount_value', to_jsonb($3::numeric), 'ACTIVE')
-      ON CONFLICT (shift_id, meta_name) DO UPDATE
-        SET meta_value = EXCLUDED.meta_value, status = 'ACTIVE'
-    `, [randomUUID(), shiftId, rounded]);
+    await db.transaction(async (manager) => {
+      // Some deployed databases have duplicate shift meta rows and therefore
+      // lack the unique index required by ON CONFLICT (shift_id, meta_name).
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [shiftId]);
+      const updated: Array<{ id: string }> = await manager.query(`
+        UPDATE public.pos_shift_meta
+           SET meta_value = to_jsonb($2::numeric), status = 'ACTIVE'
+         WHERE shift_id = $1 AND meta_name = 'shift_post_till_amount_value'
+         RETURNING id
+      `, [shiftId, rounded]);
+      if (updated.length) return;
+      await manager.query(`
+        INSERT INTO public.pos_shift_meta (id, shift_id, meta_name, meta_value, status)
+        VALUES ($1, $2, 'shift_post_till_amount_value', to_jsonb($3::numeric), 'ACTIVE')
+      `, [randomUUID(), shiftId, rounded]);
+    });
   }
 
   private async columnExists(db: DataSource, table: string, column: string): Promise<boolean> {

@@ -17,10 +17,19 @@ export class StoreMenuController {
   async list(
     @Param('storeId', ParseUUIDPipe) storeId: string,
     @Query('platform') platform: string | undefined,
+    @Query('device_id') deviceId: string | undefined,
     @Query('include_all') includeAll: string | undefined,
     @Headers('authorization') authorization?: string,
   ) {
-    return this.menus.list(storeId, await this.actor(authorization), { platform, includeAll: includeAll === 'true' });
+    return this.menus.list(storeId, await this.actor(authorization), { platform, deviceId, includeAll: includeAll === 'true' });
+  }
+
+  @Get('device-types')
+  async deviceTypes(
+    @Param('storeId', ParseUUIDPipe) storeId: string,
+    @Headers('authorization') authorization?: string,
+  ) {
+    return this.menus.listDeviceTypes(storeId, await this.actor(authorization));
   }
 
   @Post()

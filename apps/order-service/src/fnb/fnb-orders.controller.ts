@@ -6,6 +6,7 @@ import {
   ExecutionContext,
   ForbiddenException,
   Get,
+  Header,
   Headers,
   HttpCode,
   HttpStatus,
@@ -183,6 +184,7 @@ export class FnbOrdersController {
   }
 
   @Get('orders')
+  @Header('Cache-Control', 'no-store')
     async listOrders(
       @Query('status') status?: string,
       @Query('order_type') orderType?: string,
