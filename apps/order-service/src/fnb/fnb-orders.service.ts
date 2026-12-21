@@ -29,6 +29,7 @@ import { ApplyFnbCouponDto, AddFnbDiscountDto, AddFnbTipDto, FnbOrderIdRevisionD
 import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
 import { FnbValidationError, type FnbKot, type FnbLineItem, type FnbOrderDocument, type FnbOrderType } from './fnb-order.document';
 import { FnbOrderRepository } from './fnb-order.repository';
+import { restaurantDashboard, todayRestaurantOverview, type DashboardOrderRow } from './restaurant-dashboard';
 import { normalizeFnbCreateOrder, normalizeFnbKot, normalizeFnbKotStatus } from './fnb-order.normalize';
 import { validateParentSnapshot } from './fnb-parent.calculate';
 import { QueryFailedError } from 'typeorm';
@@ -68,6 +69,54 @@ export class FnbOrdersService {
     @Inject(OrderRepository) private readonly orders: OrderRepository,
     @Inject(OrderListPresenter) private readonly orderLists: OrderListPresenter = new OrderListPresenter(),
   ) {}
+
+  async getStatusWiseCount(storeId: string, restaurantId?: string) {
+    if (!restaurantId?.trim()) throw new BadRequestException('restaurant_id is required');
+    if (restaurantId.trim().toLowerCase() !== storeId.toLowerCase()) {
+      throw new ForbiddenException('restaurant_id must match the authorized store');
+    }
+    const db = this.orders.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    const rows: DashboardOrderRow[] = await db.query(
+      `SELECT doc.meta_value AS document, sale.status, sale.payment_status, sale.tip_amount,
+              ((sale.created_at AT TIME ZONE COALESCE(NULLIF(store.timezone, ''), 'UTC'))::date
+                = (now() AT TIME ZONE COALESCE(NULLIF(store.timezone, ''), 'UTC'))::date) AS is_today,
+              CASE WHEN doc.meta_value IS NULL THEN 'online' ELSE doc.meta_value->>'order_type' END AS order_type
+         FROM public.store_orders AS sale
+         LEFT JOIN LATERAL (
+           SELECT meta_value FROM public.store_orders_meta
+            WHERE order_id = sale.order_id AND meta_key = 'fnb_order'
+            LIMIT 1
+         ) AS doc ON true
+         JOIN public.stores AS store ON store.id = sale.store_id
+        WHERE sale.store_id = $1::uuid
+          AND (doc.meta_value IS NOT NULL OR lower(COALESCE(
+            NULLIF(sale.request_payload->>'created_via', ''),
+            (SELECT entry->>'value' FROM jsonb_array_elements(COALESCE(sale.meta_data, '[]'::jsonb)) entry
+              WHERE entry->>'key' IN ('order_created_via', 'created_via') LIMIT 1),
+            '')) IN ('orderout', 'online'))`,
+      [storeId],
+    );
+    const [resources] = await db.query(
+      `SELECT
+        (SELECT (now() AT TIME ZONE COALESCE(NULLIF(timezone, ''), 'UTC'))::date::text
+           FROM public.stores WHERE id = $1::uuid) AS date,
+        (SELECT count(*)::int FROM public.store_customers
+          WHERE store_id = $1::uuid AND customer_role = 'customer') AS customer_profiles,
+        (SELECT count(*)::int FROM public.store_vendor_payments p
+          JOIN public.stores s ON s.id = p.store_id
+          WHERE p.store_id = $1::uuid AND COALESCE(p.is_deleted, false) = false
+            AND upper(p.status::text) = 'ACTIVE'
+            AND (p.created_at AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::date
+              = (now() AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::date) AS vendor_payments_today`,
+      [storeId],
+    );
+    const overview = todayRestaurantOverview(rows);
+    return {
+      success: true,
+      data: { ...overview, dashboard: restaurantDashboard(rows, resources) },
+    };
+  }
 
   async createParent(command: CreateFnbParentCommand): Promise<CreatedFnbParent> {
     const db = this.orders.database();
