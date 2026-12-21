@@ -10,7 +10,6 @@ import { OrderStatusHistoryEntity } from './entities/order-status-history.entity
 import { StoreOrderEntity } from './entities/store-order.entity';
 import { StoreOrderMetaEntity } from './entities/store-order-meta.entity';
 import { cashChangeReturned, isCashTender } from './calculations/order-change';
-import { applyStoreDiscountRules } from './calculations/store-discount.calculations';
 import { ensureStorePosPaymentsSchema } from './schemas/store-pos-payments.schema';
 import { ensureStoreOrdersMetaSchema } from './schemas/store-orders-meta.schema';
 import { orderDbRequired, orderSchemaChangesOnStartup } from './config/runtime-flags';
@@ -1584,14 +1583,6 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
     taxConfiguration?: SaleTaxConfiguration | null,
   ) {
     await this.applyLocalFixedCartCoupons(orderData, sourcePayload, places);
-    if (this.dataSource && orderData?.storeId) {
-      const rows = await this.dataSource.query(
-        `SELECT payload FROM public.store_discounts
-          WHERE store_id=$1::uuid AND COALESCE(is_deleted,false)=false LIMIT 1`,
-        [orderData.storeId],
-      );
-      applyStoreDiscountRules(lines, rows[0]?.payload ?? {}, places);
-    }
     const configuration = taxConfiguration === undefined
       ? await this.currencyTaxConfiguration(orderData?.storeId)
       : taxConfiguration || undefined;
