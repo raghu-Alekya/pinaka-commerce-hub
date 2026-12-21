@@ -3,7 +3,7 @@ name: Build and deploy ECS services
 on:
   push:
     branches:
-      - main
+      - codex/containerize-merchant-service
     paths-ignore:
       - '**/*.md'
       - 'docs/**'
