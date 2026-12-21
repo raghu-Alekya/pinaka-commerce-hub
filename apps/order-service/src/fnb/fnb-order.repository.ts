@@ -1,4 +1,4 @@
-import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, InternalServerErrorException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { DataSource, type EntityManager } from 'typeorm';
 import { OrderRepository } from '../order.repository';
 import { assertKotEditable, FnbKot, FnbKotStatus, FnbLineItem, FnbOrderDocument, FnbOrderType, FnbValidationError, includeKotInTotals } from './fnb-order.document';
@@ -1204,13 +1204,16 @@ export class FnbOrderRepository {
       if (includedBefore !== kot.include_in_totals) {
         await syncFnbParentBill(manager, input.storeId, input.orderId, document);
       }
-      await manager.query(
+      const persistedRows = await manager.query(
         `UPDATE public.store_orders_meta
             SET meta_value = $2::jsonb, updated_at = now()
           WHERE order_id = $1::uuid
-            AND meta_key = 'fnb_order'`,
+            AND meta_key = 'fnb_order'
+          RETURNING meta_value AS document`,
         [input.orderId, JSON.stringify(document)],
-      );
+      ) as Array<{ document: FnbOrderDocument }>;
+      const persistedDocument = persistedRows[0]?.document;
+      if (!persistedDocument) throw new InternalServerErrorException('KOT status was not saved');
 
       return {
         orderId: row.order_id,
@@ -1218,7 +1221,7 @@ export class FnbOrderRepository {
         status: row.status,
         orderStatus: row.order_status,
         paymentStatus: row.payment_status,
-        document,
+        document: persistedDocument,
       };
     });
   }
@@ -1293,6 +1296,7 @@ export class FnbOrderRepository {
         const matches = kot.line_items.filter((line, index) => {
           return (line.item_id != null && line.item_id.toLowerCase() === token)
             || line.product_id.toLowerCase() === token
+            || (line.variation_id != null && line.variation_id.toLowerCase() === token)
             || (Number.isInteger(indexNumber) && indexNumber === index + 1);
         });
         if (!matches.length) throw new NotFoundException(`KOT item '${update.id}' was not found`);
@@ -1426,10 +1430,11 @@ export class FnbOrderRepository {
       const requested = [...new Set(input.itemIds.map((id) => id.trim().toLowerCase()).filter(Boolean))];
       const selected = kot.line_items.filter((line) =>
         (line.item_id != null && requested.includes(line.item_id.toLowerCase()))
-        || requested.includes(line.product_id.toLowerCase()),
+        || requested.includes(line.product_id.toLowerCase())
+        || (line.variation_id != null && requested.includes(line.variation_id.toLowerCase())),
       );
       if (!selected.length) throw new NotFoundException('KOT item was not found');
-      const selectedIds = new Set(selected.flatMap((line) => [line.item_id?.toLowerCase(), line.product_id.toLowerCase()].filter((id): id is string => !!id)));
+      const selectedIds = new Set(selected.flatMap((line) => [line.item_id?.toLowerCase(), line.product_id.toLowerCase(), line.variation_id?.toLowerCase()].filter((id): id is string => !!id)));
       const missingIds = requested.filter((id) => !selectedIds.has(id));
       if (missingIds.length) throw new NotFoundException(`KOT item(s) not found: ${missingIds.join(', ')}`);
       if (selected.some((line) => line.item_status === 'served')) {

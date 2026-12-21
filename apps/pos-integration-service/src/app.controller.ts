@@ -273,11 +273,13 @@ export class AppController {
       const shift = await this.posRepository.updateShift(write.shiftId, write, async () => {
         if (!write.fields.includes('closing_balance')) return;
         const preview = await this.shiftReport.previewClose(write.shiftId, Number(write.master.closing_balance));
+        const submittedTube = write.meta.find((row) => row.meta_name === 'tube_total_amount');
+        const tubeTotalAmount = submittedTube ? Number(submittedTube.meta_value) : preview.tubeTotalAmount;
         const declared = write.master.declared_cash;
-        write.master.over_short = preview.overShort;
+        write.master.over_short = Math.round((Number(write.master.closing_balance) + tubeTotalAmount - preview.expectedClosingCash) * 100) / 100;
         write.master.discrepancy = declared == null
-          ? preview.overShort
-          : Math.round((Number(declared) - preview.expectedTillAmount) * 100) / 100;
+          ? write.master.over_short
+          : Math.round((Number(declared) + tubeTotalAmount - preview.expectedClosingCash) * 100) / 100;
         for (const field of ['over_short', 'discrepancy']) {
           if (!write.fields.includes(field)) write.fields.push(field);
         }
@@ -431,8 +433,12 @@ export class AppController {
   }
 
   private shiftWriteResponse(shift: ShiftView) {
-    if (shift.shift_emp == null) return shift;
-    const response: Partial<ShiftView> = { ...shift };
+    const tube = shift.meta.find((row) => row.meta_name === 'tube_total_amount' && row.status === 'ACTIVE');
+    const response: Partial<ShiftView> & { tube_total_amount: number } = {
+      ...shift,
+      tube_total_amount: Number(tube?.meta_value ?? 0) || 0,
+    };
+    if (shift.shift_emp == null) return response;
     delete response.opening_balance;
     delete response.expected_cash_in_drawer;
     return response;
