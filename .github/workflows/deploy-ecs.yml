@@ -8,6 +8,28 @@ on:
       - '**/*.md'
       - 'docs/**'
       - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service to deploy (or all deployable services)
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - admin-api
+          - analytics-service
+          - auth-service
+          - connector-service
+          - gateway
+          - inventory-service
+          - loyalty-service
+          - menu-service
+          - merchant-service
+          - notification-service
+          - order-service
+          - pos-integration-service
+          - staff-service
 
 permissions:
   contents: read
@@ -42,14 +64,24 @@ jobs:
       - name: Find affected deployable services
         id: matrix
         shell: bash
+        env:
+          REQUESTED_SERVICE: ${{ inputs.service }}
         run: |
-          BASE='${{ github.event.before }}'
-          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
-            BASE="$(git rev-parse HEAD^)"
-          fi
-          PROJECTS="$(pnpm nx show projects --affected --base="$BASE" --head=HEAD --json)"
           SERVICES='["admin-api","analytics-service","auth-service","connector-service","gateway","inventory-service","loyalty-service","menu-service","merchant-service","notification-service","order-service","pos-integration-service","staff-service"]'
-          MATRIX="$(node -e 'const projects=JSON.parse(process.argv[1]); const allowed=new Set(JSON.parse(process.argv[2])); process.stdout.write(JSON.stringify(projects.filter(p=>allowed.has(p)).sort()))' "$PROJECTS" "$SERVICES")"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$REQUESTED_SERVICE" == all ]]; then
+              MATRIX="$SERVICES"
+            else
+              MATRIX="$(node -e 'const allowed=new Set(JSON.parse(process.argv[1])); const chosen=process.argv[2]; if(!allowed.has(chosen)) process.exit(2); process.stdout.write(JSON.stringify([chosen]))' "$SERVICES" "$REQUESTED_SERVICE")"
+            fi
+          else
+            BASE='${{ github.event.before }}'
+            if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+              BASE="$(git rev-parse HEAD^)"
+            fi
+            PROJECTS="$(pnpm nx show projects --affected --base="$BASE" --head=HEAD --json)"
+            MATRIX="$(node -e 'const projects=JSON.parse(process.argv[1]); const allowed=new Set(JSON.parse(process.argv[2])); process.stdout.write(JSON.stringify(projects.filter(p=>allowed.has(p)).sort()))' "$PROJECTS" "$SERVICES")"
+          fi
           echo "services=$MATRIX" >> "$GITHUB_OUTPUT"
           if [[ "$MATRIX" == '[]' ]]; then
             echo 'has_services=false' >> "$GITHUB_OUTPUT"
@@ -75,9 +107,16 @@ jobs:
       - name: Lint, test, and build affected projects
         env:
           BASE_SHA: ${{ github.event.before }}
+          SERVICES_JSON: ${{ needs.detect.outputs.services }}
+          REQUESTED_EVENT: ${{ github.event_name }}
         run: |
-          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then BASE_SHA="$(git rev-parse HEAD^)"; fi
-          pnpm nx affected -t lint,test,build --base="$BASE_SHA" --head=HEAD
+          if [[ "$REQUESTED_EVENT" == workflow_dispatch ]]; then
+            PROJECTS="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).join(","))' "$SERVICES_JSON")"
+            pnpm nx run-many -t lint,test,build --projects="$PROJECTS"
+          else
+            if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then BASE_SHA="$(git rev-parse HEAD^)"; fi
+            pnpm nx affected -t lint,test,build --base="$BASE_SHA" --head=HEAD
+          fi
 
   build:
     needs: [detect, validate]
