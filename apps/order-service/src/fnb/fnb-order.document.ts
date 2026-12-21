@@ -2,6 +2,7 @@ export const FNB_SCHEMA_VERSION = 1;
 
 /** Kitchen statuses. `yet-to-prepare` from the POS is stored as `pending`. */
 export const FNB_KOT_STATUSES = [
+  'received',
   'pending',
   'preparing',
   'ready',
@@ -14,7 +15,7 @@ export const FNB_KOT_STATUSES = [
 export type FnbKotStatus = (typeof FNB_KOT_STATUSES)[number];
 
 /** Item edits are accepted only while the KOT is still in the kitchen queue. */
-export const FNB_EDITABLE_KOT_STATUSES = ['pending', 'preparing', 'ready'] as const;
+export const FNB_EDITABLE_KOT_STATUSES = ['received', 'pending', 'preparing', 'ready'] as const;
 
 export type FnbEditableKotStatus = (typeof FNB_EDITABLE_KOT_STATUSES)[number];
 
@@ -33,7 +34,7 @@ export class FnbValidationError extends Error {
 }
 
 export function isEditableKotStatus(status: FnbKotStatus): status is FnbEditableKotStatus {
-  return status === 'pending' || status === 'preparing' || status === 'ready';
+  return status === 'received' || status === 'pending' || status === 'preparing' || status === 'ready';
 }
 
 /**
@@ -44,7 +45,7 @@ export function assertKotEditable(status: FnbKotStatus): void {
   if (isEditableKotStatus(status)) return;
   throw new FnbValidationError(
     'status',
-    `KOT status '${status}' cannot be updated. Editable statuses are pending, preparing, and ready.`,
+    `KOT status '${status}' cannot be updated. Editable statuses are received, pending, preparing, and ready.`,
   );
 }
 

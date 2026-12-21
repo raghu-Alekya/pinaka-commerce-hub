@@ -2,6 +2,7 @@ import type { StoreEntity } from '../../entities/store.entity';
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -283,15 +284,81 @@ export class StorePosConfigurationsService {
   async getStoreBootstrap(
     storeId: string,
     origin?: string,
-    user?: { merchantId?: string; storeId?: string; roleId?: string },
+    user?: { id?: string; merchantId?: string; storeId?: string; roleId?: string; employeeId?: string; accountType?: string; role?: string; deviceId?: string },
   ) {
-    const configuration = await this.getStoreInfo(storeId, origin);
-    const store = user?.merchantId && user.storeId === storeId
-      ? await this.merchants.getStoreById(storeId)
-      : null;
-    const rolePermissions = store && store.merchantId === user?.merchantId
-      ? await this.getStoreWizardRolePermissions(store)
-      : [];
+    const store = await this.merchants.getStoreById(storeId);
+    if (!store) throw new NotFoundException(`Store "${storeId}" not found`);
+
+    const accountType = String(user?.accountType || '').toLowerCase();
+    const tokenMerchantId = String(user?.merchantId ?? '').trim();
+    const tokenStoreId = String(user?.storeId ?? '').trim();
+
+    // Device/POS sessions are intentionally store-bound. Keep this check ahead
+    // of console account handling because POS tokens do not carry accountType.
+    if (user?.deviceId) {
+      if (!tokenStoreId || tokenStoreId.toLowerCase() !== store.id.toLowerCase()
+        || !tokenMerchantId || tokenMerchantId.toLowerCase() !== store.merchantId.toLowerCase()) {
+        throw new ForbiddenException('Login token is not valid for this store');
+      }
+    } else if (accountType === 'merchant') {
+      // Merchant web-console sessions are merchant-scoped and can access all
+      // non-deleted stores owned by that merchant.
+      if (!tokenMerchantId || tokenMerchantId.toLowerCase() !== store.merchantId.toLowerCase()) {
+        throw new ForbiddenException('Login token is not valid for this merchant and store');
+      }
+    } else if (accountType === 'employee') {
+      if (!tokenMerchantId || tokenMerchantId.toLowerCase() !== store.merchantId.toLowerCase()) {
+        throw new ForbiddenException('Login token is not valid for this merchant and store');
+      }
+      const employeeId = String(user?.employeeId || user?.id || '').trim();
+      const db = this.merchants.requireDataSource();
+      const assignments = await db.query(
+        `SELECT 1
+           FROM public.employees e
+           JOIN public.employee_stores es ON es.employee_id = e.id
+          WHERE e.id::text = $1
+            AND e.merchant_id::text = $2
+            AND es.merchant_id::text = $2
+            AND es.store_id::text = $3
+            AND UPPER(COALESCE(e.status::text, 'ACTIVE')) = 'ACTIVE'
+            AND COALESCE(e.is_deleted, false) = false
+            AND UPPER(COALESCE(es.status::text, 'ACTIVE')) = 'ACTIVE'
+            AND (es.effective_from IS NULL OR es.effective_from <= now())
+            AND (es.effective_until IS NULL OR es.effective_until >= now())
+          LIMIT 1`,
+        [employeeId, store.merchantId, store.id],
+      );
+      if (!assignments.length) throw new ForbiddenException('Employee is not assigned to this store');
+
+      const permitted = await db.query(
+        `SELECT 1
+           FROM public.employee_stores es
+           JOIN public.employee_store_roles esr ON esr.employee_store_id = es.id
+           JOIN public.roles r ON r.id = esr.role_id
+           JOIN public.console_menu_permissions p ON p.role_template_id = esr.role_id
+          WHERE es.employee_id::text = $1
+            AND es.merchant_id::text = $2
+            AND es.store_id::text = $3
+            AND UPPER(COALESCE(es.status::text, 'ACTIVE')) = 'ACTIVE'
+            AND UPPER(COALESCE(esr.status::text, 'ACTIVE')) = 'ACTIVE'
+            AND UPPER(COALESCE(r.status::text, 'ACTIVE')) = 'ACTIVE'
+            AND p.principal_role = 'MERCHANT_EMPLOYEE'
+            AND p.menu_key = 'pos-configuration.view'
+            AND p.allowed = true
+          LIMIT 1`,
+        [employeeId, store.merchantId, store.id],
+      );
+      if (!permitted.length) throw new ForbiddenException('You do not have permission to access POS configuration');
+    } else {
+      // Preserve the platform administrator path used by the existing guard.
+      const platformRole = String(user?.role || '').toUpperCase();
+      if (!['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(platformRole)) {
+        throw new ForbiddenException('Login token is not valid for this store');
+      }
+    }
+
+    const configuration = await this.getStoreInfo(store.id, origin);
+    const rolePermissions = await this.getStoreWizardRolePermissions(store);
 
     return { ...configuration, role_permissions: snakeCaseKeys(rolePermissions) };
   }
@@ -346,6 +413,7 @@ export class StorePosConfigurationsService {
       ? functionalityConfig.features as Record<string, unknown>
       : functionalityConfig;
     const featureEnabled = (key: string) => Boolean(featureSettings[key]);
+    const payLaterConfig = configByName.get('pay_later');
     const configurationEnabled = (configuration: Record<string, unknown> | null | undefined, key: string) => {
       const value = configuration?.[key];
       return value === true || value === 1 || value === '1';
@@ -403,7 +471,8 @@ export class StorePosConfigurationsService {
         { name: 'custom_item', enabled: featureEnabled('customItems') },
         { name: 'card_payments', enabled: featureEnabled('cardPayments') },
         { name: 'partial_payments', enabled: featureEnabled('partialPayments') },
-        { name: 'pay_later', enabled: featureEnabled('payLater') },
+        { name: 'pay_later', enabled: payLaterConfig && typeof payLaterConfig.enabled === 'boolean'
+          ? payLaterConfig.enabled : featureEnabled('payLater') },
         { name: 'ebt_payments', enabled: featureEnabled('ebtPayments') },
         { name: 'full_refunds', enabled: featureEnabled('fullRefunds') },
         { name: 'partial_refunds', enabled: featureEnabled('partialRefunds') },
@@ -440,6 +509,17 @@ export class StorePosConfigurationsService {
 
     const resolvedStoreId = await this.storeUuid(storeId);
     const repository = this.repository();
+    const payLaterConfiguration = await repository.findOne({
+      where: { storeId: resolvedStoreId, configurationName: 'pay_later' },
+    });
+    const payLaterRow = payLaterConfiguration ?? repository.create({
+      storeId: resolvedStoreId,
+      configurationName: 'pay_later',
+      createdBy: actorId || null,
+    });
+    payLaterRow.configurationValue = { ...this.asObject(payLaterRow.configurationValue), enabled };
+    if (actorId) payLaterRow.updatedBy = actorId;
+    await repository.save(payLaterRow);
     const configurationName = 'functionality_settings';
     const configuration = await repository.findOne({
       where: { storeId: resolvedStoreId, configurationName },

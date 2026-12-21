@@ -1,8 +1,11 @@
-import { Body, Controller, Delete, Get, Headers, HttpCode, HttpStatus, Inject, Param, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, ForbiddenException, Get, Headers, HttpCode, HttpStatus, Inject, Param, Post, Put, Query, UnauthorizedException } from '@nestjs/common';
+import { extractBearerToken, verifyAccessToken } from '@pinaka-delivery-hub/auth';
 import { IssuingCouponService } from './issuing-coupon.service';
 import { parseIssuingCouponRequest } from './issuing-coupons';
 import { CouponInputDto, CouponSyncDto } from './coupon.dto';
 import { CouponService } from './coupon.service';
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const couponFieldAliases: Record<string, string> = {
   merchant_id: 'merchantId', store_id: 'storeId', discount_type: 'discountType', date_expires: 'dateExpires',
@@ -36,8 +39,25 @@ export class CouponController {
     @Inject(CouponService) private readonly coupons: CouponService,
     @Inject(IssuingCouponService) private readonly issuing: IssuingCouponService,
   ) {}
-  @Post() async create(@Body() body: CouponInputDto) { return toSnakeCase({ success: true, coupon: await this.coupons.create(normalizeCouponBody(body)) }); }
-  @Get() async list(@Query() query: any) { return toSnakeCase({ success: true, ...(await this.coupons.list(query.merchant_id ?? query.merchantId, query.store_id ?? query.storeId, Number(query.page || 1), Number(query.per_page ?? query.perPage ?? 25), (query.include_deleted ?? query.includeDeleted) === 'true')) }); }
+  @Get()
+  async list(
+    @Query() query: any,
+    @Headers('authorization') authorization?: string,
+  ) {
+    const scope = this.authenticatedScope(authorization);
+    const merchantId = query.merchant_id ?? query.merchantId;
+    const storeId = query.store_id ?? query.storeId;
+    this.assertScope(scope, merchantId, storeId);
+    return toSnakeCase({ success: true, ...(await this.coupons.list(String(merchantId), String(storeId), Number(query.page || 1), Number(query.per_page ?? query.perPage ?? 25), (query.include_deleted ?? query.includeDeleted) === 'true')) });
+  }
+  @Get('get-all-coupons')
+  listAll(
+    @Query() query: any,
+    @Headers('authorization') authorization?: string,
+  ) {
+    return this.list(query, authorization);
+  }
+  @Post() async create(@Body() body: CouponInputDto, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.create(normalizeCouponBody(body), this.auditActor(authorization)) }); }
   @Post('sync') async sync(@Body() body: CouponSyncDto) { const normalized = normalizeCouponBody(body as any) as any; return { success: true, ...(await this.coupons.synchronize(normalized.storeId, normalized.merchantId)) }; }
   @Get('issuing-coupons')
   @Post('issuing-coupons')
@@ -45,8 +65,13 @@ export class CouponController {
   async issuingCoupons(
     @Body() body: { line_items?: unknown; store_id?: unknown; storeId?: unknown },
     @Headers('x-store-id') storeHeader?: string,
+    @Headers('authorization') authorization?: string,
   ) {
+    const scope = this.authenticatedScope(authorization);
     const request = parseIssuingCouponRequest(body, storeHeader);
+    if (!request.storeId) throw new ForbiddenException('A store-scoped bearer token is required');
+    const merchantId = await this.coupons.merchantIdForStore(request.storeId);
+    this.assertScope(scope, merchantId, request.storeId);
     return {
       order_total: request.orderTotal,
       coupons: await this.issuing.findApplicable(request.lineItems, request.orderTotal, request.storeId),
@@ -54,6 +79,42 @@ export class CouponController {
   }
   @Post(':id/retry-sync') async retry(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.retry(id) }); }
   @Get(':id') async get(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.get(id) }); }
-  @Put(':id') async update(@Param('id') id: string, @Body() body: CouponInputDto) { return toSnakeCase({ success: true, coupon: await this.coupons.update(id, normalizeCouponBody(body)) }); }
-  @Delete(':id') async remove(@Param('id') id: string) { return toSnakeCase({ success: true, coupon: await this.coupons.remove(id) }); }
+  @Put(':id') async update(@Param('id') id: string, @Body() body: CouponInputDto, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.update(id, normalizeCouponBody(body), this.auditActor(authorization)) }); }
+  @Delete(':id') async remove(@Param('id') id: string, @Headers('authorization') authorization?: string) { return toSnakeCase({ success: true, coupon: await this.coupons.remove(id, this.auditActor(authorization)) }); }
+
+  private auditActor(authorization?: string): string | undefined {
+    if (!authorization) return undefined;
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const actor = String(token.employeeId || (String(token.accountType || '').toLowerCase() === 'employee' ? token.sub : '') || '').trim();
+    return UUID.test(actor) ? actor : undefined;
+  }
+
+  private authenticatedScope(authorization?: string): { merchantId: string; storeId: string } {
+    const token = verifyAccessToken(extractBearerToken(authorization));
+    const merchantId = String(token.merchantId || '').trim();
+    const storeId = String(token.storeId || '').trim();
+    if (!merchantId && !storeId) {
+      const role = String(token.role || '').trim().toUpperCase();
+      if (['OWNER', 'ADMIN', 'SUPER_ADMIN'].includes(role)) return { merchantId: '', storeId: '' };
+      throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    }
+    if (merchantId && !storeId) return { merchantId, storeId: '' };
+    if (!merchantId || !storeId) throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    return { merchantId, storeId };
+  }
+
+  private assertScope(
+    scope: { merchantId: string; storeId: string },
+    merchantId: unknown,
+    storeId: unknown,
+  ): void {
+    if (typeof merchantId !== 'string' || typeof storeId !== 'string') {
+      throw new ForbiddenException('A merchant and store scope is required');
+    }
+    if (!scope.merchantId && !scope.storeId) return;
+    if ((scope.merchantId && merchantId.trim().toLowerCase() !== scope.merchantId.toLowerCase()) ||
+        (scope.storeId && storeId.trim().toLowerCase() !== scope.storeId.toLowerCase())) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
+    }
+  }
 }

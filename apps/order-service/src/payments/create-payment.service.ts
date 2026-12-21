@@ -1042,6 +1042,7 @@ export class CreatePaymentService {
           WHERE order_id = $1::uuid`,
         [order.order_id],
       );
+      await this.orders.recordPaidDiscountUsage(order.order_id);
       return 'completed';
     } catch (error: unknown) {
       if (error instanceof ConflictException) return this.currentStatus(order);
@@ -1065,6 +1066,7 @@ export class CreatePaymentService {
         WHERE order_id = $1::uuid`,
       [order.order_id],
     );
+    await this.orders.recordPaidDiscountUsage(order.order_id);
     await this.query(
       `UPDATE public.store_tables AS tbl
           SET status = 'AVAILABLE',

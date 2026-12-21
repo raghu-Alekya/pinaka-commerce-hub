@@ -21,6 +21,7 @@ export class StoreVendorPaymentEntity {
   @Column({ type: 'numeric', precision: 14, scale: 2 }) amount!: string;
   @Column({ name: 'created_by', type: 'uuid', nullable: true }) createdBy!: string | null;
   @Column({ name: 'updated_by', type: 'uuid', nullable: true }) updatedBy!: string | null;
+  @Column({ name: 'deleted_by', type: 'uuid', nullable: true }) deletedBy!: string | null;
   @CreateDateColumn({ name: 'created_at', type: 'timestamptz' }) createdAt!: Date;
   @Column({ name: 'updated_at', type: 'timestamptz', nullable: true }) updatedAt!: Date | null;
   @Column({ name: 'is_deleted', type: 'boolean', default: false }) isDeleted!: boolean;
@@ -114,14 +115,28 @@ export class StoreVendorPaymentEntity {
       `SELECT id FROM public.stores WHERE id::text=$2 AND merchant_id::text=$1 AND COALESCE(is_deleted,false)=false`, scope);
     if (!store) throw new NotFoundException('Store not found for this merchant');
     return db.query(
-      `SELECT * FROM public.store_vendor_payments
-       WHERE merchant_id=$1::uuid AND store_id=$2::uuid AND is_deleted=false
-       ORDER BY created_at DESC,id DESC`, scope);
+      `SELECT payment.*,
+              NULLIF(trim(concat_ws(' ', creator.first_name, creator.last_name)), '') AS created_by_name,
+              NULLIF(trim(concat_ws(' ', updater.first_name, updater.last_name)), '') AS updated_by_name,
+              NULLIF(trim(concat_ws(' ', deleter.first_name, deleter.last_name)), '') AS deleted_by_name
+         FROM public.store_vendor_payments payment
+         LEFT JOIN public.employees creator ON creator.id=payment.created_by
+         LEFT JOIN public.employees updater ON updater.id=payment.updated_by
+         LEFT JOIN public.employees deleter ON deleter.id=payment.deleted_by
+        WHERE payment.merchant_id=$1::uuid AND payment.store_id=$2::uuid AND payment.is_deleted=false
+        ORDER BY payment.created_at DESC,payment.id DESC`, scope);
   }
 
-  static async changePayment(db: DataSource, id: string, patch: Record<string, unknown>, softDelete = false) {
+  static async changePayment(
+    db: DataSource,
+    id: string,
+    patch: Record<string, unknown>,
+    softDelete = false,
+    actorScope?: { merchantId: string; storeId: string },
+  ) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(id)) throw new BadRequestException('payment id must be a UUID');
+    if (!actorScope?.merchantId || !actorScope.storeId) throw new ForbiddenException('Merchant and store scope are required');
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new BadRequestException('Provide a payment JSON object');
     const allowed = ['payment_name','description','vendor_id','payment_mode','amount','merchant_id','store_id','shift_id'];
     if (Object.keys(patch).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported or server-managed payment field');
@@ -134,8 +149,12 @@ export class StoreVendorPaymentEntity {
     if (patch.vendor_id !== undefined && (typeof patch.vendor_id !== 'string' || !uuid.test(patch.vendor_id))) throw new BadRequestException('vendor_id must be a UUID');
     if (patch.amount !== undefined && (!['number','string'].includes(typeof patch.amount) || !/^\d{1,12}(\.\d{1,2})?$/.test(String(patch.amount)) || Number(patch.amount) <= 0)) throw new BadRequestException('amount must be positive with at most two decimal places');
     return db.transaction(async manager => {
-      const [initial] = await manager.query('SELECT shift_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
+      const [initial] = await manager.query('SELECT shift_id,merchant_id,store_id FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false', [id]);
       if (!initial) throw new NotFoundException('Vendor payment not found');
+      if (String(initial.merchant_id).toLowerCase() !== actorScope.merchantId.toLowerCase() ||
+          String(initial.store_id).toLowerCase() !== actorScope.storeId.toLowerCase()) {
+        throw new ForbiddenException('Payment scope does not match the authenticated session');
+      }
       // Use the same lock order as creation and shift closing.
       const [shift] = await manager.query('SELECT id,created_by,status FROM public.pos_shifts WHERE id=$1 FOR UPDATE', [initial.shift_id]);
       if (!shift) throw new NotFoundException('Shift not found');
@@ -147,7 +166,7 @@ export class StoreVendorPaymentEntity {
         if (patch[key] !== undefined && String(patch[key]).toLowerCase() !== String(current[key]).toLowerCase()) throw new BadRequestException(`${key} cannot be changed`);
       }
       if (softDelete) {
-        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,shift.created_by]);
+        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,deleted_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,shift.created_by]);
         return deleted;
       }
       const next = { ...current, ...patch };
@@ -195,10 +214,12 @@ export class StoreVendorPaymentEntity {
 
   static async prepareSchema(db: DataSource): Promise<void> {
     await db.query('CREATE SEQUENCE IF NOT EXISTS public.store_vendor_payments_code_seq START WITH 1 MAXVALUE 99999 NO CYCLE');
+    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
   }
 
   // createMissingTables creates columns from entities but does not create foreign keys.
   static async ensureConstraints(db: DataSource): Promise<void> {
+    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
     await db.transaction(async manager => {
       await manager.query("SELECT pg_advisory_xact_lock(hashtextextended('store_vendor_payments:schema', 0))");
       await manager.query('ALTER SEQUENCE public.store_vendor_payments_code_seq OWNED BY public.store_vendor_payments.code');

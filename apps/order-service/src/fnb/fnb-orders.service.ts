@@ -7,6 +7,7 @@ import {
   Inject,
   Injectable,
   InternalServerErrorException,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
   UnprocessableEntityException,
@@ -378,6 +379,7 @@ export class FnbOrdersService {
 
     const parentRows = await db.query(
       `SELECT sale.order_id::text AS order_id,
+              sale.order_number,
               sale.status AS parent_status,
               sale.created_at,
               COALESCE(NULLIF(sale.timezone, ''), 'UTC') AS timezone,
@@ -430,7 +432,7 @@ export class FnbOrdersService {
         const orderType = document.order_type;
         const tableId = orderType === 'dine_in' ? document.table_id ?? null : null;
         const data: Record<string, unknown> = {
-          order_id: String(row.order_id),
+          order_id: String(row.order_number ?? ''),
           order_type: orderType === 'dine_in' ? 'Dine In' : orderType === 'takeaway' ? 'Takeaways' : orderType === 'online' ? 'Online' : 'NA',
           table_id: tableId,
           table_name: tableId ? String(row.table_name ?? document.table_name ?? '-') : '-',
@@ -449,6 +451,59 @@ export class FnbOrdersService {
           completed,
           cancelled,
           data,
+        });
+      }
+    }
+
+    if (!normalizedOrderType || normalizedOrderType === 'online') {
+      const onlineRows = await db.query(
+        `SELECT sale.order_id::text AS order_id, sale.order_number, sale.client_order_id,
+                sale.status, sale.status_history, sale.request_payload,
+                COALESCE(NULLIF(sale.timezone, ''), 'UTC') AS timezone
+           FROM public.store_orders AS sale
+          WHERE sale.store_id = $1::uuid
+            AND (sale.orderout_order_payload IS NOT NULL
+                 OR lower(COALESCE(sale.request_payload->>'created_via', '')) IN ('orderout', 'online'))
+            AND lower(sale.status) IN ('completed', 'cancelled')
+            AND ($2::date IS NULL OR (sale.created_at AT TIME ZONE COALESCE(NULLIF(sale.timezone, ''), 'UTC'))::date >= $2::date)
+            AND ($3::date IS NULL OR (sale.created_at AT TIME ZONE COALESCE(NULLIF(sale.timezone, ''), 'UTC'))::date <= $3::date)
+            AND ($4::uuid IS NULL OR sale.order_id = $4::uuid)`,
+        [storeId, fromDate, toDate, orderId || null],
+      ) as Array<Record<string, unknown>>;
+      for (const row of onlineRows) {
+        const cancelled = String(row.status).toLowerCase() === 'cancelled';
+        if (completionFilter && cancelled) continue;
+        if (cancellationFilter && !cancelled) continue;
+        const history = Array.isArray(row.status_history) ? row.status_history as Array<Record<string, unknown>> : [];
+        const acceptedAt = [...history].reverse().find((event) =>
+          String(event.toStatus ?? event.to_status ?? '').toUpperCase() === 'IN_PREPARATION')?.createdAt;
+        const finishedAt = [...history].reverse().find((event) =>
+          String(event.toStatus ?? event.to_status ?? '').toUpperCase() === (cancelled ? 'CANCELLED' : 'COMPLETED'))?.createdAt;
+        const timezone = String(row.timezone ?? 'UTC');
+        const payload = jsonRecord(row.request_payload);
+        const storedMinutes = Number(payload.preparation_time_minutes);
+        const prepDuration = Number.isFinite(storedMinutes) && payload.preparation_time_minutes != null
+          ? storedMinutes : acceptedAt && finishedAt
+            ? elapsedWholeMinutes(String(acceptedAt), String(finishedAt), timezone) : null;
+        if (prepMinutes !== null && (cancelled || prepDuration === null || prepDuration > prepMinutes)) continue;
+        historyRows.push({
+          sortAt: finishedAt ? parseHistoryDate(String(finishedAt), timezone) || 0 : 0,
+          completed: !cancelled,
+          cancelled,
+          data: {
+            order_id: String(row.order_number ?? ''),
+            order_type: 'Online',
+            table_id: '',
+            table_name: '-',
+            kot_order_id: String(row.client_order_id ?? row.order_id),
+            kot_number: String(row.order_number ?? ''),
+            finished_time: finishedAt ? historyTime(String(finishedAt), timezone) : '',
+            prep_time: cancelled || prepDuration === null ? '' : `${Math.max(1, prepDuration)} Min`,
+            status: cancelled ? 'Cancelled' : 'Completed',
+            restaurant_id: storeId,
+            zone_id: '',
+            can_recall: false,
+          },
         });
       }
     }
@@ -562,7 +617,7 @@ export class FnbOrdersService {
             const coupon = entry as Record<string, unknown>;
             return [{ code: String(coupon.code ?? ''), value: Number(coupon.discount ?? coupon.value ?? 0) }];
           }),
-          created_via: displayCreatedVia(row.createdVia),
+          created_via: fnbListCreatedVia(row.orderType, row.createdVia),
           order_type: row.orderType,
           order_number: row.orderNumber,
           status: row.status,
@@ -585,7 +640,7 @@ export class FnbOrdersService {
               parent_order_id: row.orderId,
               client_order_id: order.id,
               order_id: row.orderId,
-              created_via: displayCreatedVia(row.createdVia),
+              created_via: fnbListCreatedVia(row.orderType, row.createdVia),
               order_type: row.orderType,
               table_name: row.tableName,
               zone_id: row.zoneId,
@@ -666,7 +721,7 @@ export class FnbOrdersService {
     let kot;
     try {
       kot = normalizeFnbKot(
-        { ...body, status: body.status ?? 'preparing' },
+        body,
         { kotNumber: 1, actor: body.captain_id },
       );
     } catch (error) {
@@ -876,6 +931,21 @@ export class FnbOrdersService {
     return buildPricedFnbKot({ lines, configuration, modifiersTaxable });
   }
 
+  async authorizeStatusStore(storeId: string, merchantId: string): Promise<void> {
+    if (!isPchUuid(storeId) || !isPchUuid(merchantId)) {
+      throw new ForbiddenException('Store is not authorized for the requested merchant');
+    }
+    const db = this.orders.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    const stores = await db.query(
+      `SELECT 1 FROM public.stores
+        WHERE id = $1::uuid AND merchant_id = $2::uuid
+          AND COALESCE(is_deleted, false) = false LIMIT 1`,
+      [storeId, merchantId],
+    );
+    if (!stores.length) throw new ForbiddenException('Store is not authorized for the requested merchant');
+  }
+
   async updateKotOrOnlineStatus(
     storeId: string,
     orderId: string,
@@ -888,13 +958,18 @@ export class FnbOrdersService {
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId)) {
       throw new BadRequestException('orderId must be a UUID');
     }
+    const orderoutRequested = String(body.created_via ?? '').trim().toLowerCase() === 'orderout';
     const online = await db.query(
       `SELECT 1 FROM public.store_orders
         WHERE order_id = $1::uuid AND store_id = $2::uuid
-          AND client_order_id = $3 AND orderout_order_payload IS NOT NULL
+          AND client_order_id = $3 AND (orderout_order_payload IS NOT NULL OR $4::boolean)
         LIMIT 1`,
-      [orderId, storeId, kotOrClientId],
+      [orderId, storeId, kotOrClientId, orderoutRequested],
     );
+    if (orderoutRequested && !online.length) {
+      Logger.warn(`OrderOut status lookup missed: phase=initial order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+      throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+    }
     if (online.length) {
       if (body.flag_type && body.flag_type !== 'update_kot_status' && body.flag_type !== 'update_kot_order_status') {
         throw new BadRequestException('flag_type must be update_kot_status');
@@ -907,9 +982,13 @@ export class FnbOrdersService {
         clientOrderId: kotOrClientId,
         storeId,
         status: body.status,
+        orderoutConfirmed: orderoutRequested,
         changedBy,
       });
-      if (!updated) throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      if (!updated) {
+        Logger.warn(`OrderOut status lookup missed: phase=update order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+        throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      }
       const action = body.status.trim().toLowerCase();
       const webhook = action === 'accepted' || action === 'accept' || action === 'accepeted' ? 'ACCEPTED'
         : action === 'rejected' || action === 'reject' || action === 'cancelled' ? 'REJECTED'
@@ -919,7 +998,7 @@ export class FnbOrdersService {
         `SELECT order_number, created_at, timezone, total, line_items, status_history
            FROM public.store_orders
           WHERE order_id = $1::uuid AND store_id = $2::uuid
-            AND client_order_id = $3 AND orderout_order_payload IS NOT NULL`,
+            AND client_order_id = $3`,
         [orderId, storeId, kotOrClientId],
       ) as Array<{
         order_number: string;
@@ -929,7 +1008,10 @@ export class FnbOrdersService {
         line_items: Record<string, unknown>[];
         status_history: unknown[];
       }>;
-      if (!saved) throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      if (!saved) {
+        Logger.warn(`OrderOut status lookup missed: phase=response order=${orderId} store=${storeId} client=${kotOrClientId}`, 'FnbOrdersService');
+        throw new NotFoundException(`Online order '${kotOrClientId}' was not found`);
+      }
       const clientIdNumber = Number(kotOrClientId);
       const responseId = Number.isSafeInteger(clientIdNumber) && String(clientIdNumber) === kotOrClientId
         ? clientIdNumber : kotOrClientId;
@@ -966,7 +1048,13 @@ export class FnbOrdersService {
         revision: Array.isArray(saved.status_history) ? saved.status_history.length : 0,
       };
     }
-    return this.updateKotStatus(storeId, orderId, kotOrClientId, body, true);
+    // Native KOT requests advance to the next status. OrderOut is handled above.
+    const action = body.status.trim().toLowerCase();
+    const nextStatus = action === 'accepted' || action === 'accepeted' ? 'preparing'
+      : action === 'preparing' ? 'ready'
+        : action === 'ready' ? 'served'
+          : action === 'rejected' ? 'cancelled' : body.status;
+    return this.updateKotStatus(storeId, orderId, kotOrClientId, { ...body, status: nextStatus }, true);
   }
 
   private async sendOrderOutStatusWebhook(storeId: string, orderId: string, clientOrderId: string, action: 'ACCEPTED' | 'REJECTED' | 'READY') {
@@ -974,7 +1062,7 @@ export class FnbOrdersService {
     if (!db) throw new ServiceUnavailableException('Order database is unavailable');
     await db.transaction(async (manager) => {
       const rows = await manager.query(
-        "SELECT request_payload FROM public.store_orders WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3 AND orderout_order_payload IS NOT NULL FOR UPDATE",
+        "SELECT request_payload FROM public.store_orders WHERE order_id = $1::uuid AND store_id = $2::uuid AND client_order_id = $3 FOR UPDATE",
         [orderId, storeId, clientOrderId],
       ) as Array<{ request_payload: Record<string, unknown> | null }>;
       if (!rows[0]) throw new NotFoundException('Online order was not found');
@@ -984,10 +1072,11 @@ export class FnbOrdersService {
       if (!key) throw new ServiceUnavailableException('ORDEROUT_API_KEY is not configured');
       const base = (process.env.ORDEROUT_API_BASE_URL || 'https://api.orderout.co').replace(/\/$/, '');
       const url = action === 'READY' ? base + '/api/channel/order/' + encodeURIComponent(clientOrderId) + '/mark-ready' : base + '/api/pos/order/status';
+      const method = action === 'READY' ? 'POST' : 'PUT';
       let response: Response;
       try {
         response = await fetch(url, {
-          method: action === 'READY' ? 'POST' : 'PUT',
+          method,
           headers: { accept: 'application/json', 'content-type': 'application/json', 'api-key': key },
           ...(action === 'READY' ? {} : { body: JSON.stringify({ order_id: clientOrderId, status: action }) }),
           signal: AbortSignal.timeout(20000),
@@ -1060,6 +1149,20 @@ export class FnbOrdersService {
     }
   }
 
+  async recallKot(storeId: string, orderId: string, kotId: string) {
+    const parent = await this.fnbOrders.findParent(storeId, orderId);
+    if (!parent) throw new NotFoundException(`F&B order '${orderId}' was not found`);
+    const key = kotId.trim().toLowerCase();
+    const kot = parent.document.kots.find((item) =>
+      String(item.kot_number) === kotId.trim() || item.kot_label.toLowerCase() === key || item.kot_id.toLowerCase() === key,
+    );
+    if (!kot) throw new NotFoundException(`KOT '${kotId}' was not found`);
+    if (kot.status !== 'served' && kot.status !== 'received') {
+      throw new ConflictException(`KOT '${kotId}' cannot be recalled from '${kot.status}'`);
+    }
+    return this.updateKotStatus(storeId, orderId, kotId, { status: 'received' }, true);
+  }
+
   async cancelKot(storeId: string, orderId: string, kotId: string, body: CancelFnbKotDto) {
     const allowed = new Set(['cancel_kot', 'update_kot_status', 'cancel_completed_order']);
     if (body.flag_type && !allowed.has(body.flag_type)) {
@@ -1093,10 +1196,30 @@ export class FnbOrdersService {
     if (body.order_id && body.order_id !== kotId) {
       throw new BadRequestException('order_id does not match the KOT in the URL');
     }
-    const itemIds = body.items
-      .map((item) => (item === null || item === undefined ? '' : String(item).trim()))
-      .filter((item) => item !== '');
-    if (!itemIds.length) throw new BadRequestException('items is required');
+    const itemUpdates = body.items.map((item) => {
+      if (typeof item === 'string' || typeof item === 'number') {
+        const id = String(item).trim();
+        if (!id) throw new BadRequestException('Each item must include an id');
+        return { id, served: true };
+      }
+      if (!item || typeof item !== 'object') throw new BadRequestException('Each item must include an id and served value');
+      const entry = item as Record<string, unknown>;
+      const id = String(entry.product_id ?? entry.id ?? entry.line_item_id ?? '').trim();
+      if (entry.type != null && String(entry.type).toLowerCase() !== 'served') {
+        throw new BadRequestException('Item type must be served');
+      }
+      const value = entry.served ?? entry.value;
+      const normalized = typeof value === 'string' ? value.trim().toLowerCase() : value;
+      if (!id || ![true, false, 'yes', 'no', 'true', 'false'].includes(normalized as never)) {
+        throw new BadRequestException('Each item must include an id and a boolean or yes/no served value');
+      }
+      return { id, served: normalized === true || normalized === 'yes' || normalized === 'true' };
+    });
+    if (!itemUpdates.length) throw new BadRequestException('items is required');
+    if (new Set(itemUpdates.map((item) => item.id.toLowerCase())).size !== itemUpdates.length) {
+      throw new BadRequestException('Duplicate item ids are not allowed');
+    }
+    const itemIds = itemUpdates.map((item) => item.id);
 
     try {
       const current = await this.fnbOrders.findParent(storeId, orderId);
@@ -1110,6 +1233,7 @@ export class FnbOrdersService {
         orderId,
         kotId,
         itemIds,
+        itemUpdates,
         actor: body.captain_id,
       });
       if (!updated) throw new NotFoundException(`F&B order '${orderId}' was not found`);
@@ -1148,7 +1272,9 @@ export class FnbOrdersService {
       throw new BadRequestException('order_id does not match the KOT in the URL');
     }
     const itemIds = body.items
-      .map((item) => (item === null || item === undefined ? '' : String(item).trim()))
+      .map((item) => item && typeof item === 'object'
+        ? String((item as Record<string, unknown>).product_id ?? (item as Record<string, unknown>).id ?? '').trim()
+        : (item === null || item === undefined ? '' : String(item).trim()))
       .filter((item) => item !== '');
     if (!itemIds.length) throw new BadRequestException('items is required');
 
@@ -1754,7 +1880,7 @@ export class FnbOrdersService {
       }
 
       const parents = await this.fnbOrders.listKitchenDocuments({ storeId, orderType, zoneId, date });
-      const queue = new Set(['pending', 'preparing', 'ready', 'recalled']);
+      const queue = new Set(['received', 'pending', 'preparing', 'ready', 'recalled']);
       const rows = [];
       for (const parent of parents) {
         for (const kot of parent.document.kots) {
@@ -2063,8 +2189,16 @@ function currentProductPrice(product: Record<string, unknown>, variationId: stri
   return sale;
 }
 
+function fnbListCreatedVia(orderType: string, createdVia: string | null | undefined): string {
+  if (createdVia === 'orderout' || orderType === 'online') return 'online';
+  if (orderType === 'takeaway') return 'takeaway';
+  if (orderType === 'dine_in') return 'rest-api';
+  return displayCreatedVia(createdVia);
+}
+
 function displayKotStatus(status: FnbKot['status']): string {
   const labels: Record<FnbKot['status'], string> = {
+    received: 'Received',
     pending: 'Pending',
     preparing: 'Preparing',
     ready: 'Ready',
@@ -2094,7 +2228,7 @@ function toFlutterKot(orderId: string, guestCount: number | null, captainFallbac
       const productId = Number(line.product_id);
       const variationId = line.variation_id == null ? null : Number(line.variation_id);
       return {
-        id: line.item_id,
+        id: line.item_id || line.variation_id || line.product_id,
         product_id: Number.isFinite(productId) ? productId : line.product_id,
         variation_id: line.variation_id == null ? null : (Number.isFinite(variationId) ? variationId : line.variation_id),
         name: line.name,

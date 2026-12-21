@@ -111,6 +111,7 @@ function harness(options: {
         throw new Error(`Unexpected SQL: ${sql}`);
       },
     }),
+    recordPaidDiscountUsage: async () => {},
     updateOrderStatus: async (...args: unknown[]) => {
       if (options.statusError) throw options.statusError;
       statusUpdates.push(args);

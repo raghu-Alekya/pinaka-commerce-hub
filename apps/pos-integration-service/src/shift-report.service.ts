@@ -54,6 +54,13 @@ type QueryError = { code?: string; driverError?: { code?: string } };
 export class ShiftReportService {
   constructor(@Inject(PosRepository) private readonly shifts: PosRepository) {}
 
+  async getEmployeeName(employeeId: string | null | undefined): Promise<string | null> {
+    const id = String(employeeId || '').trim();
+    if (!id) return null;
+    const employee = await this.loadEmployee(this.shifts.requireDataSource(), id);
+    return this.employeeName(employee) || null;
+  }
+
   async getCurrentShift(merchantId: string, storeId: string) {
     const db = this.shifts.requireDataSource();
     const [selected]: Array<{
@@ -119,25 +126,32 @@ export class ShiftReportService {
 
   /**
    * Read-only close check. Uses the same till as get-shift and does not write.
-   * Over/short = counted cash - that till.
+   * Over/short compares all counted cash with the drawer till plus safe cash.
    */
   async previewClose(shiftId: string, actualClosingCash: number): Promise<{
     shiftId: string;
     actualClosingCash: number;
     expectedTillAmount: number;
+    expectedClosingCash: number;
     overShort: number;
     payoutTotal: number;
+    tubeTotalAmount: number;
   }> {
     const actual = roundMoney(Number(actualClosingCash));
     if (!Number.isFinite(actual)) throw new BadRequestException('closing_cash_actual must be a number');
-    const { shift, report, tillAmount } = await this.assembleShiftReport(shiftId);
+    const { shift, report, tillAmount, meta } = await this.assembleShiftReport(shiftId);
     const expectedTillAmount = roundMoney(tillAmount);
+    const openingSafeCash = roundMoney(this.metaNumber(meta, 'opening_safe_cash'));
+    const expectedClosingCash = roundMoney(expectedTillAmount + openingSafeCash);
+    const tubeTotalAmount = roundMoney(this.metaNumber(meta, 'tube_total_amount'));
     return {
       shiftId: shift.id,
       actualClosingCash: actual,
       expectedTillAmount,
-      overShort: roundMoney(actual - expectedTillAmount),
+      expectedClosingCash,
+      overShort: roundMoney(actual + tubeTotalAmount - expectedClosingCash),
       payoutTotal: roundMoney(Number(report.payout_total) || 0),
+      tubeTotalAmount,
     };
   }
 
@@ -260,7 +274,163 @@ export class ShiftReportService {
       cashbackSettings: settings,
       drawerTransactions,
     });
+    report.tube_total_amount = roundMoney(this.metaNumber(meta, 'tube_total_amount'));
+    const recordedVoids = await this.getShiftVoidItems(db, shift.id, shift.store_id);
+    const cancelledOrders = await this.getShiftCancelledOrders(db, shift.id);
+    const cancelledOrderKeys = new Set(cancelledOrders.map(order => String(order.order_id ?? order.client_order_id ?? '')));
+    for (const order of orders) {
+      const status = String(order.status ?? '').trim().toLowerCase().replace(/^wc-/, '');
+      const key = String(order.order_id ?? order.client_order_id ?? '');
+      if (['cancelled', 'canceled'].includes(status) && key && !cancelledOrderKeys.has(key)) {
+        cancelledOrders.push(order as unknown as Record<string, unknown>);
+        cancelledOrderKeys.add(key);
+      }
+    }
+    report.cancelled_orders = cancelledOrders;
+    report.cancelled_orders_count = cancelledOrders.length;
+    if (recordedVoids.length) {
+      const inlineVoids = Array.isArray(report.void_items) ? report.void_items as Array<Record<string, unknown>> : [];
+      const combined = [...inlineVoids];
+      const keys = new Set(inlineVoids.map((item) => `${item.order_id}|${item.item_id}|${item.quantity}`));
+      for (const item of recordedVoids) {
+        const key = `${item.order_id}|${item.item_id}|${item.quantity}`;
+        if (!keys.has(key)) combined.push(item);
+        keys.add(key);
+      }
+      report.void_items = combined;
+      report.void_items_count = combined.length;
+    }
     return { db, shift, report, meta, tillAmount, orders, payments };
+  }
+
+  private async getShiftVoidItems(db: DataSource, shiftId: string, storeId: string): Promise<Array<Record<string, unknown>>> {
+    const rows = await this.rows<{
+      id: string; client_order_id: string; item_id: string; item_qty: string | number;
+      event_timestamp: Date | string | null; product_name: string | null;
+    }>(db, `
+      SELECT event.id::text AS id, event.client_order_id, event.item_id,
+             event.item_qty::text AS item_qty, event.event_timestamp,
+             COALESCE(product.name, '') AS product_name
+        FROM public.pos_void_items_events event
+        LEFT JOIN LATERAL (
+          SELECT matched.name
+            FROM (
+              SELECT CASE
+                       WHEN lower(COALESCE(variant.name, variant.payload->>'name', '')) LIKE lower(parent.name) || ' - %'
+                         OR lower(COALESCE(variant.name, variant.payload->>'name', '')) LIKE lower(parent.name) || ' %'
+                       THEN COALESCE(NULLIF(variant.payload->>'name', ''), variant.name)
+                       ELSE concat_ws(' - ', parent.name, COALESCE(NULLIF(variant.payload->>'name', ''), variant.name))
+                     END AS name, 0 AS priority
+                FROM public.store_product_items variant
+                JOIN public.store_product_items parent
+                  ON parent.store_id = variant.store_id
+                 AND lower(parent.id::text) = lower(variant.payload->>'parent_id')
+               WHERE variant.store_id::text = event.store_id::text
+                 AND lower(COALESCE(variant.product_type, variant.payload->>'type', '')) = 'variation'
+                 AND (lower(variant.id::text) = lower(event.item_id)
+                   OR lower(variant.sku) = lower(event.item_id)
+                   OR lower(variant.payload->>'id') = lower(event.item_id))
+              UNION ALL
+              SELECT CASE
+                       WHEN lower(COALESCE(item.product_type, item.payload->>'type', '')) = 'variable'
+                         AND jsonb_typeof(item.payload->'variations') = 'array'
+                       THEN concat_ws(' - ', item.name, COALESCE(variation->>'name', variation->>'variant_name', variation->>'variantName'))
+                       ELSE item.name
+                     END AS name, 1 AS priority
+                FROM public.store_product_items item
+                LEFT JOIN LATERAL jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(item.payload->'variations') = 'array' THEN item.payload->'variations' ELSE '[]'::jsonb END
+                ) variation ON (lower(variation->>'id') = lower(event.item_id)
+                              OR lower(variation->>'sku') = lower(event.item_id)
+                              OR lower(variation->>'variation_id') = lower(event.item_id))
+               WHERE item.store_id::text = event.store_id::text
+                 AND (lower(item.id::text) = lower(event.item_id)
+                   OR lower(item.sku) = lower(event.item_id)
+                   OR lower(item.payload->>'id') = lower(event.item_id)
+                   OR variation IS NOT NULL)
+            ) matched
+           WHERE NULLIF(matched.name, '') IS NOT NULL
+           ORDER BY matched.priority LIMIT 1
+        ) product ON true
+       WHERE event.store_id::text = $1 AND lower(event.shift_id) = lower($2)
+       ORDER BY event.event_timestamp ASC, event.created_at ASC, event.id ASC
+    `, [storeId, shiftId]);
+    return rows.map((row) => ({
+      void_id: row.id,
+      title: row.product_name ?? '',
+      order_id: row.client_order_id,
+      item_id: row.item_id,
+      quantity: String(row.item_qty ?? ''),
+      product_name: row.product_name ?? '',
+      shift_id: shiftId,
+      timestamp: formatTimestamp(row.event_timestamp),
+      date: formatTimestamp(row.event_timestamp),
+    }));
+  }
+
+  private async getShiftCancelledOrders(db: DataSource, shiftId: string): Promise<Array<Record<string, unknown>>> {
+    return this.rows<Record<string, unknown>>(db, `
+      SELECT order_row.order_id::text AS order_id,
+             order_row.client_order_id,
+             COALESCE(to_jsonb(order_row)->>'status', to_jsonb(order_row)->>'order_status',
+                      to_jsonb(order_row)->'orderout_order_payload'->>'status',
+                      to_jsonb(order_row)->'request_payload'->>'status') AS status,
+             order_row.total::float8 AS total,
+             order_row.customer_name,
+             order_row.payment_method_title,
+             order_row.line_items,
+             order_row.fee_lines,
+             order_row.created_at
+        FROM public.store_orders order_row
+        JOIN public.pos_shifts shift ON shift.id::text = $1
+        LEFT JOIN LATERAL (
+          SELECT COALESCE(
+                   NULLIF(CASE WHEN lower(meta.meta_name) IN ('shift_number', 'shiftnumber') THEN meta.meta_value #>> '{}' END, ''),
+                   meta.meta_value->>'shift_num',
+                   meta.meta_value->>'shiftNumber',
+                   meta.meta_value->>'shift_number'
+                 ) AS shift_number
+            FROM public.pos_shift_meta meta
+           WHERE meta.shift_id = shift.id
+             AND lower(meta.meta_name) IN ('shift_number', 'shiftnumber', 'shift_timing')
+             AND meta.status = 'ACTIVE'
+           ORDER BY CASE WHEN lower(meta.meta_name) = 'shift_timing' THEN 1 ELSE 0 END, meta.meta_name
+           LIMIT 1
+        ) legacy_shift ON true
+       WHERE (
+           order_row.shift_id::text = $1
+           OR order_row.local_shift_id::text = $1
+           OR order_row.shift_id::text = COALESCE(legacy_shift.shift_number, to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+           OR order_row.local_shift_id::text = COALESCE(legacy_shift.shift_number, to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+           OR EXISTS (
+             SELECT 1
+               FROM public.store_orders_meta order_meta
+              WHERE order_meta.order_id = order_row.order_id
+                AND lower(order_meta.meta_key) IN ('shift_id', 'local_shift_id', '_pos_shift_id')
+                AND order_meta.meta_value #>> '{}' IN (
+                  $1, COALESCE(legacy_shift.shift_number, to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+                )
+           )
+           OR EXISTS (
+             SELECT 1
+               FROM jsonb_array_elements(
+                 CASE WHEN jsonb_typeof(to_jsonb(order_row)->'meta_data') = 'array'
+                      THEN to_jsonb(order_row)->'meta_data' ELSE '[]'::jsonb END
+               ) AS order_meta(value)
+              WHERE order_meta.value->>'key' IN ('shift_id', 'local_shift_id', '_pos_shift_id')
+                AND order_meta.value->>'value' IN (
+                  $1, COALESCE(legacy_shift.shift_number, to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+                )
+           )
+         )
+         AND (
+           lower(replace(COALESCE(to_jsonb(order_row)->>'status', ''), 'wc-', '')) IN ('cancelled', 'canceled')
+           OR lower(replace(COALESCE(to_jsonb(order_row)->>'order_status', ''), 'wc-', '')) IN ('cancelled', 'canceled')
+           OR lower(replace(COALESCE(to_jsonb(order_row)->'orderout_order_payload'->>'status', ''), 'wc-', '')) IN ('cancelled', 'canceled')
+           OR lower(replace(COALESCE(to_jsonb(order_row)->'request_payload'->>'status', ''), 'wc-', '')) IN ('cancelled', 'canceled')
+         )
+       ORDER BY order_row.created_at ASC, order_row.order_id ASC
+    `, [shiftId]);
   }
 
   private async loadShift(db: DataSource, shiftId: string): Promise<ShiftRow | null> {
@@ -292,6 +462,66 @@ export class ShiftReportService {
              customer_name, payment_method_title, line_items, fee_lines, created_at
         FROM public.store_orders
        WHERE shift_id = $1 OR local_shift_id = $1
+          OR shift_id = (
+            SELECT COALESCE(NULLIF(CASE WHEN lower(meta.meta_name) IN ('shift_number', 'shiftnumber') THEN meta.meta_value #>> '{}' END, ''), meta.meta_value->>'shift_num', meta.meta_value->>'shiftNumber', meta.meta_value->>'shift_number', to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+              FROM public.pos_shifts shift
+              LEFT JOIN public.pos_shift_meta meta
+                ON meta.shift_id = shift.id
+               AND lower(meta.meta_name) IN ('shift_number', 'shiftnumber', 'shift_timing')
+               AND meta.status = 'ACTIVE'
+             WHERE shift.id::text = $1
+             ORDER BY CASE WHEN lower(meta.meta_name) = 'shift_timing' THEN 1 ELSE 0 END, meta.meta_name
+             LIMIT 1
+          )
+          OR local_shift_id = (
+            SELECT COALESCE(NULLIF(CASE WHEN lower(meta.meta_name) IN ('shift_number', 'shiftnumber') THEN meta.meta_value #>> '{}' END, ''), meta.meta_value->>'shift_num', meta.meta_value->>'shiftNumber', meta.meta_value->>'shift_number', to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+              FROM public.pos_shifts shift
+              LEFT JOIN public.pos_shift_meta meta
+                ON meta.shift_id = shift.id
+               AND lower(meta.meta_name) IN ('shift_number', 'shiftnumber', 'shift_timing')
+               AND meta.status = 'ACTIVE'
+             WHERE shift.id::text = $1
+             ORDER BY CASE WHEN lower(meta.meta_name) = 'shift_timing' THEN 1 ELSE 0 END, meta.meta_name
+             LIMIT 1
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM public.store_orders_meta order_meta
+             WHERE order_meta.order_id = store_orders.order_id
+               AND lower(order_meta.meta_key) IN ('shift_id', 'local_shift_id', '_pos_shift_id')
+               AND order_meta.meta_value #>> '{}' IN (
+                 $1,
+                 (SELECT COALESCE(NULLIF(CASE WHEN lower(meta.meta_name) IN ('shift_number', 'shiftnumber') THEN meta.meta_value #>> '{}' END, ''), meta.meta_value->>'shift_num', meta.meta_value->>'shiftNumber', meta.meta_value->>'shift_number', to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+                    FROM public.pos_shifts shift
+                    LEFT JOIN public.pos_shift_meta meta
+                      ON meta.shift_id = shift.id
+                     AND lower(meta.meta_name) IN ('shift_number', 'shiftnumber', 'shift_timing')
+                     AND meta.status = 'ACTIVE'
+                   WHERE shift.id::text = $1
+                   ORDER BY CASE WHEN lower(meta.meta_name) = 'shift_timing' THEN 1 ELSE 0 END, meta.meta_name
+                   LIMIT 1)
+               )
+          )
+          OR EXISTS (
+            SELECT 1
+              FROM jsonb_array_elements(
+                CASE WHEN jsonb_typeof(to_jsonb(store_orders)->'meta_data') = 'array'
+                     THEN to_jsonb(store_orders)->'meta_data' ELSE '[]'::jsonb END
+              ) AS order_meta(value)
+             WHERE order_meta.value->>'key' IN ('shift_id', 'local_shift_id', '_pos_shift_id')
+               AND order_meta.value->>'value' IN (
+                 $1,
+                 (SELECT COALESCE(NULLIF(CASE WHEN lower(meta.meta_name) IN ('shift_number', 'shiftnumber') THEN meta.meta_value #>> '{}' END, ''), meta.meta_value->>'shift_num', meta.meta_value->>'shiftNumber', meta.meta_value->>'shift_number', to_jsonb(shift)->>'shift_number', to_jsonb(shift)->>'shiftNumber')
+                    FROM public.pos_shifts shift
+                    LEFT JOIN public.pos_shift_meta meta
+                      ON meta.shift_id = shift.id
+                     AND lower(meta.meta_name) IN ('shift_number', 'shiftnumber', 'shift_timing')
+                     AND meta.status = 'ACTIVE'
+                   WHERE shift.id::text = $1
+                   ORDER BY CASE WHEN lower(meta.meta_name) = 'shift_timing' THEN 1 ELSE 0 END, meta.meta_name
+                   LIMIT 1)
+               )
+          )
        ORDER BY created_at ASC, order_id ASC
     `, [shiftId]);
     return rows.map((row) => ({ ...row, refunded: 0, total: Number(row.total || 0), fee_lines: row.fee_lines ?? [] }));
@@ -497,12 +727,22 @@ export class ShiftReportService {
 
   private async saveTillAmount(db: DataSource, shiftId: string, tillAmount: number): Promise<void> {
     const rounded = Math.round((tillAmount + Number.EPSILON) * 100) / 100;
-    await this.rows(db, `
-      INSERT INTO public.pos_shift_meta (id, shift_id, meta_name, meta_value, status)
-      VALUES ($1, $2, 'shift_post_till_amount_value', to_jsonb($3::numeric), 'ACTIVE')
-      ON CONFLICT (shift_id, meta_name) DO UPDATE
-        SET meta_value = EXCLUDED.meta_value, status = 'ACTIVE'
-    `, [randomUUID(), shiftId, rounded]);
+    await db.transaction(async (manager) => {
+      // Some deployed databases have duplicate shift meta rows and therefore
+      // lack the unique index required by ON CONFLICT (shift_id, meta_name).
+      await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [shiftId]);
+      const updated: Array<{ id: string }> = await manager.query(`
+        UPDATE public.pos_shift_meta
+           SET meta_value = to_jsonb($2::numeric), status = 'ACTIVE'
+         WHERE shift_id = $1 AND meta_name = 'shift_post_till_amount_value'
+         RETURNING id
+      `, [shiftId, rounded]);
+      if (updated.length) return;
+      await manager.query(`
+        INSERT INTO public.pos_shift_meta (id, shift_id, meta_name, meta_value, status)
+        VALUES ($1, $2, 'shift_post_till_amount_value', to_jsonb($3::numeric), 'ACTIVE')
+      `, [randomUUID(), shiftId, rounded]);
+    });
   }
 
   private async columnExists(db: DataSource, table: string, column: string): Promise<boolean> {

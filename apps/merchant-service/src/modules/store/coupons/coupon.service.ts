@@ -16,6 +16,10 @@ export class CouponService implements OnModuleInit {
       this.dataSource = new DataSource({ ...postgresConnectionOptions([StoreCouponEntity]), synchronize: true });
       await this.dataSource.initialize();
       await this.dataSource.query(`ALTER TABLE public.store_coupons ADD COLUMN IF NOT EXISTS coupon_metadata jsonb`);
+      await this.dataSource.query(`ALTER TABLE public.store_coupons
+        ADD COLUMN IF NOT EXISTS created_by uuid,
+        ADD COLUMN IF NOT EXISTS updated_by uuid,
+        ADD COLUMN IF NOT EXISTS deleted_by uuid`);
       await this.dataSource.query(`
         DO $$ DECLARE constraint_kind "char"; BEGIN
           SELECT c.contype INTO constraint_kind FROM pg_constraint c
@@ -31,18 +35,19 @@ export class CouponService implements OnModuleInit {
     }
   }
 
-  async create(input: CouponInputDto) {
+  async create(input: CouponInputDto, actorId?: string) {
     const repo = this.repository();
     await this.validateOwner(input.merchantId, input.storeId);
     await this.validateReferences(input.storeId, input);
     await this.assertCodeAvailable(input.storeId, input.code);
     const coupon = repo.create({
       ...this.fromInput(input),
+      createdBy: actorId ?? null,
     });
     return repo.save(coupon);
   }
 
-  async update(id: string, input: CouponInputDto) {
+  async update(id: string, input: CouponInputDto, actorId?: string) {
     const coupon = await this.get(id);
     if (coupon.merchantId !== input.merchantId || coupon.storeId !== input.storeId) {
       throw new BadRequestException('A coupon cannot be moved to another merchant or store');
@@ -56,6 +61,7 @@ export class CouponService implements OnModuleInit {
     };
     Object.assign(coupon, this.fromInput(localInput), {
       deletedAt: null,
+      updatedBy: actorId ?? coupon.updatedBy ?? null,
     });
     return this.repository().save(coupon);
   }
@@ -76,12 +82,41 @@ export class CouponService implements OnModuleInit {
     if (!includeDeleted) qb.andWhere('coupon.deleted_at IS NULL');
     const [coupons, total] = await qb.orderBy('coupon.updated_at', 'DESC')
       .skip((page - 1) * perPage).take(perPage).getManyAndCount();
+    const employeeIds = [...new Set(coupons.flatMap(coupon => [coupon.createdBy, coupon.updatedBy, coupon.deletedBy]).filter((id): id is string => !!id))];
+    const employeeNames = new Map<string, string>();
+    if (employeeIds.length) {
+      const employees: Array<{ id: string; user_id: string | null; name: string }> = await this.repository().manager.query(
+        `SELECT id::text AS id, user_id::text AS user_id, trim(concat_ws(' ', first_name, last_name)) AS name
+           FROM public.employees WHERE id::text = ANY($1::text[]) OR user_id::text = ANY($1::text[])`, [employeeIds]);
+      for (const employee of employees) {
+        employeeNames.set(employee.id, employee.name || '');
+        if (employee.user_id) employeeNames.set(employee.user_id, employee.name || '');
+      }
+    }
+    for (const coupon of coupons) {
+      (coupon as any).createdByName = coupon.createdBy ? employeeNames.get(coupon.createdBy) ?? null : null;
+      (coupon as any).updatedByName = coupon.updatedBy ? employeeNames.get(coupon.updatedBy) ?? null : null;
+      (coupon as any).deletedByName = coupon.deletedBy ? employeeNames.get(coupon.deletedBy) ?? null : null;
+    }
     return { coupons, total, page, perPage };
   }
 
-  async remove(id: string) {
+  async merchantIdForStore(storeId: string): Promise<string> {
+    const rows: Array<{ merchant_id: string }> = await this.repository().manager.query(
+      `SELECT merchant_id::text AS merchant_id
+         FROM public.stores
+        WHERE id = $1::uuid AND COALESCE(is_deleted, false) = false
+        LIMIT 1`,
+      [storeId],
+    );
+    if (!rows[0]) throw new NotFoundException(`Store '${storeId}' was not found`);
+    return rows[0].merchant_id;
+  }
+
+  async remove(id: string, actorId?: string) {
     const coupon = await this.get(id);
     coupon.deletedAt ||= new Date();
+    coupon.deletedBy = actorId ?? coupon.deletedBy ?? null;
     return this.repository().save(coupon);
   }
 

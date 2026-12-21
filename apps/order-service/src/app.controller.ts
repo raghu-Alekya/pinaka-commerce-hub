@@ -377,9 +377,17 @@ export class AppController {
     @Headers('x-store-id') storeHeader?: string,
     @Query('storeId') storeId?: string,
     @Query('store_id') storeIdSnake?: string,
+    @Headers('authorization') authorization?: string,
   ) {
+    const session = verifyAccessToken(extractBearerToken(authorization));
     if (typeof body?.enabled !== 'boolean') throw new BadRequestException('enabled must be true or false');
-    return this.websiteSync.updateEnabled(this.storeId(storeHeader || storeId || storeIdSnake), body.enabled);
+    const requestedStoreId = this.storeId(storeHeader || storeId || storeIdSnake);
+    const tokenStoreId = String(session.storeId || '').trim();
+    if (!tokenStoreId) throw new UnauthorizedException('Bearer token must include a storeId claim');
+    if (tokenStoreId.toLowerCase() !== requestedStoreId.toLowerCase()) {
+      throw new ForbiddenException('Bearer token is not authorized for the requested store');
+    }
+    return this.websiteSync.updateEnabled(requestedStoreId, body.enabled);
   }
 
   private storeId(value?: string): string {
@@ -620,7 +628,7 @@ export class AppController {
       ).trim() || undefined,
       shiftId: String(body?.shift_id ?? body?.shiftId ?? metaValue('shift_id') ?? '').trim() || undefined,
       localShiftId: String(body?.local_shift_id ?? body?.localShiftId ?? metaValue('local_shift_id') ?? ''),
-      clientOrderId: String(metaValue('_pos_client_order_id') ?? body?.clientOrderId ?? ''),
+      clientOrderId: String(metaValue('_pos_client_order_id') || body?.clientOrderId || '').trim(),
       offline: Boolean(body?.offline ?? metaValue('offline') ?? metaValue('is_offline')),
       metadata,
       requestPayload,
