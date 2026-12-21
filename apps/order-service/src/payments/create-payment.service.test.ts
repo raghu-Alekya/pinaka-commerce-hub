@@ -76,6 +76,7 @@ function harness(options: {
   kickback?: GatewayOutcome;
   payroc?: GatewayOutcome;
   statusError?: Error;
+  fnb?: boolean;
 } = {}) {
   const queries: string[] = [];
   const lookupParams: unknown[][] = [];
@@ -87,6 +88,7 @@ function harness(options: {
     database: () => ({
       query: async (sql: string, params: unknown[] = []) => {
         queries.push(sql);
+        if (sql.includes("meta_key = 'order_vertical'")) return options.fnb ? [{ found: 1 }] : [];
         if (sql.includes("meta_key = 'new_netpay_amt'")) return [{ meta_value: options.netpay ?? null }];
         if (sql.includes('card_payment_settings')) {
           return options.config === undefined ? [] : [{ configuration_value: options.config }];
@@ -339,6 +341,33 @@ test('the same gateway transaction is not stored twice', async () => {
   assert.equal(result.payment_id, 'existing-payment');
   assert.equal(result.total_paid, 200);
   assert.equal(inserts.length, 0);
+});
+
+test('an F&B partial payment keeps the check processing', async () => {
+  const { service, updates, statusUpdates } = harness({ fnb: true });
+  const result = await service.create(cardBody(50, 'Cash'), context);
+  assert.equal(result.success, true);
+  if (!result.success) return;
+  assert.equal(result.order_total, 200);
+  assert.equal(result.total_paid, 50);
+  assert.equal(result.remaining_amount, 150);
+  assert.equal(result.order_status, 'processing');
+  assert.equal(updates.length, 0);
+  assert.equal(statusUpdates.length, 0);
+});
+
+test('an F&B full payment marks the check paid and leaves it processing', async () => {
+  const { service, updates, statusUpdates } = harness({ fnb: true });
+  const result = await service.create(cardBody(200, 'Cash'), context);
+  assert.equal(result.success, true);
+  if (!result.success) return;
+  assert.equal(result.remaining_amount, 0);
+  assert.equal(result.order_status, 'processing');
+  assert.equal(statusUpdates.length, 0);
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].includes("payment_status = 'PAID'"), true);
+  assert.equal(updates[0].includes("status = 'pending'"), false);
+  assert.equal(updates[0].includes('COMPLETED'), false);
 });
 
 test('cash skips the card gateway and still records the payment', async () => {
