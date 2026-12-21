@@ -362,10 +362,16 @@ export class FnbOrderRepository {
       const limit = Math.min(100, Math.max(1, query.limit ?? 50));
       const offset = (page - 1) * limit;
       const createdVia = "lower(COALESCE(NULLIF(sale.request_payload->>'created_via', ''), NULLIF(doc.meta_value->>'created_via', ''), NULLIF((SELECT entry->>'value' FROM jsonb_array_elements(COALESCE(sale.meta_data, '[]'::jsonb)) AS entry WHERE entry->>'key' IN ('order_created_via', 'created_via') LIMIT 1), ''), 'rest-api'))";
+      const listStatus = `CASE WHEN doc.meta_value->>'order_type' IN ('dine_in', 'takeaway')
+        AND sale.status = 'processing' AND sale.payment_status = 'PAID'
+        THEN 'completed' ELSE sale.status END`;
+      const listOrderStatus = `CASE WHEN doc.meta_value->>'order_type' IN ('dine_in', 'takeaway')
+        AND sale.status = 'processing' AND sale.payment_status = 'PAID'
+        THEN 'COMPLETED' ELSE sale.order_status END`;
       const filters = [query.storeId, query.status ?? null, query.orderType ?? null, query.tableId ?? null, query.date ?? null];
       const where = `
         WHERE sale.store_id = $1::uuid
-          AND ($2::text IS NULL OR sale.status = $2)
+          AND ($2::text IS NULL OR ${listStatus} = $2)
           AND ($3::text IS NULL OR COALESCE(doc.meta_value->>'order_type', CASE WHEN ${createdVia} IN ('orderout', 'online') THEN 'online' END) = $3)
           AND ($4::text IS NULL OR doc.meta_value->>'table_id' = $4)
           AND ($5::date IS NULL OR (sale.created_at AT TIME ZONE sale.timezone)::date = $5::date)
@@ -389,8 +395,8 @@ export class FnbOrderRepository {
                 sale.order_number,
                 doc.meta_value AS document,
                 ${createdVia} AS created_via,
-                sale.status,
-                sale.order_status,
+                ${listStatus} AS status,
+                ${listOrderStatus} AS order_status,
                 sale.payment_status,
                 sale.total::text AS total,
                 sale.created_at,
@@ -557,7 +563,7 @@ export class FnbOrderRepository {
     async applyParentAdjustment(input: {
       storeId: string;
       orderId: string;
-      expectedRevision: number;
+      expectedRevision?: number;
       actor?: string | null;
       change: (document: FnbOrderDocument, gross: number) => void | Promise<void>;
     }): Promise<FnbParentRecord | null> {
@@ -600,7 +606,7 @@ export class FnbOrderRepository {
         );
         if (!meta.length) return null;
         const document = meta[0].document as FnbOrderDocument;
-        if (document.revisions.length !== input.expectedRevision) {
+        if (input.expectedRevision != null && document.revisions.length !== input.expectedRevision) {
           throw new ConflictException(`F&B order revision is ${document.revisions.length}`);
         }
 

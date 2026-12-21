@@ -1,3 +1,4 @@
+import { shiftCloseVariance } from './shift.types';
 import { StoreVendorPaymentEntity } from '../../merchant-service/src/entities/store-vendor-payment.entity';
 import { Inject, Controller, Get, Post, Put, Delete, Body, Param, Query, Headers, NotFoundException, BadRequestException, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { PosRepository } from './pos.repository';
@@ -275,11 +276,15 @@ export class AppController {
         const preview = await this.shiftReport.previewClose(write.shiftId, Number(write.master.closing_balance));
         const submittedTube = write.meta.find((row) => row.meta_name === 'tube_total_amount');
         const tubeTotalAmount = submittedTube ? Number(submittedTube.meta_value) : preview.tubeTotalAmount;
+        const submittedSafe = write.meta.find((row) => row.meta_name === 'opening_safe_cash');
+        const safeCash = submittedSafe ? Number(submittedSafe.meta_value) : existing.opening_safe_cash;
         const declared = write.master.declared_cash;
-        write.master.over_short = Math.round((Number(write.master.closing_balance) + tubeTotalAmount - preview.expectedClosingCash) * 100) / 100;
+        write.master.over_short = shiftCloseVariance(
+          Number(write.master.closing_balance), existing.expected_cash_in_drawer, safeCash, tubeTotalAmount,
+        );
         write.master.discrepancy = declared == null
           ? write.master.over_short
-          : Math.round((Number(declared) + tubeTotalAmount - preview.expectedClosingCash) * 100) / 100;
+          : shiftCloseVariance(Number(declared), existing.expected_cash_in_drawer, safeCash, tubeTotalAmount);
         for (const field of ['over_short', 'discrepancy']) {
           if (!write.fields.includes(field)) write.fields.push(field);
         }

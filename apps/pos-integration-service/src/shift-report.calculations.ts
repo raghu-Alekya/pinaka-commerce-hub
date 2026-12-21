@@ -534,7 +534,7 @@ function safeDropReducesTill(drop: SafeDropRow, openedAt: Date | string | null |
 /**
  * Sales and drawer totals for one shift.
  *
- * total_sale_amount = net cash tender + net card tender + cashback fee - payout
+ * total_sale_amount = net cash tender + net card tender + cashback fee + recovered merchandise payouts + payout amount
  * net tender        = captured amount - refund on that tender - change (cash only)
  *
  * till_amount = opening balance
@@ -617,8 +617,10 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
   const cashNet = cashIn - cashRefund;
   const cardNet = cardIn - cardRefund;
   const payoutAmount = recognizedOrderPayout + missingPayout + paidOut + payoutTransactions;
-  const totalSaleAmount = cashNet + cardNet + cashbackFeeAmount + payoutAmount
-    + merchandisePayoutRecovery + untenderedMerchandise;
+  // Recovery reconstructs normal merchandise from net tender. Include the
+  // reported payout once on top of that merchandise amount.
+  const totalSaleAmount = cashNet + cardNet + cashbackFeeAmount
+    + merchandisePayoutRecovery + untenderedMerchandise + payoutAmount;
   const tillAmount = Number(input.openingBalance || 0)
     + cashIn
     - cashRefund

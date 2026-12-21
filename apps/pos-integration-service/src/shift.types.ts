@@ -142,6 +142,11 @@ export function asMoney(value: number | string | null | undefined): number | nul
   return Number.isFinite(amount) ? roundMoney(amount) : null;
 }
 
+/** Closing cash covers the drawer and opening safe cash; tube cash is counted separately. */
+export function shiftCloseVariance(actual: number, drawer: number, safe: number, tube: number): number {
+  return roundMoney(actual + tube - roundMoney(drawer + safe));
+}
+
 export function expectedCashInDrawer(
   openingBalance: number,
   transactions: ShiftAmountRow[],
