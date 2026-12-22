@@ -9,8 +9,9 @@ import {
 } from '@nestjs/common';
 import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { join } from 'node:path';
 import { MerchantRepository } from '../../modules/merchant/merchant.repository';
+import { FileStorageService } from '../../modules/file-storage/file-storage.service';
 import { EmployeeEntity } from '../../entities/employee.entity';
 import { EmployeeStoreEntity } from '../../entities/employee-store.entity';
 import { StoreEntity } from '../../entities/store.entity';
@@ -30,6 +31,8 @@ export class FastkeyService {
   constructor(
     @Inject(MerchantRepository)
     private readonly merchants: MerchantRepository,
+    @Inject(FileStorageService)
+    private readonly files: FileStorageService,
   ) {}
 
   async create(
@@ -917,65 +920,26 @@ export class FastkeyService {
     return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
   }
 
-  private fastkeyUploadDirectory(): string {
-    const configured = process.env.FASTKEY_UPLOAD_IMAGE_DIR?.trim();
-    if (configured) return configured;
-    return join(process.cwd(), 'uploads', 'fastkey-images');
-  }
-
   private async scanFastkeyUploadFolders(origin: string) {
-    const root = resolve(this.fastkeyUploadDirectory());
     const folders: Record<
       string,
       Array<{ name: string; url: string; folder: string }>
     > = {};
-    if (!existsSync(root)) return folders;
-
-    const entries = await readdir(root, { withFileTypes: true });
-    const directories = entries
-      .filter(
-        (entry) =>
-          entry.isDirectory() &&
-          entry.name !== '.' &&
-          entry.name !== '..' &&
-          !entry.name.includes('..') &&
-          !entry.name.includes('/') &&
-          !entry.name.includes('\\'),
-      )
-      .sort((left, right) =>
-        left.name.localeCompare(right.name, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        }),
-      );
-
-    for (const directory of directories) {
-      const directoryPath = resolve(root, directory.name);
-      if (!directoryPath.startsWith(root + sep) && directoryPath !== root) {
-        continue;
-      }
-
-      const files = await readdir(directoryPath, { withFileTypes: true });
-      const images = files
-        .filter(
-          (file) =>
-            file.isFile() && /\.(png|jpe?g|gif|webp|bmp)$/i.test(file.name),
-        )
-        .sort((left, right) =>
-          left.name.localeCompare(right.name, undefined, {
-            numeric: true,
-            sensitivity: 'base',
-          }),
-        )
-        .map((file) => ({
+    const listed = await this.files.listFastkeyUploadFolders();
+    for (const directory of Object.keys(listed).sort((left, right) =>
+      left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' }),
+    )) {
+      folders[directory] = await Promise.all(listed[directory].map(async (file) => {
+        const stored = await this.files.publicUrlForRelative(file.relativePath);
+        return {
           name: file.name,
-          folder: directory.name,
-          url: `${origin}/uploads/fastkey-images/${encodeURIComponent(directory.name)}/${encodeURIComponent(file.name)}`,
-        }));
-
-      if (images.length) folders[directory.name] = images;
+          folder: file.folder,
+          url: stored.startsWith('http://') || stored.startsWith('https://')
+            ? stored
+            : `${origin}${stored}`,
+        };
+      }));
     }
-
     return folders;
   }
 

@@ -1,9 +1,6 @@
 import { BadRequestException, Body, Controller, Get, Headers, HttpCode, HttpStatus, Inject, Post, Put, Query, Req, UploadedFiles, UseInterceptors } from '@nestjs/common';
 import { FileFieldsInterceptor, FilesInterceptor } from '@nestjs/platform-express';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import { RequireAuth } from '../shared/session-auth.guard';
 import {
   BusinessInfoDto, CashSettingsDto, DeviceSettingsDto, EmailSettingsDto, TestEmailDto, TextNotificationDto, WhatsAppNotificationDto, EnableCashbackDto,
@@ -25,8 +22,6 @@ type UploadedSettingsImage = { buffer: Buffer; mimetype: string };
 type UploadedPromotionalImage = UploadedSettingsImage & { originalname: string };
 type SettingsImageFiles = { logo_upload?: UploadedSettingsImage[] };
 const { memoryStorage } = require('multer');
-const promotionalImageDirectory = join(process.cwd(), 'uploads', 'customer-display-promotions');
-mkdirSync(promotionalImageDirectory, { recursive: true });
 const promotionalImagesUpload = FilesInterceptor('files', 20, {
   storage: memoryStorage(),
   limits: { fileSize: 10 * 1024 * 1024, files: 20 },
@@ -62,7 +57,7 @@ export class SettingsApiController {
   async general(@Body() body: GeneralSettingsDto, @Req() request: AuthenticatedRequest,
     @UploadedFiles() files?: SettingsImageFiles, @Headers('x-merchant-id') merchantId?: string,
     @Headers('x-store-id') storeId?: string) {
-    const savedPaths: string[] = [];
+    const savedUrls: string[] = [];
     try {
       const logo = files?.logo_upload?.[0];
       const scope = this.scope(request, merchantId, storeId);
@@ -70,10 +65,10 @@ export class SettingsApiController {
       // image_url is sourced from the authenticated employee profile on GET.
       // Do not accept a client-supplied image URL or image upload here.
       delete (body as Record<string, unknown>).image_url;
-      if (logo) body.logo_url = await this.saveImage(logo, location!, savedPaths);
+      if (logo) body.logo_url = await this.saveImage(logo, location!, savedUrls);
       return await this.settings.general(body, scope);
     } catch (error) {
-      await Promise.all(savedPaths.map((path) => unlink(path).catch(() => undefined)));
+      await Promise.all(savedUrls.map((url) => this.fileStorage.deletePublicUrl(url).catch(() => undefined)));
       throw error;
     }
   }
@@ -149,7 +144,7 @@ export class SettingsApiController {
   async savePromotionalImages(@Body() body: Record<string, any>, @Req() request: AuthenticatedRequest,
     @UploadedFiles() files: UploadedPromotionalImage[] = [], @Headers('x-merchant-id') merchantId?: string,
     @Headers('x-store-id') storeId?: string) {
-    const savedPaths: string[] = [];
+    const savedUrls: string[] = [];
     try {
       const enabled = body.enabled === true || body.enabled === 'true';
       if (body.enabled !== true && body.enabled !== false && body.enabled !== 'true' && body.enabled !== 'false') {
@@ -171,14 +166,16 @@ export class SettingsApiController {
         const extension = file.mimetype === 'image/png' ? '.png'
           : file.mimetype === 'image/webp' ? '.webp' : file.mimetype === 'image/gif' ? '.gif' : '.jpg';
         const filename = `${randomUUID()}${extension}`;
-        const diskPath = join(promotionalImageDirectory, filename);
-        await writeFile(diskPath, file.buffer);
-        savedPaths.push(diskPath);
-        images.push({ name: file.originalname, url: `${this.requestOrigin(request)}/uploads/customer-display-promotions/${filename}` });
+        const storedUrl = await this.fileStorage.savePromotionalImage(filename, file.buffer, file.mimetype);
+        savedUrls.push(storedUrl);
+        const url = storedUrl.startsWith('http://') || storedUrl.startsWith('https://')
+          ? storedUrl
+          : `${this.requestOrigin(request)}${storedUrl}`;
+        images.push({ name: file.originalname, url });
       }
       return await this.settings.savePromotionalImages({ enabled, images, removeIds }, this.scope(request, merchantId, storeId));
     } catch (error) {
-      await Promise.all(savedPaths.map((path) => unlink(path).catch(() => undefined)));
+      await Promise.all(savedUrls.map((url) => this.fileStorage.deletePublicUrl(url).catch(() => undefined)));
       throw error;
     }
   }
@@ -302,14 +299,17 @@ export class SettingsApiController {
     return { user: request.user, merchantHeader, storeHeader };
   }
 
-  private async saveImage(file: UploadedSettingsImage, location: { merchantLabel: string; storeName: string }, savedPaths: string[]): Promise<string> {
+  private async saveImage(file: UploadedSettingsImage, location: { merchantLabel: string; storeName: string }, savedUrls: string[]): Promise<string> {
     const extension = file.mimetype === 'image/png' ? '.png'
       : file.mimetype === 'image/webp' ? '.webp' : '.jpg';
     const filename = `${randomUUID()}${extension}`;
-    const publicPath = this.fileStorage.storeImagePublicPath(location.merchantLabel, location.storeName, filename);
-    const diskPath = join(await this.fileStorage.ensureStoreImagesFolder(location.merchantLabel, location.storeName), filename);
-    await writeFile(diskPath, file.buffer);
-    savedPaths.push(diskPath);
+    const publicPath = await this.fileStorage.saveStoreImage(
+      location.merchantLabel,
+      location.storeName,
+      filename,
+      file.buffer,
+    );
+    savedUrls.push(publicPath);
     return publicPath;
   }
 

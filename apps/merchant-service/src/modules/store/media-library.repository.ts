@@ -1,8 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
 import type { DataSource, EntityManager } from 'typeorm';
 import { MerchantRepository } from '../merchant/merchant.repository';
+import { FileStorageService } from '../file-storage/file-storage.service';
 
 export type CreateMediaRecord = {
   storeId: string;
@@ -24,6 +23,7 @@ export class MediaLibraryRepository {
 
   constructor(
     @Inject(MerchantRepository) private readonly merchants: MerchantRepository,
+    @Inject(FileStorageService) private readonly files: FileStorageService,
   ) {}
 
   ensureSchema(): Promise<DataSource> {
@@ -73,19 +73,15 @@ export class MediaLibraryRepository {
       WHERE (e.id::text=$1 OR e.employee_code=$1) AND es.store_id=$2::uuid AND es.merchant_id=e.merchant_id
         AND es.status='ACTIVE' AND COALESCE(e.is_deleted,false)=false`, [employeeId, storeId]);
     const profileUrl = String(employee?.profile_image_url || '');
-    let pathname = profileUrl;
-    if (/^https?:\/\//i.test(pathname)) {
-      try { pathname = new URL(pathname).pathname; } catch { return; }
-    }
-    const match = pathname.match(/^\/uploads\/employees\/([0-9a-f-]{36}\.(?:png|jpe?g|webp))$/i);
+    const relative = await this.files.relativePathFromPublicUrl(profileUrl);
+    const match = relative?.match(/^employees\/([0-9a-f-]{36}\.(?:png|jpe?g|webp))$/i);
     if (!match) return;
     const filename = match[1];
     const [existing] = await db.query(`SELECT id FROM public.media
       WHERE store_id=$1::uuid AND file_name=$2 AND caption='Employee profile photo' LIMIT 1`, [storeId, filename]);
     if (existing) return;
-    const sourcePath = join(process.cwd(), 'uploads', 'employees', filename);
-    let fileStat;
-    try { fileStat = await stat(sourcePath); } catch { return; }
+    const fileSize = await this.files.objectSizeForUrl(profileUrl);
+    if (fileSize == null) return;
     const location = await this.merchants.storeFileLocation(storeId);
     if (!location) return;
     const mimeType = /\.png$/i.test(filename) ? 'image/png' : /\.webp$/i.test(filename) ? 'image/webp' : 'image/jpeg';
@@ -98,7 +94,7 @@ export class MediaLibraryRepository {
       caption: 'Employee profile photo',
       url: profileUrl,
       mimeType,
-      fileSize: fileStat.size,
+      fileSize,
       mediaType: 'image',
     });
   }

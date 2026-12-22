@@ -1,0 +1,17 @@
+.git
+node_modules
+**/node_modules
+dist
+.env
+.env.*
+!.env.example
+uploads
+**/uploads
+*.log
+**/*.test.ts
+**/*.spec.ts
+.nx
+coverage
+tmp
+.pnpm-store
+db_new.dump
