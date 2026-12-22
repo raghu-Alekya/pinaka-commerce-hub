@@ -996,7 +996,7 @@ export class CreatePaymentService {
    */
   private async applyOrderStatus(order: SaleRow, fullyPaid: boolean, userId: string): Promise<string> {
     if (String(order.order_status || '').toUpperCase() === 'CANCELLED') return 'cancelled';
-    if (await this.orderIsFnb(order)) return this.applyFnbPaymentStatus(order, fullyPaid);
+    if (await this.orderIsFnb(order)) return this.applyFnbPaymentStatus(order, fullyPaid, userId);
     if (!fullyPaid) {
       await this.query(
         `UPDATE public.store_orders
@@ -1052,12 +1052,29 @@ export class CreatePaymentService {
 
   /**
    * F&B dine-in and takeaway share this payment. The payable is the parent net total.
-   * A partial tender leaves the check processing. A full tender marks it paid and
-   * leaves completion on the F&B complete route.
+   * A partial tender leaves the check processing. A full tender completes
+   * dine-in and takeaway orders.
    */
-  private async applyFnbPaymentStatus(order: SaleRow, fullyPaid: boolean): Promise<string> {
+  private async applyFnbPaymentStatus(order: SaleRow, fullyPaid: boolean, userId: string): Promise<string> {
     const current = this.currentStatus(order);
     if (!fullyPaid) return current;
+    const fnbOrder = await this.query<{ order_type: string | null }>(
+      `SELECT meta_value->>'order_type' AS order_type
+         FROM public.store_orders_meta
+        WHERE order_id = $1::uuid AND meta_key = 'fnb_order'
+        LIMIT 1`,
+      [order.order_id],
+    );
+    const completeOnPayment = ['dine_in', 'takeaway'].includes(String(fnbOrder[0]?.order_type || '').toLowerCase());
+    if (completeOnPayment) {
+      const updated = await this.orders.updateOrderStatus(
+        order.order_id,
+        OrderStatus.COMPLETED,
+        userId || 'POS System',
+        'F&B order fully paid via POS',
+      );
+      if (!updated) return current;
+    }
     await this.query(
       `UPDATE public.store_orders
           SET payment_status = 'PAID',
@@ -1094,7 +1111,7 @@ export class CreatePaymentService {
           )`,
       [order.order_id, order.store_id],
     );
-    return current;
+    return completeOnPayment ? 'completed' : current;
   }
 
   private async orderIsFnb(order: SaleRow): Promise<boolean> {
