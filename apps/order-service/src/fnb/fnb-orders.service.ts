@@ -1,3 +1,4 @@
+import { presentFnbParentSummary } from './fnb-parent.calculate';
 import { displayCreatedVia } from '../responses/created-via.presenter';
 import {
   BadGatewayException,
@@ -29,6 +30,7 @@ import { ApplyFnbCouponDto, AddFnbDiscountDto, AddFnbTipDto, FnbOrderIdRevisionD
 import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
 import { FnbValidationError, type FnbKot, type FnbLineItem, type FnbOrderDocument, type FnbOrderType } from './fnb-order.document';
 import { FnbOrderRepository } from './fnb-order.repository';
+import { restaurantDashboard, todayRestaurantOverview, type DashboardOrderRow } from './restaurant-dashboard';
 import { normalizeFnbCreateOrder, normalizeFnbKot, normalizeFnbKotStatus } from './fnb-order.normalize';
 import { validateParentSnapshot } from './fnb-parent.calculate';
 import { QueryFailedError } from 'typeorm';
@@ -68,6 +70,54 @@ export class FnbOrdersService {
     @Inject(OrderRepository) private readonly orders: OrderRepository,
     @Inject(OrderListPresenter) private readonly orderLists: OrderListPresenter = new OrderListPresenter(),
   ) {}
+
+  async getStatusWiseCount(storeId: string, restaurantId?: string) {
+    if (!restaurantId?.trim()) throw new BadRequestException('restaurant_id is required');
+    if (restaurantId.trim().toLowerCase() !== storeId.toLowerCase()) {
+      throw new ForbiddenException('restaurant_id must match the authorized store');
+    }
+    const db = this.orders.database();
+    if (!db) throw new ServiceUnavailableException('Order database is unavailable');
+    const rows: DashboardOrderRow[] = await db.query(
+      `SELECT doc.meta_value AS document, sale.status, sale.payment_status, sale.tip_amount,
+              ((sale.created_at AT TIME ZONE COALESCE(NULLIF(store.timezone, ''), 'UTC'))::date
+                = (now() AT TIME ZONE COALESCE(NULLIF(store.timezone, ''), 'UTC'))::date) AS is_today,
+              CASE WHEN doc.meta_value IS NULL THEN 'online' ELSE doc.meta_value->>'order_type' END AS order_type
+         FROM public.store_orders AS sale
+         LEFT JOIN LATERAL (
+           SELECT meta_value FROM public.store_orders_meta
+            WHERE order_id = sale.order_id AND meta_key = 'fnb_order'
+            LIMIT 1
+         ) AS doc ON true
+         JOIN public.stores AS store ON store.id = sale.store_id
+        WHERE sale.store_id = $1::uuid
+          AND (doc.meta_value IS NOT NULL OR lower(COALESCE(
+            NULLIF(sale.request_payload->>'created_via', ''),
+            (SELECT entry->>'value' FROM jsonb_array_elements(COALESCE(sale.meta_data, '[]'::jsonb)) entry
+              WHERE entry->>'key' IN ('order_created_via', 'created_via') LIMIT 1),
+            '')) IN ('orderout', 'online'))`,
+      [storeId],
+    );
+    const [resources] = await db.query(
+      `SELECT
+        (SELECT (now() AT TIME ZONE COALESCE(NULLIF(timezone, ''), 'UTC'))::date::text
+           FROM public.stores WHERE id = $1::uuid) AS date,
+        (SELECT count(*)::int FROM public.store_customers
+          WHERE store_id = $1::uuid AND customer_role = 'customer') AS customer_profiles,
+        (SELECT count(*)::int FROM public.store_vendor_payments p
+          JOIN public.stores s ON s.id = p.store_id
+          WHERE p.store_id = $1::uuid AND COALESCE(p.is_deleted, false) = false
+            AND upper(p.status::text) = 'ACTIVE'
+            AND (p.created_at AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::date
+              = (now() AT TIME ZONE COALESCE(NULLIF(s.timezone, ''), 'UTC'))::date) AS vendor_payments_today`,
+      [storeId],
+    );
+    const overview = todayRestaurantOverview(rows);
+    return {
+      success: true,
+      data: { ...overview, dashboard: restaurantDashboard(rows, resources) },
+    };
+  }
 
   async createParent(command: CreateFnbParentCommand): Promise<CreatedFnbParent> {
     const db = this.orders.database();
@@ -162,7 +212,7 @@ export class FnbOrdersService {
         kots: document.kots,
         guest_count: document.guest_count,
         order_datetime: document.order_datetime,
-        summary: document.summary,
+        summary: presentFnbParentSummary(document),
         kot_orders: document.kots,
       };
     } catch (error) {
@@ -1345,6 +1395,38 @@ export class FnbOrdersService {
     };
   }
 
+  async discountCalculate(storeId: string, body: Record<string, unknown>) {
+    const orderId = String(body.order_id ?? '').trim();
+    if (!orderId) throw new BadRequestException('Order ID is required');
+    const parent = await this.fnbOrders.findParent(storeId, orderId);
+    if (!parent) throw new NotFoundException('Order not found');
+    const type = parent.document.order_type;
+    if (body.restaurant_id != null && String(body.restaurant_id) !== storeId) {
+      throw new ForbiddenException('Restaurant ID does not match the order');
+    }
+    if (type === 'dine_in' && body.zone_id != null && String(body.zone_id) !== String(parent.document.zone_id ?? '')) {
+      throw new ForbiddenException('Zone ID does not match the order');
+    }
+    if (body.order_amount == null || body.percent == null) throw new BadRequestException('Missing parameters. Required: order_amount, percent');
+    const amount = Number(body.order_amount);
+    const percent = Number(body.percent);
+    if (!Number.isFinite(amount) || !Number.isFinite(percent) || amount < 0 || percent < 0) {
+      throw new BadRequestException('order_amount and percent must be non-negative numbers.');
+    }
+    const actual = Number(parent.document.summary.net_total ?? 0);
+    if (Math.round(amount * 100) !== Math.round(actual * 100)) {
+      throw new BadRequestException({ error: 'Order amount mismatch', passed_total: amount, order_total: actual });
+    }
+    const name = String(body.discount_name || 'Others').trim();
+    const discount = Math.round(amount * percent) / 100;
+    return {
+      restaurant_id: storeId,
+      zone_id: parent.document.zone_id ?? null,
+      order_id: orderId,
+      fee_lines: [{ name: `${name.charAt(0).toUpperCase()}${name.slice(1)} (${percent}%)`, total: `-${discount}` }],
+    };
+  }
+
   async addDiscount(storeId: string, body: AddFnbDiscountDto) {
     const discount = this.readAdjustment(() => readMerchantDiscountInput({
       amount: body.amount,
@@ -1360,6 +1442,14 @@ export class FnbOrdersService {
       const existing = document.merchant_discount;
       if (!discount.is_nc && existing && !existing.is_nc && (existing.value ?? 0) > 0) {
         throw new ConflictException('Merchant discount has already been applied to this order.');
+      }
+      if (!discount.is_nc) {
+        const total = Number(document.summary.net_total ?? 0);
+        const value = Number(discount.value ?? 0);
+        const reduction = discount.type === 'percentage' ? Math.round(total * value) / 100 : value;
+        if (Math.round((total - reduction) * 100) <= 0) {
+          throw new BadRequestException('Discount amount cannot be greater than or equal to order total.');
+        }
       }
       if (discount.is_nc) {
         document.merchant_discount = {
@@ -1619,7 +1709,7 @@ export class FnbOrdersService {
   private async adjustParent(
     storeId: string,
     orderId: string,
-    revision: number,
+    revision: number | undefined,
     change: (document: FnbOrderDocument, gross: number) => void | Promise<void>,
   ) {
     try {
