@@ -2,16 +2,12 @@ import { EmployeeValidationPipe, EmployeeResponseInterceptor } from './workforce
 import { BadRequestException, Body, CanActivate, Controller, Delete, ExecutionContext, ForbiddenException, Get, Inject, Injectable, NotFoundException, Param, Patch, Post, Put, Query, Req, UploadedFile, UseGuards, UseInterceptors } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
 import { RelationshipOwnerGuard, RelationshipRequest, relationshipUserId } from '../shared/relationships.controller';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { CreateEmployeeDto, UpdateEmployeeDto } from './employee.dto';
 import { MediaLibraryRepository } from '../store/media-library.repository';
+import { FileStorageService } from '../file-storage/file-storage.service';
 
-const employeeImageDirectory = join(process.cwd(), 'uploads', 'employees');
-mkdirSync(employeeImageDirectory, { recursive: true });
 const { memoryStorage } = require('multer');
 const employeeImageUpload = FileInterceptor('image', {
   storage: memoryStorage(),
@@ -31,6 +27,7 @@ export class MerchantEmployeeController {
   constructor(
     @Inject(MerchantRepository) private readonly repository: MerchantRepository,
     @Inject(MediaLibraryRepository) private readonly mediaLibrary: MediaLibraryRepository,
+    @Inject(FileStorageService) private readonly fileStorage: FileStorageService,
   ) {}
 
   private async syncEmployeeMedia(employee: Record<string, any> | null, actor?: string) {
@@ -119,8 +116,7 @@ export class MerchantEmployeeController {
   private async saveImage(file: UploadedEmployeeImage): Promise<string> {
     const extension = file.mimetype === 'image/png' ? '.png' : file.mimetype === 'image/webp' ? '.webp' : '.jpg';
     const filename = `${randomUUID()}${extension}`;
-    await writeFile(join(employeeImageDirectory, filename), file.buffer);
-    return `/uploads/employees/${filename}`;
+    return this.fileStorage.saveEmployeeImage(filename, file.buffer, file.mimetype);
   }
 
   @Delete(':idOrCode')
@@ -138,8 +134,8 @@ export class MerchantEmployeeController {
   }
 
   private async removeLocalImage(value: unknown): Promise<void> {
-    if (typeof value !== 'string' || !value.startsWith('/uploads/employees/')) return;
-    await unlink(join(employeeImageDirectory, basename(value))).catch(() => undefined);
+    if (typeof value !== 'string' || !value.trim()) return;
+    await this.fileStorage.deletePublicUrl(value);
   }
 }
 

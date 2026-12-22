@@ -130,6 +130,14 @@ function firstConflict(document: FnbOrderDocument): Conflict | null {
   return amounts.find((amount): amount is Conflict => amount instanceof Conflict) ?? null;
 }
 
+/** Present older no-charge orders whose stored discount predates the NC calculation. */
+export function presentFnbParentSummary(document: FnbOrderDocument): FnbOrderDocument['summary'] {
+  const summary = document.summary;
+  if (!document.merchant_discount?.is_nc || (summary.merchant_discount ?? 0) !== 0 || summary.gross_total === null) return summary;
+  const waived = Math.max(0, toCents(summary.gross_total) + toCents(summary.item_tax ?? 0) - toCents(summary.coupon_total ?? 0));
+  return { ...summary, merchant_discount: fromCents(waived) };
+}
+
 export interface FnbParentBill {
   grossTotal: number;
   itemTax: number;
@@ -172,7 +180,7 @@ export function calculateFnbParentBill(input: {
   const couponTaxMinor = taxBefore.reduce((sum, tax) => sum + tax, 0) - itemTaxMinor;
   const isNc = input.document.merchant_discount?.is_nc === true;
   const afterTaxMinor = grossMinor - couponMinor + itemTaxMinor;
-  let merchantMinor = merchantMinorOf(input.document, grossMinor, places);
+  let merchantMinor = isNc ? Math.max(0, afterTaxMinor) : merchantMinorOf(input.document, grossMinor, places);
   if (merchantMinor > afterTaxMinor) merchantMinor = Math.max(0, afterTaxMinor);
   const serviceMinor = isNc || input.document.order_type === 'takeaway'
     ? 0

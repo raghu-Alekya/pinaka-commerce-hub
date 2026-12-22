@@ -1,3 +1,4 @@
+import { presentFnbParentSummary } from './fnb-parent.calculate';
 import { displayCreatedVia } from '../responses/created-via.presenter';
 import {
   BadGatewayException,
@@ -211,7 +212,7 @@ export class FnbOrdersService {
         kots: document.kots,
         guest_count: document.guest_count,
         order_datetime: document.order_datetime,
-        summary: document.summary,
+        summary: presentFnbParentSummary(document),
         kot_orders: document.kots,
       };
     } catch (error) {
@@ -1394,6 +1395,38 @@ export class FnbOrdersService {
     };
   }
 
+  async discountCalculate(storeId: string, body: Record<string, unknown>) {
+    const orderId = String(body.order_id ?? '').trim();
+    if (!orderId) throw new BadRequestException('Order ID is required');
+    const parent = await this.fnbOrders.findParent(storeId, orderId);
+    if (!parent) throw new NotFoundException('Order not found');
+    const type = parent.document.order_type;
+    if (body.restaurant_id != null && String(body.restaurant_id) !== storeId) {
+      throw new ForbiddenException('Restaurant ID does not match the order');
+    }
+    if (type === 'dine_in' && body.zone_id != null && String(body.zone_id) !== String(parent.document.zone_id ?? '')) {
+      throw new ForbiddenException('Zone ID does not match the order');
+    }
+    if (body.order_amount == null || body.percent == null) throw new BadRequestException('Missing parameters. Required: order_amount, percent');
+    const amount = Number(body.order_amount);
+    const percent = Number(body.percent);
+    if (!Number.isFinite(amount) || !Number.isFinite(percent) || amount < 0 || percent < 0) {
+      throw new BadRequestException('order_amount and percent must be non-negative numbers.');
+    }
+    const actual = Number(parent.document.summary.net_total ?? 0);
+    if (Math.round(amount * 100) !== Math.round(actual * 100)) {
+      throw new BadRequestException({ error: 'Order amount mismatch', passed_total: amount, order_total: actual });
+    }
+    const name = String(body.discount_name || 'Others').trim();
+    const discount = Math.round(amount * percent) / 100;
+    return {
+      restaurant_id: storeId,
+      zone_id: parent.document.zone_id ?? null,
+      order_id: orderId,
+      fee_lines: [{ name: `${name.charAt(0).toUpperCase()}${name.slice(1)} (${percent}%)`, total: `-${discount}` }],
+    };
+  }
+
   async addDiscount(storeId: string, body: AddFnbDiscountDto) {
     const discount = this.readAdjustment(() => readMerchantDiscountInput({
       amount: body.amount,
@@ -1409,6 +1442,14 @@ export class FnbOrdersService {
       const existing = document.merchant_discount;
       if (!discount.is_nc && existing && !existing.is_nc && (existing.value ?? 0) > 0) {
         throw new ConflictException('Merchant discount has already been applied to this order.');
+      }
+      if (!discount.is_nc) {
+        const total = Number(document.summary.net_total ?? 0);
+        const value = Number(discount.value ?? 0);
+        const reduction = discount.type === 'percentage' ? Math.round(total * value) / 100 : value;
+        if (Math.round((total - reduction) * 100) <= 0) {
+          throw new BadRequestException('Discount amount cannot be greater than or equal to order total.');
+        }
       }
       if (discount.is_nc) {
         document.merchant_discount = {
@@ -1668,7 +1709,7 @@ export class FnbOrdersService {
   private async adjustParent(
     storeId: string,
     orderId: string,
-    revision: number,
+    revision: number | undefined,
     change: (document: FnbOrderDocument, gross: number) => void | Promise<void>,
   ) {
     try {

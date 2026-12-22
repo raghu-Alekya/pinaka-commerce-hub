@@ -74,7 +74,7 @@ export class EmployeeEntity extends AuditColumns {
   @Column({ name: 'send_credentials', type: 'boolean', default: true })
   sendCredentials!: boolean;
 
-  @Column({ name: 'profile_image_url', type: 'varchar', length: 500, nullable: true })
+  @Column({ name: 'profile_image_url', type: 'varchar', length: 2048, nullable: true })
   profileImageUrl?: string | null;
 
   @Column({ name: 'last_active_at', type: 'timestamptz', nullable: true })

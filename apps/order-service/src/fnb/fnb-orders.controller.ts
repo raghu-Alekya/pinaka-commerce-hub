@@ -1,3 +1,4 @@
+import { AddFnbDiscountDto, AddFnbTipDto, ApplyFnbCouponDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
 import {
   BadRequestException,
   Body,
@@ -29,11 +30,10 @@ import { UpdateFnbKotDto } from './dto/update-fnb-kot.dto';
 import { UpdateFnbKotStatusDto } from './dto/update-fnb-kot-status.dto';
 import { CancelFnbKotDto } from './dto/cancel-fnb-kot.dto';
 import { ServeFnbKotItemsDto } from './dto/serve-fnb-kot-items.dto';
-import { AddFnbDiscountDto, AddFnbTipDto, ApplyFnbCouponDto, FnbOrderIdRevisionDto, RemoveFnbDiscountDto, UpdateFnbServiceChargeDto } from './dto/fnb-adjustment.dto';
 import { CompleteFnbOrderDto } from './dto/complete-fnb-order.dto';
 
 @Injectable()
-class RequiredFnbHeadersGuard implements CanActivate {
+export class RequiredFnbHeadersGuard implements CanActivate {
   canActivate(context: ExecutionContext): boolean {
     const headers = context.switchToHttp().getRequest<{ headers: Record<string, string | string[] | undefined> }>().headers;
     const storeId = headers['x-store-id'];
@@ -166,6 +166,31 @@ export class FnbOrdersController {
     zone_name: created.zoneName,
       guest_count: created.guestCount,
     };
+  }
+
+  @Get('orders/discount-reasons')
+  discountReasons(
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    this.authorizedStore(authorization, storeHeader, merchantHeader);
+    return {
+      status: 'success',
+      message: 'Discount Reasons list fetched successfully',
+      reason_list: ['Corporate Discount', 'Premium Customer', 'Anniversary Discount', 'Special Discount'],
+    };
+  }
+
+  @Post('orders/discount-calculate')
+  @HttpCode(HttpStatus.OK)
+  discountCalculate(
+    @Body() body: Record<string, unknown>,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    return this.fnbOrders.discountCalculate(this.authorizedStore(authorization, storeHeader, merchantHeader), body);
   }
 
   @Get('orders/:orderId')
@@ -581,8 +606,8 @@ export class FnbOrdersController {
     const storeId = this.authorizedStore(authorization, storeHeader, merchantHeader);
     const id = orderId.trim();
     const flag = body.flag_type?.trim() ?? '';
-    if (flag.startsWith('cancel_')) return this.fnbOrders.cancelParent(storeId, id, body);
-    if (flag.startsWith('complete_')) return this.fnbOrders.completeParent(storeId, id, body);
+    if (flag.startsWith('cancel_')) return this.fnbOrders.cancelParent(storeId, id, body as CompleteFnbOrderDto);
+    if (flag.startsWith('complete_')) return this.fnbOrders.completeParent(storeId, id, body as CompleteFnbOrderDto);
     return this.fnbOrders.applyCoupon(storeId, id, body);
   }
 

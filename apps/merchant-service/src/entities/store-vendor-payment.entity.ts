@@ -1,9 +1,32 @@
 import { BadRequestException, ConflictException, ForbiddenException, NotFoundException } from '@nestjs/common';
-import { Column, CreateDateColumn, DataSource, Entity, PrimaryGeneratedColumn } from 'typeorm';
+import { randomUUID } from 'node:crypto';
+import { Column, CreateDateColumn, DataSource, Entity, EntityManager, PrimaryGeneratedColumn } from 'typeorm';
+import { ShiftReportService } from '../../../pos-integration-service/src/shift-report.service';
 import { RecordStatus } from './commerce-enums';
 
 @Entity('store_vendor_payments')
 export class StoreVendorPaymentEntity {
+  private static async readTill(manager: EntityManager, shiftId: string): Promise<number> {
+    await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [shiftId]);
+    const [row] = await manager.query(
+      `SELECT meta_value #>> '{}' AS till_amount FROM public.pos_shift_meta
+        WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE' FOR UPDATE`, [shiftId]);
+    const value = row?.till_amount;
+    const amount = value == null || String(value).trim() === '' ? NaN : Number(value);
+    return Number.isFinite(amount) && amount >= 0
+      ? Math.round((amount + Number.EPSILON) * 100) / 100
+      : ShiftReportService.readTillAmount(manager, shiftId, manager.connection);
+  }
+
+  private static async saveTill(manager: EntityManager, shiftId: string, amount: number): Promise<void> {
+    const updated: Array<{ id: string }> = await manager.query(
+      `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric), status='ACTIVE'
+        WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' RETURNING id`, [shiftId, amount]);
+    if (!updated.length) await manager.query(
+      `INSERT INTO public.pos_shift_meta (id,shift_id,meta_name,meta_value,status)
+       VALUES ($1,$2,'shift_post_till_amount_value',to_jsonb($3::numeric),'ACTIVE')`, [randomUUID(), shiftId, amount]);
+  }
+
   @PrimaryGeneratedColumn('uuid') id!: string;
 
   @Column({ type: 'varchar', length: 50, unique: true,
@@ -55,14 +78,7 @@ export class StoreVendorPaymentEntity {
       const paymentAmount = Math.round((Number(body.amount) + Number.EPSILON) * 100) / 100;
       let tillAmount: number | null = null;
       if (paymentMode === 'CASH') {
-        const [till] = await manager.query(
-          `SELECT meta_value #>> '{}' AS till_amount
-             FROM public.pos_shift_meta
-            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
-            FOR UPDATE`,
-          [shift.id],
-        );
-        tillAmount = Number(till?.till_amount);
+        tillAmount = await this.readTill(manager, shift.id);
         if (!Number.isFinite(tillAmount) || tillAmount < 0) {
           throw new BadRequestException('Current till amount is unavailable; refresh shift totals before creating a vendor payment');
         }
@@ -82,11 +98,7 @@ export class StoreVendorPaymentEntity {
       );
       if (tillAmount !== null) {
         const remainingTill = Math.max(0, Math.round((tillAmount - paymentAmount + Number.EPSILON) * 100) / 100);
-        await manager.query(
-          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
-            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
-          [shift.id, remainingTill],
-        );
+        await this.saveTill(manager, shift.id, remainingTill);
       }
       return payment;
     });
@@ -180,14 +192,7 @@ export class StoreVendorPaymentEntity {
       const nextAmount = Math.round((Number(next.amount) + Number.EPSILON) * 100) / 100;
       let tillAfterPayment: number | null = null;
       if (previousCash > 0 || nextMode === 'CASH') {
-        const [till] = await manager.query(
-          `SELECT meta_value #>> '{}' AS till_amount
-             FROM public.pos_shift_meta
-            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'
-            FOR UPDATE`,
-          [shift.id],
-        );
-        const currentTill = Number(till?.till_amount);
+        const currentTill = await this.readTill(manager, shift.id);
         if (!Number.isFinite(currentTill) || currentTill < 0) {
           throw new BadRequestException('Current till amount is unavailable; refresh shift totals before updating a vendor payment');
         }
@@ -201,11 +206,7 @@ export class StoreVendorPaymentEntity {
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [next.vendor_id]);
       if (!vendor) throw new NotFoundException('Active vendor not found');
       if (tillAfterPayment !== null) {
-        await manager.query(
-          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
-            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
-          [shift.id, tillAfterPayment],
-        );
+        await this.saveTill(manager, shift.id, tillAfterPayment);
       }
       const [updated] = await manager.query(
         `UPDATE public.store_vendor_payments SET payment_name=$2,description=$3,vendor_id=$4::uuid,vendor_name=$5,
@@ -236,7 +237,43 @@ export class StoreVendorPaymentEntity {
         await manager.query(`CREATE UNIQUE INDEX IF NOT EXISTS ${uniqueIndex} ON public.${table}(id)`);
         await manager.query(`CREATE INDEX IF NOT EXISTS store_vendor_payments_${name}_idx ON public.store_vendor_payments(${column})`);
         const [constraint] = await manager.query("SELECT 1 FROM pg_constraint WHERE conrelid='public.store_vendor_payments'::regclass AND conname=$1", [`store_vendor_payments_${name}_fk`]);
-        if (!constraint) await manager.query(`ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_${name}_fk FOREIGN KEY (${column}) REFERENCES public.${table}(id)`);
+        if (!constraint) {
+          if (name === 'shift') {
+            const [uniqueId] = await manager.query(`
+              SELECT 1
+                FROM pg_index i
+               WHERE i.indrelid = 'public.pos_shifts'::regclass
+                 AND i.indisunique AND i.indisvalid
+                 AND (SELECT array_agg(a.attname::text ORDER BY key_column.ordinality)
+                        FROM unnest(i.indkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+                        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key_column.attnum
+                       WHERE key_column.ordinality <= i.indnkeyatts) = ARRAY['id']::text[]
+            `);
+            if (!uniqueId) {
+              const [duplicates] = await manager.query(`
+                SELECT 1 FROM public.pos_shifts GROUP BY id HAVING count(*) > 1 LIMIT 1
+              `);
+              if (!duplicates) {
+                await manager.query('CREATE UNIQUE INDEX IF NOT EXISTS pos_shifts_id_uq ON public.pos_shifts (id)');
+              }
+            }
+            const [shiftIdIsUnique] = await manager.query(`
+              SELECT 1
+                FROM pg_index i
+               WHERE i.indrelid = 'public.pos_shifts'::regclass
+                 AND i.indisunique AND i.indisvalid
+                 AND (SELECT array_agg(a.attname::text ORDER BY key_column.ordinality)
+                        FROM unnest(i.indkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+                        JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key_column.attnum
+                       WHERE key_column.ordinality <= i.indnkeyatts) = ARRAY['id']::text[]
+            `);
+            if (shiftIdIsUnique) {
+              await manager.query(`ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_${name}_fk FOREIGN KEY (${column}) REFERENCES public.${table}(id)`);
+            }
+          } else {
+            await manager.query(`ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_${name}_fk FOREIGN KEY (${column}) REFERENCES public.${table}(id)`);
+          }
+        }
       }
       const [amountCheck] = await manager.query("SELECT 1 FROM pg_constraint WHERE conrelid='public.store_vendor_payments'::regclass AND contype='c' AND pg_get_constraintdef(oid) LIKE '%amount >=%'");
       if (!amountCheck) await manager.query('ALTER TABLE public.store_vendor_payments ADD CONSTRAINT store_vendor_payments_amount_check CHECK (amount >= 0)');

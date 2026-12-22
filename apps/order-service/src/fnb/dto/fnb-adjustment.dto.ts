@@ -14,9 +14,10 @@ export class FnbOrderIdRevisionDto {
   order_id!: string;
 
   @Type(() => Number)
+  @IsOptional()
   @IsInt({ message: 'revision is required' })
   @Min(1, { message: 'revision is required' })
-  revision!: number;
+  revision?: number;
 }
 
 export class UpdateFnbServiceChargeDto extends FnbOrderIdRevisionDto {
@@ -83,9 +84,10 @@ export class ApplyFnbCouponDto {
   captain_id?: string;
 
   @Type(() => Number)
+  @IsOptional()
   @IsInt({ message: 'revision is required' })
   @Min(1, { message: 'revision is required' })
-  revision!: number;
+  revision?: number;
 
   @IsOptional()
   @IsArray()

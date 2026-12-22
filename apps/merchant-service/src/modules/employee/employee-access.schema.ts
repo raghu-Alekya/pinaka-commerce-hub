@@ -94,7 +94,8 @@ export async function ensureEmployeeAccessSchema(db: DataSource): Promise<void> 
         ADD COLUMN IF NOT EXISTS password_hash varchar(128),
         ADD COLUMN IF NOT EXISTS send_credentials boolean NOT NULL DEFAULT true,
         ADD COLUMN IF NOT EXISTS last_active_at timestamptz,
-        ADD COLUMN IF NOT EXISTS profile_image_url varchar(500);
+        ADD COLUMN IF NOT EXISTS profile_image_url varchar(2048);
+      ALTER TABLE public.employees ALTER COLUMN profile_image_url TYPE varchar(2048);
       ALTER TABLE public.employees DROP CONSTRAINT IF EXISTS employees_employee_code_key;
       CREATE UNIQUE INDEX IF NOT EXISTS pch_employees_tenant_code ON public.employees(merchant_id,employee_code);
       CREATE UNIQUE INDEX IF NOT EXISTS pch_employees_tenant_username ON public.employees(merchant_id,lower(username)) WHERE username IS NOT NULL;

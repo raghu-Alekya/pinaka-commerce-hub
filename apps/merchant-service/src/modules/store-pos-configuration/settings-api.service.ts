@@ -1,10 +1,14 @@
 import { BadRequestException, Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { SettingsApiRepository, SettingsJson as Json, SettingsScope } from './settings-api.repository';
+import { FileStorageService } from '../file-storage/file-storage.service';
 
 @Injectable()
 export class SettingsApiService {
-  constructor(@Inject(SettingsApiRepository) private readonly repository: SettingsApiRepository) {}
+  constructor(
+    @Inject(SettingsApiRepository) private readonly repository: SettingsApiRepository,
+    @Inject(FileStorageService) private readonly fileStorage: FileStorageService,
+  ) {}
 
   async getEmailSettings(scope: SettingsScope, templateId?: string) {
     const saved = await this.repository.readConfiguration(scope, 'email_settings');
@@ -211,8 +215,8 @@ export class SettingsApiService {
         continue;
       }
       const imageUrl = this.sanitizeUrl(body[key]);
-      if (!imageUrl || !imageUrl.startsWith('/uploads/')) {
-        throw new BadRequestException(`${key} must be an uploaded image path under /uploads`);
+      if (!imageUrl || !(await this.fileStorage.isManagedUploadUrl(imageUrl))) {
+        throw new BadRequestException(`${key} must be an uploaded image path under /uploads or the configured storage URL`);
       }
       general[key] = imageUrl;
     }
