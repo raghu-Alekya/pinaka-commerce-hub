@@ -11,6 +11,7 @@ export class StoreVendorPaymentEntity {
   code!: string;
 
   @Column({ name: 'payment_name', type: 'varchar', length: 150 }) paymentName!: string;
+  @Column({ name: 'invoice_number', type: 'varchar', length: 150, nullable: true }) invoiceNumber!: string | null;
   @Column({ type: 'text', default: '' }) description!: string;
   @Column({ name: 'merchant_id', type: 'uuid' }) merchantId!: string;
   @Column({ name: 'store_id', type: 'uuid' }) storeId!: string;
@@ -30,7 +31,7 @@ export class StoreVendorPaymentEntity {
   static async createPayment(db: DataSource, body: Record<string, unknown>, actor?: { id?: string; merchantId?: string; storeId?: string; role?: string }) {
     if (!actor?.id) throw new ForbiddenException('Authentication is required');
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException('Provide a payment JSON object');
-    const allowed = ['payment_name','description','merchant_id','store_id','shift_id','vendor_id','payment_mode','amount'];
+    const allowed = ['payment_name','invoice_number','description','merchant_id','store_id','shift_id','vendor_id','payment_mode','amount'];
     if (Object.keys(body).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported payment field; code, vendor_name and audit fields are server-managed');
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     for (const key of ['merchant_id','store_id','vendor_id']) {
@@ -40,6 +41,7 @@ export class StoreVendorPaymentEntity {
       if (typeof body[key] !== 'string' || !String(body[key]).trim() || String(body[key]).length > max) throw new BadRequestException(`${key} must be a non-empty string of at most ${max} characters`);
     }
     if (body.description !== undefined && typeof body.description !== 'string') throw new BadRequestException('description must be a string');
+    if (body.invoice_number != null && (typeof body.invoice_number !== 'string' || body.invoice_number.length > 150)) throw new BadRequestException('invoice_number must be a string of at most 150 characters or null');
     if (!['number','string'].includes(typeof body.amount) || !/^\d{1,12}(\.\d{1,2})?$/.test(String(body.amount)) || Number(body.amount) <= 0) throw new BadRequestException('amount must be positive with at most two decimal places');
     const merchantId = String(body.merchant_id).toLowerCase(), storeId = String(body.store_id).toLowerCase();
     if ((actor.merchantId && actor.merchantId.toLowerCase() !== merchantId) || (actor.storeId && actor.storeId.toLowerCase() !== storeId)
@@ -74,9 +76,9 @@ export class StoreVendorPaymentEntity {
       const [vendor] = await manager.query("SELECT vendor_name FROM public.vendors WHERE id=$1::uuid AND deleted_at IS NULL AND status='ACTIVE'", [body.vendor_id]);
       if (!vendor) throw new NotFoundException('Active vendor not found');
       const [payment] = await manager.query(
-        `INSERT INTO public.store_vendor_payments (payment_name,description,merchant_id,store_id,shift_id,vendor_id,vendor_name,payment_mode,amount,created_by)
-         VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6::uuid,$7,$8,$9::numeric,$10::uuid) RETURNING *`,
-        [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.id],
+        `INSERT INTO public.store_vendor_payments (payment_name,description,merchant_id,store_id,shift_id,vendor_id,vendor_name,payment_mode,amount,created_by,invoice_number)
+         VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6::uuid,$7,$8,$9::numeric,$10::uuid,$11) RETURNING *`,
+        [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.id,typeof body.invoice_number === 'string' ? body.invoice_number.trim() : null],
       );
       if (tillAmount !== null) {
         const remainingTill = Math.max(0, Math.round((tillAmount - paymentAmount + Number.EPSILON) * 100) / 100);
@@ -138,14 +140,15 @@ export class StoreVendorPaymentEntity {
     if (!uuid.test(id)) throw new BadRequestException('payment id must be a UUID');
     if (!actorScope?.merchantId || !actorScope.storeId) throw new ForbiddenException('Merchant and store scope are required');
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new BadRequestException('Provide a payment JSON object');
-    const allowed = ['payment_name','description','vendor_id','payment_mode','amount','merchant_id','store_id','shift_id'];
+    const allowed = ['payment_name','invoice_number','description','vendor_id','payment_mode','amount','merchant_id','store_id','shift_id'];
     if (Object.keys(patch).some(key => !allowed.includes(key))) throw new BadRequestException('Unsupported or server-managed payment field');
-    const editable = ['payment_name','description','vendor_id','payment_mode','amount'];
+    const editable = ['payment_name','invoice_number','description','vendor_id','payment_mode','amount'];
     if (!softDelete && !editable.some(key => patch[key] !== undefined)) throw new BadRequestException('Provide at least one payment field to update');
     for (const [key,max] of [['payment_name',150],['payment_mode',50]] as const) {
       if (patch[key] !== undefined && (typeof patch[key] !== 'string' || !String(patch[key]).trim() || String(patch[key]).length > max)) throw new BadRequestException(`${key} must be a non-empty string of at most ${max} characters`);
     }
     if (patch.description !== undefined && typeof patch.description !== 'string') throw new BadRequestException('description must be a string');
+    if (patch.invoice_number != null && (typeof patch.invoice_number !== 'string' || patch.invoice_number.length > 150)) throw new BadRequestException('invoice_number must be a string of at most 150 characters or null');
     if (patch.vendor_id !== undefined && (typeof patch.vendor_id !== 'string' || !uuid.test(patch.vendor_id))) throw new BadRequestException('vendor_id must be a UUID');
     if (patch.amount !== undefined && (!['number','string'].includes(typeof patch.amount) || !/^\d{1,12}(\.\d{1,2})?$/.test(String(patch.amount)) || Number(patch.amount) <= 0)) throw new BadRequestException('amount must be positive with at most two decimal places');
     return db.transaction(async manager => {
@@ -206,8 +209,8 @@ export class StoreVendorPaymentEntity {
       }
       const [updated] = await manager.query(
         `UPDATE public.store_vendor_payments SET payment_name=$2,description=$3,vendor_id=$4::uuid,vendor_name=$5,
-         payment_mode=$6,amount=$7::numeric,updated_by=$8::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *`,
-        [id,String(next.payment_name).trim(),next.description,next.vendor_id,vendor.vendor_name,String(next.payment_mode).trim().toUpperCase(),String(next.amount),shift.created_by]);
+         payment_mode=$6,amount=$7::numeric,updated_by=$8::uuid,invoice_number=$9,updated_at=now() WHERE id=$1::uuid RETURNING *`,
+        [id,String(next.payment_name).trim(),next.description,next.vendor_id,vendor.vendor_name,String(next.payment_mode).trim().toUpperCase(),String(next.amount),shift.created_by,typeof next.invoice_number === 'string' ? next.invoice_number.trim() : null]);
       return updated;
     });
   }
@@ -220,6 +223,7 @@ export class StoreVendorPaymentEntity {
   // createMissingTables creates columns from entities but does not create foreign keys.
   static async ensureConstraints(db: DataSource): Promise<void> {
     await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
+    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS invoice_number varchar(150)');
     await db.transaction(async manager => {
       await manager.query("SELECT pg_advisory_xact_lock(hashtextextended('store_vendor_payments:schema', 0))");
       await manager.query('ALTER SEQUENCE public.store_vendor_payments_code_seq OWNED BY public.store_vendor_payments.code');

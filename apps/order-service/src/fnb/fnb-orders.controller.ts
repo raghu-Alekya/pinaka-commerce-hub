@@ -49,9 +49,20 @@ export class RequiredFnbHeadersGuard implements CanActivate {
 }
 
 @UseGuards(RequiredFnbHeadersGuard)
-@Controller(['api/v1/fnb', 'connector/api/v1/fnb'])
+@Controller(['api/v1/fnb', 'connector/api/v1/fnb', 'order/api/v1/fnb'])
 export class FnbOrdersController {
   constructor(@Inject(FnbOrdersService) private readonly fnbOrders: FnbOrdersService) {}
+
+  @Get('orders/kot/get-status-wise-count')
+  getStatusWiseCount(
+    @Query('restaurant_id') restaurantId: string,
+    @Headers('authorization') authorization?: string,
+    @Headers('x-store-id') storeHeader?: string,
+    @Headers('x-merchant-id') merchantHeader?: string,
+  ) {
+    const storeId = this.authorizedStoreAndMerchant(authorization, storeHeader, merchantHeader);
+    return this.fnbOrders.getStatusWiseCount(storeId, restaurantId);
+  }
 
   @Get('orders/get-parent-kot-orders')
   async getParentKotOrders(
