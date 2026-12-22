@@ -4,10 +4,18 @@ on:
   push:
     branches:
       - main
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
-      - '.github/ISSUE_TEMPLATE/**'
+    paths:
+      - 'apps/**'
+      - 'connectors/**'
+      - 'libs/**'
+      - 'packages/**'
+      - 'tools/**'
+      - 'scripts/**'
+      - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
+      - 'nx.json'
+      - 'tsconfig*.json'
   workflow_dispatch:
     inputs:
       service:
@@ -80,7 +88,7 @@ jobs:
               BASE="$(git rev-parse HEAD^)"
             fi
             CHANGED_FILES="$(git diff --name-only "$BASE" HEAD)"
-            if grep -Eq '^(docker/|\.dockerignore$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)' <<< "$CHANGED_FILES"; then
+            if grep -Eq '^(scripts/|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$|nx\.json$|tsconfig.*\.json$)' <<< "$CHANGED_FILES"; then
               MATRIX="$SERVICES"
             else
               PROJECTS="$(pnpm nx show projects --affected --base="$BASE" --head=HEAD --json)"
