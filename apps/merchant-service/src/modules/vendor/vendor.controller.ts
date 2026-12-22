@@ -79,11 +79,11 @@ export class StoreVendorPaymentController {
     };
   }
 
-  private paymentScope(request?: AuthenticatedRequest): { merchantId: string; storeId: string } {
+  private paymentScope(request?: AuthenticatedRequest): { merchantId: string; storeId: string; actorId?: string } {
     const merchantId = String(request?.user?.merchantId || '').trim();
     const storeId = String(request?.user?.storeId || '').trim();
     if (!merchantId || !storeId) throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
-    return { merchantId, storeId };
+    return { merchantId, storeId, actorId: request?.user?.id };
   }
 
   private assertPaymentScope(
