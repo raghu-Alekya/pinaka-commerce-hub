@@ -3,13 +3,15 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "apps/merchant-service/src",
   "projectType": "application",
-  "tags": ["type:app"],
+  "tags": [
+    "type:app"
+  ],
   "targets": {
     "serve": {
       "command": "npx tsx apps/merchant-service/src/main.ts"
     },
     "build": {
-      "command": "npx tsc --noEmit -p apps/merchant-service/tsconfig.json"
+      "command": "npx tsc --noEmit -p apps/merchant-service/tsconfig.build.json"
     }
   }
 }

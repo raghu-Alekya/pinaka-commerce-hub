@@ -26,6 +26,10 @@ export class PosCashDenominationItemDto {
   @MaxLength(255)
   imageName!: string;
 
+  @IsOptional()
+  @IsString()
+  image?: string;
+
   @ValidateIf((item: PosCashDenominationItemDto) => !item.image)
   @IsString()
   imageData!: string;

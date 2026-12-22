@@ -21,10 +21,10 @@ export class OrderoutAccountEntity {
   last_error?: string | null;
 
   @Column({ name: 'request_payload', type: 'jsonb' })
-  request_payload!: Record<string, unknown>;
+  request_payload!: Record<string, any>;
 
   @Column({ name: 'response_payload', type: 'jsonb' })
-  response_payload!: Record<string, unknown>;
+  response_payload!: Record<string, any>;
 
   @Column({ name: 'is_deleted', type: 'boolean', default: false })
   is_deleted!: boolean;

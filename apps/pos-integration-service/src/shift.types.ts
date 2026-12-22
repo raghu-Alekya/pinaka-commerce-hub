@@ -242,7 +242,7 @@ function metaText(view: ShiftView, name: string): string | null {
 }
 
 /** Flat fields the store shift list and detail pages already render. */
-export function withStoreShiftFields<T extends ShiftView>(view: T): T & Record<string, unknown> {
+export function withStoreShiftFields<T extends ShiftView>(view: T) {
   const cashSales = activeSum(view, 'CASH_SALE');
   const cardSales = activeSum(view, 'CARD_SALE');
   const paidOut = activeSum(view, 'PAID_OUT');

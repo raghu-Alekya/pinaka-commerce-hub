@@ -2,9 +2,6 @@ import { Controller, Get, Query } from '@nestjs/common';
 import { DashboardFiltersDto } from './dto/dashboard_filters.dto';
 import { DashboardService } from './dashboard.service';
 import { DashboardSummaryResponseDto } from './dto/dashboard_summary_response.dto';
-import { PlansEntitlementsService } from './plans-entitlements/plans-entitlements.service';
-import { RolesPermissionsService } from './roles-permissions/roles-permissions.service';
-import { DashboardAuthGuard } from './dashboard-auth.guard';
 
 
 @Controller([

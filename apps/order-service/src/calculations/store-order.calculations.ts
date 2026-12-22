@@ -1431,11 +1431,11 @@ export function storedOrderRequest(original: unknown, storeOrder?: {
   taxTotal?: unknown;
   total?: unknown;
   grandTotal?: unknown;
-} | null): unknown {
-  if (!storeOrder) return original;
+} | null): Record<string, unknown> {
   const request = original && typeof original === 'object' && !Array.isArray(original)
     ? { ...(original as Record<string, unknown>) }
     : {};
+  if (!storeOrder) return request;
   const text = (value: unknown) => {
     const amount = Number(value ?? 0);
     return (Number.isFinite(amount) ? amount : 0).toFixed(2);

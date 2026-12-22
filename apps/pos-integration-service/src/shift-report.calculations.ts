@@ -637,8 +637,8 @@ export function prepareShiftData(input: ShiftReportInput): { report: Record<stri
   const voidItems = getVoidItems(input.orders, input.shiftId);
   const cancelledItems = getCancelledItems(input.orders, input.shiftId);
   const cancelledOrderIds = new Set(input.orders
-    .filter((order) => ['cancelled', 'canceled'].includes(String(order.status ?? order.order_status ?? '').trim().toLowerCase()))
-    .map((order) => String(order.order_id ?? order.client_order_id ?? order.id ?? ''))
+    .filter((order) => ['cancelled', 'canceled'].includes(String(order.status ?? '').trim().toLowerCase()))
+    .map((order) => String(order.order_id ?? order.client_order_id ?? ''))
     .filter(Boolean));
   const opening_balance = Number(input.openingBalance || 0) + Number(input.openingSafeCash || 0)
   return {

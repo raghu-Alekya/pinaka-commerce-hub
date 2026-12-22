@@ -253,7 +253,7 @@ function readMerchantDiscount(value: unknown): FnbMerchantDiscount | null {
   }
   const isNc = source.is_nc ?? source.isNc;
   return {
-    type: typeText,
+    type: typeText as 'fixed' | 'percentage' | null,
     amount: readMoney(source.amount, 'merchant_discount.amount', false),
     value: readMoney(source.value, 'merchant_discount.value', false),
     reason: readText(source.reason),

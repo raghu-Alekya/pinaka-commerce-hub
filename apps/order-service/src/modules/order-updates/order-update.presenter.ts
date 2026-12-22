@@ -4,6 +4,8 @@ import { loyaltyAmountFromMeta, withLoyaltyDiscountFee } from '../../loyalty/loy
 import { OrderResponsePresenter } from '../../responses/order-response.presenter';
 import type { OrderGraph } from './order-update.types';
 
+type OrderMetaEntry = { key?: string; value?: unknown };
+
 @Injectable()
 export class OrderUpdatePresenter {
   constructor(
@@ -20,8 +22,8 @@ export class OrderUpdatePresenter {
     const sourceLines = (Array.isArray(storeOrder?.lineItems) ? storeOrder.lineItems : stored.line_items) as PosLineItem[] | undefined;
     const feeLines = (Array.isArray(storeOrder?.feeLines) ? storeOrder.feeLines : stored.fee_lines) as PosFeeLine[] | undefined;
     const metadata = [
-      ...(Array.isArray(storeOrder?.metaData) ? storeOrder.metaData : []),
-      ...(Array.isArray(graph.order.metadata) ? graph.order.metadata : []),
+      ...(Array.isArray(storeOrder?.metaData) ? storeOrder.metaData as OrderMetaEntry[] : []),
+      ...(Array.isArray(graph.order.metadata) ? graph.order.metadata as OrderMetaEntry[] : []),
       ...(Array.isArray(stored.meta_data) ? stored.meta_data as Array<{ key?: string; value?: unknown }> : []),
     ];
     const redemption = loyaltyAmountFromMeta(metadata);
@@ -50,10 +52,10 @@ export class OrderUpdatePresenter {
         duplicate: false,
       },
       request,
-    });
+    }) as Record<string, any>;
     const responseMeta = Array.isArray(response?.meta_data) ? response.meta_data : [];
     const storedMeta = [
-      ...(Array.isArray(storeOrder?.metaData) ? storeOrder.metaData : []),
+      ...(Array.isArray(storeOrder?.metaData) ? storeOrder.metaData as OrderMetaEntry[] : []),
     ];
     const storedValue = (key: string, fallback: unknown) => {
       const value = storedMeta.find((entry: any) => entry?.key === key)?.value;
@@ -61,7 +63,7 @@ export class OrderUpdatePresenter {
     };
     const paymentEntry = [
       ...storedMeta,
-      ...(Array.isArray(graph.order.metadata) ? graph.order.metadata : []),
+      ...(Array.isArray(graph.order.metadata) ? graph.order.metadata as OrderMetaEntry[] : []),
       ...(Array.isArray(stored.meta_data) ? stored.meta_data : []),
     ].find((entry: any) => entry?.key === '_pos_payments');
     const payments = Array.isArray(paymentEntry?.value) ? paymentEntry.value : null;

@@ -1,4 +1,4 @@
-import { DataSource, type DataSourceOptions } from 'typeorm';
+import { DataSource, type DataSourceOptions, type EntityMetadata } from 'typeorm';
 
 export const DEFAULT_POSTGRES_DB = 'pinaka_commerce_hub_new';
 
@@ -1088,7 +1088,7 @@ async function ensureEnumTypes(
  * columns, and PostgreSQL keeps every dropped column until the 1600-column limit.
  */
 export async function createMissingTables(dataSource: DataSource): Promise<string[]> {
-  const missing = [];
+  const missing: EntityMetadata[] = [];
   for (const entity of dataSource.entityMetadatas) {
     if (!(await tableExists(dataSource, entity.tableName))) missing.push(entity);
   }

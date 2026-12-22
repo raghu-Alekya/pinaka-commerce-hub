@@ -3,13 +3,15 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "apps/connector-service/src",
   "projectType": "application",
-  "tags": ["type:app"],
+  "tags": [
+    "type:app"
+  ],
   "targets": {
     "serve": {
       "command": "npx tsx apps/connector-service/src/main.ts"
     },
     "build": {
-      "command": "npx tsc --noEmit"
+      "command": "npx tsc --noEmit -p apps/connector-service/tsconfig.build.json"
     }
   }
 }

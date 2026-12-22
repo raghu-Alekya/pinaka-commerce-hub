@@ -24,7 +24,6 @@ import {
   MerchantCrudService,
   withPlanLicenseCounts,
 } from './merchant-crud.service';
-import { SubscriptionPlanChangeController } from '../master/plans/subscription-plan-change.controller';
 import { MerchantRepository } from './merchant.repository';
 import { FileStorageService } from '../file-storage/file-storage.service';
 import { decryptMerchantPassword } from './merchant-password-crypto';
@@ -382,8 +381,7 @@ export class CompactMerchantController {
         ((values.address as Input)?.addressLine2 ??
           (values.address as Input)?.address_line2 ??
           (values.address as Input)?.unit ??
-          null) ??
-        null;
+          null);
       values.address_line2 = values.address_line2 ?? values.addressLine2 ?? null;
 
       values.postalCode =
@@ -395,8 +393,7 @@ export class CompactMerchantController {
           (values.address as Input)?.postal_code ??
           (values.address as Input)?.zipCode ??
           (values.address as Input)?.zip ??
-          null) ??
-        null;
+          null);
       values.pinCode = values.pinCode ?? values.postalCode ?? null;
       values.postal_code = values.postal_code ?? values.postalCode ?? null;
 
@@ -675,22 +672,6 @@ export class CompactMerchantController {
           if (availSubCols.has(col)) subData[col] = val;
         };
 
-        const storeTypeName = await storeTypeNameForPlan(
-          manager,
-          String(input.planId),
-        );
-        const [plan] = await manager.query(
-          `SELECT * FROM public.plans WHERE id::text=$1`,
-          [String(input.planId)],
-        );
-        const planName =
-          plan?.name || plan?.planName || plan?.plan_name || 'Plan';
-        const entitlements = JSON.stringify(
-          plan?.included_features ||
-            plan?.includedFeatures ||
-            plan?.entitlements ||
-            [],
-        );
         setSubCol('id', subId);
         setSubCol('subscription_code', subId);
         setSubCol('merchant_id', rowId);
@@ -1030,7 +1011,7 @@ export class CompactMerchantController {
     return this.update(id, body, false, request);
   }
 
-  private async update(
+  async update(
     id: string,
     body: Input,
     replace: boolean,

@@ -1,6 +1,5 @@
 import { BadRequestException, Body, Controller, Headers, HttpCode, Inject, Post, Req, UnauthorizedException } from '@nestjs/common';
 import { timingSafeEqual } from 'node:crypto';
-import type { Request } from 'express';
 import { NotificationDispatcher } from './notification.dispatcher';
 import { assertOrderCreatedNotification, type OrderCreatedNotification } from './order-created.notification';
 
@@ -14,7 +13,7 @@ export class NotificationsController {
   @Post('orders')
   @HttpCode(200)
   async publishOrder(
-    @Req() request: Request,
+    @Req() request: { socket?: { remoteAddress?: string | null }; ip?: string },
     @Headers('x-notification-key') key: string | undefined,
     @Body() body: Partial<OrderCreatedNotification>,
   ) {
@@ -39,7 +38,7 @@ export class NotificationsController {
   }
 }
 
-function assertLocalCaller(request: Request): void {
+function assertLocalCaller(request: { socket?: { remoteAddress?: string | null }; ip?: string }): void {
   const address = request.socket?.remoteAddress || request.ip || '';
   const local = address === '127.0.0.1' || address === '::1' || address === '::ffff:127.0.0.1';
   if (!local) throw new UnauthorizedException('Notification endpoint is local only');

@@ -181,7 +181,9 @@ export class OrderCouponService {
         }
       });
     }
-    const fees = (Array.isArray(store.feeLines) ? store.feeLines : []).map((fee) => ({ ...fee })) as PosFeeLine[];
+    const fees = (Array.isArray(store.feeLines) ? store.feeLines : [])
+      .filter((fee): fee is Record<string, unknown> => Boolean(fee) && typeof fee === 'object')
+      .map((fee) => ({ ...fee })) as PosFeeLine[];
     if (!fees.some((fee) => isCouponDiscountFee(fee))) {
       fees.push({ name: 'coupon_discount', total: '0.00', tax_status: 'none' });
     }

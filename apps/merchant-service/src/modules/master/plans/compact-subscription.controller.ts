@@ -2,11 +2,15 @@ import { BadRequestException, Body, Controller, Delete, ForbiddenException, Get,
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import { MerchantCrudService } from '../../merchant/merchant-crud.service';
 import { SubscriptionPlanChangeController } from './subscription-plan-change.controller';
+import { FileStorageService } from '../../file-storage/file-storage.service';
 import { isWebConsoleRequest, sameMerchant } from '../../shared/console-access';
 type ConsoleRequest = { headers?: { 'x-pch-web-console'?: string }; user?: { accountType?: string; merchantId?: string; merchantCode?: string } };
 @Controller(['api/v1/subscriptions', 'connector/api/v1/subscriptions'])
 export class CompactSubscriptionController {
-  constructor(@Inject(MerchantRepository) private readonly repository: MerchantRepository) {}
+  constructor(
+    @Inject(MerchantRepository) private readonly repository: MerchantRepository,
+    @Inject(FileStorageService) private readonly files: FileStorageService,
+  ) {}
   private get service() { return new MerchantCrudService(this.repository.requireDataSource()); }
   private scopedMerchant(request: ConsoleRequest): string | undefined {
     if (!isWebConsoleRequest(request)) return undefined;
@@ -41,7 +45,7 @@ export class CompactSubscriptionController {
     return this.service.listSubscriptions(scope || merchantId, 'ACTIVE');
   }
   @Post('subscription-plan-changes')
-  planChange(@Body() body: Record<string, unknown>,@Req() request: ConsoleRequest) { return new SubscriptionPlanChangeController(this.repository).change(body, request); }
+  planChange(@Body() body: Record<string, unknown>,@Req() request: ConsoleRequest) { return new SubscriptionPlanChangeController(this.repository, this.files).change(body, request); }
   @Get(':id') get(@Param('id') id: string,@Req() request: ConsoleRequest) { return this.ownedSubscription(id, request); }
   @Post() create(@Body() body: Record<string, unknown>,@Req() request: ConsoleRequest) {
     const scope = this.assertMerchant(request, String(body?.merchantId || ''));

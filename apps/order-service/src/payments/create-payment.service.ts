@@ -647,7 +647,7 @@ export class CreatePaymentService {
     tender: TenderInput,
     configuration: unknown,
     credentials: GatewayCredentials,
-  ): GatewayCredentials {
+  ): Promise<GatewayCredentials> {
     const posDevice = readPosDeviceId(tender.order.request_payload);
     if (!posDevice.ok) {
       logPayrocPayment('mapping_error', {

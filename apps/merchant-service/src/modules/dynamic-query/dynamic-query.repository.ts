@@ -146,7 +146,9 @@ export class DynamicQueryRepository {
   }
 
   async getSubscriptions(filter: SubscriptionFilterDTO): Promise<SubscriptionEntity[]> {
-    const qb = this.repo(SubscriptionEntity).createQueryBuilder('subscription');
+    const qb = this.repo(SubscriptionEntity).createQueryBuilder('subscription')
+      .leftJoinAndSelect('subscription.plan', 'subscriptionPlan')
+      .leftJoinAndSelect('subscriptionPlan.storeType', 'subscriptionPlanStoreType');
     const merchantId = await this.optionalMerchantBusinessId(filter.merchantId);
     if (filter.merchantId && !merchantId) return [];
     if (merchantId) this.whereEqual(qb, 'merchantId', merchantId);
@@ -283,7 +285,9 @@ export class DynamicQueryRepository {
     const planInput = filter.planId?.trim();
     if (!subscriptionId && !merchantInput && !planInput) return 'catalog';
 
-    const qb = this.repo(SubscriptionEntity).createQueryBuilder('subscription');
+    const qb = this.repo(SubscriptionEntity).createQueryBuilder('subscription')
+      .leftJoinAndSelect('subscription.plan', 'subscriptionPlan')
+      .leftJoinAndSelect('subscriptionPlan.storeType', 'subscriptionPlanStoreType');
     let constrained = false;
     if (subscriptionId) {
       qb.andWhere('(subscription.id = :subscriptionLookup OR subscription.subscriptionCode = :subscriptionLookup)', {
@@ -300,7 +304,7 @@ export class DynamicQueryRepository {
     let subscriptions = constrained ? await qb.getMany() : [];
     if (planInput) {
       const planCode = planInput.toUpperCase();
-      subscriptions = subscriptions.filter(row => row.planId === planInput || row.planCode === planCode);
+      subscriptions = subscriptions.filter(row => row.planId === planInput || row.plan?.planCode.toUpperCase() === planCode);
     }
     if (constrained && !subscriptions.length) return 'missing';
 
@@ -328,8 +332,14 @@ export class DynamicQueryRepository {
 
   private async roleTemplateIdsForPlans(plans: PlanEntity[], subscriptions: SubscriptionEntity[]): Promise<string[]> {
     const keys = new Set<string>();
-    for (const plan of plans) if (plan.storeType?.trim()) keys.add(plan.storeType.trim().toUpperCase());
-    for (const subscription of subscriptions) if (subscription.storeTypeName?.trim()) keys.add(subscription.storeTypeName.trim().toUpperCase());
+    for (const plan of plans) {
+      const storeTypeCode = plan.storeType?.storeTypeCode?.trim();
+      if (storeTypeCode) keys.add(storeTypeCode.toUpperCase());
+    }
+    for (const subscription of subscriptions) {
+      const storeTypeCode = subscription.plan?.storeType?.storeTypeCode?.trim();
+      if (storeTypeCode) keys.add(storeTypeCode.toUpperCase());
+    }
     if (!keys.size) return [];
     const storeTypes = await this.repo(StoreTypeEntity).createQueryBuilder('storeType')
       .where('UPPER(storeType.storeTypeCode) IN (:...storeTypeKeys) OR UPPER(storeType.name) IN (:...storeTypeKeys)', {
@@ -504,7 +514,7 @@ export class DynamicQueryRepository {
     if (!store) return null;
     return {
       legacyId: store.id,
-      uuid: store.uuid ?? null,
+      uuid: store.id ?? null,
       merchantBusinessId: store.merchantId,
       merchantUuid: await this.merchants.resolveMerchantUuid(store.merchantId),
     };

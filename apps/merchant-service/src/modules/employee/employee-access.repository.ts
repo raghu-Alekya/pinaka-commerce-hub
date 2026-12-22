@@ -95,7 +95,16 @@ export class EmployeeAccessRepository implements OnModuleInit, OnModuleDestroy {
           ? await this.read(manager, 'permissions', 'permissionKey', permissionKey.trim().toUpperCase())
           : (await manager.query('SELECT to_jsonb(p) AS row FROM public.permissions p ORDER BY permission_key')).map((r: { row: Row }) => normalize(r.row));
         if (permissionKey && !permissions.length) throw new NotFoundException('Permission not found');
-        const results = [];
+        const results: Array<{
+          permissionId: string;
+          permissionKey: string;
+          featureId: string;
+          featureKey?: string;
+          entitled: boolean;
+          roleAllowed: boolean;
+          allowed: boolean;
+          reason: string;
+        }> = [];
         for (const permission of permissions) {
           const [feature] = await this.read(manager, 'features', 'id', permission.featureId);
           const storeOverride = storeOverrides.find(row => row.featureId === permission.featureId);

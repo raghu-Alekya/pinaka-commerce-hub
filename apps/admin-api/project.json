@@ -3,13 +3,15 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "apps/admin-api/src",
   "projectType": "application",
-  "tags": ["type:app"],
+  "tags": [
+    "type:app"
+  ],
   "targets": {
     "serve": {
       "command": "npx tsx apps/admin-api/src/main.ts"
     },
     "build": {
-      "command": "npx tsc --noEmit"
+      "command": "npx tsc --noEmit -p apps/admin-api/tsconfig.build.json"
     }
   }
 }

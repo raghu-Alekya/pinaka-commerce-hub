@@ -1,5 +1,6 @@
 import { BadRequestException, Body, Controller, ForbiddenException, Inject, Post, Req } from '@nestjs/common';
 import { CompactMerchantController } from '../../merchant/compact-merchant.controller';
+import { FileStorageService } from '../../file-storage/file-storage.service';
 import { isWebConsoleRequest } from '../../shared/console-access';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 
@@ -13,7 +14,10 @@ type Input = Record<string, unknown>;
   'connector/api/v1/subscription-plan-changes',
 ])
 export class SubscriptionPlanChangeController {
-  constructor(@Inject(MerchantRepository) private readonly repository: MerchantRepository) {}
+  constructor(
+    @Inject(MerchantRepository) private readonly repository: MerchantRepository,
+    @Inject(FileStorageService) private readonly files: FileStorageService,
+  ) {}
 
   @Post()
   async change(@Body() body: Input, @Req() request?: { headers?: { 'x-pch-web-console'?: string }; user?: { accountType?: string; merchantId?: string; merchantCode?: string } }) {
@@ -40,7 +44,7 @@ export class SubscriptionPlanChangeController {
 
     // Reuse the existing merchant edit flow, including its store-type checks and
     // subscription versioning, instead of maintaining a second update path.
-    const result = await new CompactMerchantController(this.repository)
+    const result = await new CompactMerchantController(this.repository, this.files)
       .update(merchantId, changes, false);
 
     return {

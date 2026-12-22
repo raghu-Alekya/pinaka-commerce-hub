@@ -39,6 +39,25 @@ export class CreatePlanDto extends AuditInputDto {
   storeTypeId?: string | null;
 
   @IsOptional()
+  @IsString()
+  storeType?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedStores?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedTerminals?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedEmployees?: number;
+
+  @IsOptional()
   @IsInt()
   @Min(0)
   storesLimit?: number;
@@ -122,6 +141,25 @@ export class UpdatePlanDto extends AuditInputDto {
   @IsOptional()
   @IsUUID()
   storeTypeId?: string | null;
+
+  @IsOptional()
+  @IsString()
+  storeType?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedStores?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedTerminals?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  includedEmployees?: number;
 
   @IsOptional()
   @IsInt()
