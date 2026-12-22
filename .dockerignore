@@ -1,0 +1,17 @@
+.git
+**/.git
+**/node_modules
+.pnpm-store
+.nx
+**/.nx
+.env
+.env.*
+!.env.example
+uploads
+**/uploads
+dist
+coverage
+scratch
+.DS_Store
+*.log
+apps/merchant-service.zip

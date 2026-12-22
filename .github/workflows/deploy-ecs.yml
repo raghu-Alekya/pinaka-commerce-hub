@@ -1,0 +1,220 @@
+name: Build and deploy ECS services
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.github/ISSUE_TEMPLATE/**'
+  workflow_dispatch:
+    inputs:
+      service:
+        description: Service to deploy (or all deployable services)
+        required: true
+        type: choice
+        default: all
+        options:
+          - all
+          - admin-api
+          - analytics-service
+          - auth-service
+          - connector-service
+          - gateway
+          - inventory-service
+          - loyalty-service
+          - menu-service
+          - merchant-service
+          - notification-service
+          - order-service
+          - pos-integration-service
+          - staff-service
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pinaka-production-ecs
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  AWS_ACCOUNT_ID: '970547363057'
+  ECS_CLUSTER: pinaka-commerce-hub
+  ECR_PREFIX: 970547363057.dkr.ecr.us-east-1.amazonaws.com/pinaka
+
+jobs:
+  detect:
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.matrix.outputs.services }}
+      has_services: ${{ steps.matrix.outputs.has_services }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Find affected deployable services
+        id: matrix
+        shell: bash
+        env:
+          REQUESTED_SERVICE: ${{ inputs.service }}
+        run: |
+          SERVICES='["admin-api","analytics-service","auth-service","connector-service","gateway","inventory-service","loyalty-service","menu-service","merchant-service","notification-service","order-service","pos-integration-service","staff-service"]'
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$REQUESTED_SERVICE" == all ]]; then
+              MATRIX="$SERVICES"
+            else
+              MATRIX="$(node -e 'const allowed=new Set(JSON.parse(process.argv[1])); const chosen=process.argv[2]; if(!allowed.has(chosen)) process.exit(2); process.stdout.write(JSON.stringify([chosen]))' "$SERVICES" "$REQUESTED_SERVICE")"
+            fi
+          else
+            BASE='${{ github.event.before }}'
+            if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then
+              BASE="$(git rev-parse HEAD^)"
+            fi
+            CHANGED_FILES="$(git diff --name-only "$BASE" HEAD)"
+            if grep -Eq '^(docker/|\.dockerignore$|package\.json$|pnpm-lock\.yaml$|pnpm-workspace\.yaml$)' <<< "$CHANGED_FILES"; then
+              MATRIX="$SERVICES"
+            else
+              PROJECTS="$(pnpm nx show projects --affected --base="$BASE" --head=HEAD --json)"
+              MATRIX="$(node -e 'const projects=JSON.parse(process.argv[1]); const allowed=new Set(JSON.parse(process.argv[2])); process.stdout.write(JSON.stringify(projects.filter(p=>allowed.has(p)).sort()))' "$PROJECTS" "$SERVICES")"
+            fi
+          fi
+          echo "services=$MATRIX" >> "$GITHUB_OUTPUT"
+          if [[ "$MATRIX" == '[]' ]]; then
+            echo 'has_services=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'has_services=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  validate:
+    needs: detect
+    if: needs.detect.outputs.has_services == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Lint, test, and build affected projects
+        env:
+          BASE_SHA: ${{ github.event.before }}
+          SERVICES_JSON: ${{ needs.detect.outputs.services }}
+          REQUESTED_EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$REQUESTED_EVENT" == workflow_dispatch ]]; then
+            PROJECTS="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).join(","))' "$SERVICES_JSON")"
+            pnpm nx run-many -t lint,test,build --projects="$PROJECTS"
+          else
+            if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then BASE_SHA="$(git rev-parse HEAD^)"; fi
+            pnpm nx affected -t lint,test,build --base="$BASE_SHA" --head=HEAD
+          fi
+
+  build:
+    needs: [detect, validate]
+    if: needs.detect.outputs.has_services == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        service: ${{ fromJson(needs.detect.outputs.services) }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::970547363057:role/PinakaGitHubActionsDeployRole
+          aws-region: us-east-1
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build and push ARM64 image
+        env:
+          SERVICE: ${{ matrix.service }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          PORT=''
+          case "$SERVICE" in
+            gateway) PORT=3000 ;;
+            connector-service) PORT=3001 ;;
+            order-service) PORT=3002 ;;
+            merchant-service) PORT=3003 ;;
+            menu-service) PORT=3004 ;;
+            inventory-service) PORT=3005 ;;
+            analytics-service) PORT=3006 ;;
+            loyalty-service|pos-integration-service) PORT=3007 ;;
+            notification-service) PORT=3008 ;;
+            admin-api|staff-service) PORT=3009 ;;
+            auth-service) PORT=3010 ;;
+            *) echo "Unsupported service: $SERVICE" >&2; exit 1 ;;
+          esac
+          IMAGE="$ECR_PREFIX/$SERVICE:$IMAGE_TAG"
+          DOCKERFILE=docker/service.Dockerfile
+          if [[ "$SERVICE" == merchant-service ]]; then DOCKERFILE=docker/merchant-service.Dockerfile; fi
+          BUILD_ARGS=(--build-arg APP_NAME="$SERVICE" --build-arg APP_PORT="$PORT")
+          if [[ "$SERVICE" == merchant-service ]]; then BUILD_ARGS=(); fi
+          docker buildx build --platform linux/arm64 \
+            --file "$DOCKERFILE" \
+            "${BUILD_ARGS[@]}" \
+            --tag "$IMAGE" --push .
+
+  deploy:
+    needs: [detect, build]
+    if: needs.detect.outputs.has_services == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::970547363057:role/PinakaGitHubActionsDeployRole
+          aws-region: us-east-1
+      - name: Update task definition image and deploy
+        env:
+          SERVICES_JSON: ${{ needs.detect.outputs.services }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          while IFS= read -r SERVICE; do
+            ECS_SERVICE="pinaka-$SERVICE"
+            IMAGE="$ECR_PREFIX/$SERVICE:$IMAGE_TAG"
+            CURRENT_TD="$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" --query 'services[0].taskDefinition' --output text)"
+            aws ecs describe-task-definition --task-definition "$CURRENT_TD" \
+              --query taskDefinition --output json > /tmp/task-definition.json
+            if ! jq -e --arg name "$SERVICE" '.containerDefinitions | any(.name == $name)' /tmp/task-definition.json >/dev/null; then
+              echo "Container $SERVICE was not found in task definition $CURRENT_TD" >&2
+              exit 1
+            fi
+            jq --arg name "$SERVICE" --arg image "$IMAGE" '
+              del(.taskDefinitionArn,.revision,.status,.requiresAttributes,.compatibilities,.registeredAt,.registeredBy,.deregisteredAt)
+              | .containerDefinitions |= map(if .name == $name then .image = $image else . end)
+            ' /tmp/task-definition.json > /tmp/task-definition-updated.json
+            NEW_TD="$(aws ecs register-task-definition --cli-input-json file:///tmp/task-definition-updated.json --query 'taskDefinition.taskDefinitionArn' --output text)"
+            aws ecs update-service --cluster "$ECS_CLUSTER" --service "$ECS_SERVICE" --task-definition "$NEW_TD" >/dev/null
+            aws ecs wait services-stable --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE"
+            aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+              --query 'services[0].deployments[?status==`PRIMARY`].{taskDefinition:taskDefinition,running:runningCount,desired:desiredCount}' --output table
+          done < <(node -e 'for (const service of JSON.parse(process.env.SERVICES_JSON)) console.log(service)')
