@@ -28,7 +28,12 @@ export class DeviceRepository {
       return await this.merchants.requireDataSource().transaction(async manager => {
         await manager.query('SELECT id FROM public.merchants WHERE id = $1 FOR UPDATE', [data.merchantId]);
         const [plan] = await manager.query(`
-          SELECT p.terminal_limit AS "terminalLimit"
+          SELECT COALESCE(
+              NULLIF(to_jsonb(p)->>'terminal_limit', '')::integer,
+              NULLIF(to_jsonb(p)->>'terminalLimit', '')::integer,
+              NULLIF(to_jsonb(p)->>'included_terminals', '')::integer,
+              NULLIF(to_jsonb(p)->>'includedTerminals', '')::integer
+            ) AS "terminalLimit"
           FROM public.subscriptions s
           JOIN public.plans p ON p.id::text = COALESCE(to_jsonb(s)->>'plan_id', to_jsonb(s)->>'planId')
           WHERE COALESCE(to_jsonb(s)->>'merchant_id', to_jsonb(s)->>'merchantId') = $1
@@ -45,7 +50,7 @@ export class DeviceRepository {
           WHERE merchant_id::text = $1 AND status = 'ACTIVE' AND COALESCE(is_deleted, false) = false
         `, [data.merchantId]);
         if (Number(count) >= Number(plan.terminalLimit)) {
-          throw new ConflictException(`Plan allows ${plan.terminalLimit} devices; ${count} are already active`);
+          throw new ConflictException(`Plan allows ${plan.terminalLimit} devices; ${count} are already active. Inactivate a device before activating this device.`);
         }
 
         const serialNumber = data.serialNumber?.trim() || null;
