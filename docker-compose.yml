@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # Redis Cache & Pub/Sub
   redis:
@@ -38,12 +36,13 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: pdh-postgres
+    command: [ "postgres", "-c", "max_connections=300", "-c", "idle_in_transaction_session_timeout=30000" ]
     ports:
       - "5432:5432"
     environment:
       POSTGRES_USER: pdh_user
       POSTGRES_PASSWORD: pdh_password
-      POSTGRES_DB: pinaka_delivery_hub
+      POSTGRES_DB: pinaka_commerce_hub_new
     volumes:
       - postgres_data:/var/lib/postgresql/data
 
@@ -56,10 +55,17 @@ services:
     environment:
       PGADMIN_DEFAULT_EMAIL: admin@pdh.com
       PGADMIN_DEFAULT_PASSWORD: pdh_password
+      PGADMIN_SERVER_JSON_FILE: /pgadmin4/servers.json
+      PGPASS_FILE: /pgpass
     depends_on:
       - postgres
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+      - ./docker/pgadmin/servers.json:/pgadmin4/servers.json:ro
+      - ./docker/pgadmin/pgpass:/pgpass:ro
 
 volumes:
   redis_data:
   rabbitmq_data:
   postgres_data:
+  pgadmin_data:

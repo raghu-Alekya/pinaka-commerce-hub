@@ -1,11 +1,9 @@
 import { Controller, Get, Post, Patch, Param, Body, NotFoundException } from '@nestjs/common';
 import { MenuRepository } from './menu.repository';
 
-const menuRepository = new MenuRepository();
-menuRepository.onModuleInit();
-
 @Controller('api/v1/menus')
 export class AppController {
+  constructor(private readonly menuRepository: MenuRepository) {}
   @Get('health')
   health() {
     return {
@@ -24,7 +22,7 @@ export class AppController {
 
   @Get(':merchantId')
   async getMenuByMerchant(@Param('merchantId') merchantId: string) {
-    const items = await menuRepository.getMenuByMerchant(merchantId);
+    const items = await this.menuRepository.getMenuByMerchant(merchantId);
     return {
       success: true,
       merchantId,
@@ -35,7 +33,7 @@ export class AppController {
 
   @Post(':merchantId/items')
   async saveMenuItem(@Param('merchantId') merchantId: string, @Body() body: any) {
-    const saved = await menuRepository.saveMenuItem(merchantId, body);
+    const saved = await this.menuRepository.saveMenuItem(merchantId, body);
     return {
       success: true,
       merchantId,
@@ -49,7 +47,7 @@ export class AppController {
     @Param('itemId') itemId: string,
     @Body('isAvailable') isAvailable: boolean
   ) {
-    const updated = await menuRepository.set86ItemStatus(merchantId, itemId, isAvailable);
+    const updated = await this.menuRepository.set86ItemStatus(merchantId, itemId, isAvailable);
     if (!updated) {
       throw new NotFoundException(`Menu Item '${itemId}' for merchant '${merchantId}' not found`);
     }
@@ -66,8 +64,8 @@ export class AppController {
 
   @Post(':merchantId/sync')
   async syncMenuToPlatforms(@Param('merchantId') merchantId: string) {
-    const items = await menuRepository.getMenuByMerchant(merchantId);
-    const auditRecord = await menuRepository.recordSyncAudit(merchantId, items.length);
+    const items = await this.menuRepository.getMenuByMerchant(merchantId);
+    const auditRecord = await this.menuRepository.recordSyncAudit(merchantId, items.length);
     
     console.log(`🚀 [Menu Sync Engine] Synchronized ${items.length} menu items for Store #${merchantId} to DoorDash & Swiggy`);
 

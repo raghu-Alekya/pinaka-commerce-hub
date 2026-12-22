@@ -1,41 +1,36 @@
-import { Entity, PrimaryGeneratedColumn, Column, CreateDateColumn, UpdateDateColumn } from 'typeorm';
+import type { DataSource } from 'typeorm';
 
-@Entity('analytics_snapshots')
 export class AnalyticsSnapshotEntity {
-  @PrimaryGeneratedColumn('uuid')
-  id!: string;
+  static async dropLegacyTable(dataSource: DataSource): Promise<void> {
+    await dataSource.query('DROP TABLE IF EXISTS public.analytics_daily_snapshots RESTRICT');
+  }
 
-  @Column({ type: 'varchar', length: 100 })
-  merchantId!: string; // e.g. "STORE-01"
 
-  @Column({ type: 'decimal', precision: 12, scale: 2, default: 0 })
-  totalRevenue!: number; // e.g. 15450.75
+  id!: string; // e.g. "SNAP-2026-09-03-STR-5001"
 
-  @Column({ type: 'integer', default: 0 })
-  totalOrders!: number; // e.g. 320
+  merchantId!: string;
 
-  @Column({ type: 'decimal', precision: 10, scale: 2, default: 0 })
-  averageOrderValue!: number; // AOV = totalRevenue / totalOrders
+  storeId!: string;
 
-  @Column({ type: 'jsonb', nullable: true })
-  platformBreakdown!: {
-    DOORDASH: { revenue: number; orderCount: number };
-    SWIGGY: { revenue: number; orderCount: number };
-    UBER_EATS: { revenue: number; orderCount: number };
-  };
+  dateString!: string; // e.g. "2026-09-03"
 
-  @Column({ type: 'jsonb', nullable: true })
-  statusBreakdown!: {
-    CREATED: number;
-    ACCEPTED: number;
-    READY_FOR_PICKUP: number;
-    DELIVERED: number;
-    CANCELLED: number;
-  };
+  totalGrossSales!: number;
 
-  @CreateDateColumn()
+  totalNetSales!: number;
+
+  totalOrdersCount!: number;
+
+  averageOrderValue!: number;
+
+  totalTaxCollected!: number;
+
+  totalDiscountsGiven!: number;
+
+  channelBreakdown!: Record<string, number>; // { POS: 1250.00, WOOCOMMERCE: 480.00, DOORDASH: 320.00 }
+
+  topProducts!: any[];
+
   createdAt!: Date;
 
-  @UpdateDateColumn()
   updatedAt!: Date;
 }

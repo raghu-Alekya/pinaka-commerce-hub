@@ -4,47 +4,37 @@ import {
   OnModuleDestroy,
   OnModuleInit,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import { DataSource, QueryFailedError, Repository } from 'typeorm';
-import { CreateUserDto, UpdateUserDto } from './user.dto';
+import { connectPostgres, createMissingTables } from '@pinaka-delivery-hub/database';
+import { SessionEntity } from '@pinaka-delivery-hub/auth';
+import { CreatePchUserDto, CreateUserDto, UpdateUserDto } from './user.dto';
 import { AccountEntity } from './account.entity';
+import { RefreshTokenEntity } from './refresh-token.entity';
 import { UserEntity, UserRole, UserStatus } from './user.entity';
 
 @Injectable()
 export class UserRepository implements OnModuleInit, OnModuleDestroy {
-  private dataSource?: DataSource;
-  private repository?: Repository<UserEntity>;
-  private accountRepository?: Repository<AccountEntity>;
-  private readonly inMemoryUsers: UserEntity[] = [];
-  private readonly inMemoryAccounts: AccountEntity[] = [];
-  private readonly inMemoryPasswords = new Map<string, string>();
-  private readonly inMemoryTokens = new Map<
-    string,
-    { hash: string; type: 'INVITE' | 'RESET'; expiresAt: Date }
-  >();
+  private dataSource!: DataSource;
+  private repository!: Repository<UserEntity>;
+  private refreshTokenRepository!: Repository<RefreshTokenEntity>;
+  private sessionRepository!: Repository<SessionEntity>;
 
   async onModuleInit(): Promise<void> {
-    try {
-      this.dataSource = new DataSource({
-        type: 'postgres',
-        host: process.env.POSTGRES_HOST || 'localhost',
-        port: Number(process.env.POSTGRES_PORT) || 5432,
-        username: process.env.POSTGRES_USER || 'pdh_user',
-        password: process.env.POSTGRES_PASSWORD || 'pdh_password',
-        database: process.env.POSTGRES_DB || 'pinaka_delivery_hub',
-        entities: [UserEntity, AccountEntity],
-        synchronize: true,
-      });
-      await this.dataSource.initialize();
-      this.repository = this.dataSource.getRepository(UserEntity);
-      this.accountRepository = this.dataSource.getRepository(AccountEntity);
-      console.log('🐘 [Auth PostgreSQL] Connected; users table is ready');
-    } catch (error: unknown) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(
-        `⚠️ [Auth PostgreSQL] Offline (${message}). Using in-memory fallback.`,
-      );
+    this.dataSource = await connectPostgres('Auth PostgreSQL', [
+      UserEntity,
+      RefreshTokenEntity,
+      SessionEntity,
+    ], { synchronize: false });
+    await AccountEntity.dropLegacyTable(this.dataSource);
+    const createdTables = await createMissingTables(this.dataSource);
+    if (createdTables.length) {
+      console.log(`🐘 [Auth PostgreSQL] Created missing tables: ${createdTables.join(', ')}`);
     }
+    this.repository = this.dataSource.getRepository(UserEntity);
+    this.refreshTokenRepository =
+      this.dataSource.getRepository(RefreshTokenEntity);
+    this.sessionRepository = this.dataSource.getRepository(SessionEntity);
+    console.log('🐘 [Auth PostgreSQL] users, sessions, and refresh_tokens tables are ready');
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -52,131 +42,77 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
   }
 
   async findAll(accountId?: string | null): Promise<UserEntity[]> {
-    return this.repository
-      ? this.repository.find({
-          where: accountId ? { accountId } : {},
-          order: { createdAt: 'DESC' },
-        })
-      : this.inMemoryUsers.filter(
-          (user) => !accountId || user.accountId === accountId,
-        );
+    return this.repository.find({
+      where: accountId ? { accountId } : {},
+      order: { createdAt: 'DESC' },
+    });
+  }
+
+  async findAllPch(): Promise<UserEntity[]> {
+    return this.repository.createQueryBuilder('user')
+      .where('user.merchantId IS NULL')
+      .andWhere('user.employeeId IS NULL')
+      .andWhere('user.role IN (:...roles)', { roles: [UserRole.OWNER, UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.AGENT] })
+      .orderBy('user.createdAt', 'DESC').getMany();
+  }
+
+  async createPch(dto: CreatePchUserDto, passwordHash: string): Promise<UserEntity> {
+    if (await this.repository.createQueryBuilder('user').where('lower(user.email) = lower(:email)', { email: dto.email }).getExists()) {
+      throw new ConflictException(`A user with email '${dto.email}' already exists`);
+    }
+    const username = dto.username.trim();
+    if (await this.repository.createQueryBuilder('user').where('lower(user.username) = lower(:username)', { username }).getExists()) {
+      throw new ConflictException(`A user with username '${username}' already exists`);
+    }
+    try {
+      return await this.repository.save(this.repository.create({
+        firstName: dto.first_name, lastName: dto.last_name, username,
+        email: dto.email, phoneNumber: dto.phone_number, role: dto.role,
+        status: UserStatus.ACTIVE, passwordHash,
+      }));
+    } catch (error: unknown) {
+      if (error instanceof QueryFailedError && (error.driverError as { code?: string }).code === '23505') {
+        throw new ConflictException('Email or username already exists');
+      }
+      throw error;
+    }
   }
 
   async findById(
     id: string,
     accountId?: string | null,
   ): Promise<UserEntity | null> {
-    return this.repository
-      ? this.repository.findOneBy(accountId ? { id, accountId } : { id })
-      : (this.inMemoryUsers.find(
-          (user) =>
-            user.id === id && (!accountId || user.accountId === accountId),
-        ) ?? null);
+    return this.repository.findOneBy(accountId ? { id, accountId } : { id });
   }
 
   async create(dto: CreateUserDto): Promise<UserEntity> {
     await this.assertEmailAvailable(dto.email);
-    if (this.repository) {
-      try {
-        return await this.repository.save(this.repository.create(dto));
-      } catch (error: unknown) {
-        this.handleUniqueEmailError(error, dto.email);
-        throw error;
-      }
+    try {
+      return await this.repository.save(this.repository.create(dto));
+    } catch (error: unknown) {
+      this.handleUniqueEmailError(error, dto.email);
+      throw error;
     }
-    const now = new Date();
-    const user: UserEntity = {
-      id: randomUUID(),
-      ...dto,
-      notificationEnabled: dto.notificationEnabled ?? true,
-      status: UserStatus.ACTIVE,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.inMemoryUsers.unshift(user);
-    return user;
-  }
-
-  async createAccountOwnerFromSignUp(
-    email: string,
-    passwordHash: string,
-  ): Promise<{ account: AccountEntity; user: UserEntity }> {
-    await this.assertEmailAvailable(email);
-    const firstName = email.split('@')[0] || 'User';
-    const accountName = `${firstName}'s Restaurant`;
-
-    if (this.dataSource?.isInitialized) {
-      try {
-        return await this.dataSource.transaction(async (manager) => {
-          const account = await manager.save(
-            manager.create(AccountEntity, { accountName }),
-          );
-          const user = await manager.save(
-            manager.create(UserEntity, {
-              accountId: account.id,
-              firstName,
-              lastName: '',
-              email,
-              phoneNumber: '',
-              role: UserRole.OWNER,
-              notificationEnabled: true,
-              status: UserStatus.ACTIVE,
-              passwordHash,
-            }),
-          );
-          return { account, user };
-        });
-      } catch (error: unknown) {
-        this.handleUniqueEmailError(error, email);
-        throw error;
-      }
-    }
-
-    const now = new Date();
-    const account: AccountEntity = {
-      id: randomUUID(),
-      accountName,
-      createdAt: now,
-      updatedAt: now,
-    };
-    const user: UserEntity = {
-      id: randomUUID(),
-      accountId: account.id,
-      firstName,
-      lastName: '',
-      email,
-      phoneNumber: '',
-      role: UserRole.OWNER,
-      notificationEnabled: true,
-      status: UserStatus.ACTIVE,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.inMemoryAccounts.push(account);
-    this.inMemoryUsers.unshift(user);
-    this.inMemoryPasswords.set(user.id, passwordHash);
-    return { account, user };
   }
 
   async findByEmailWithPassword(email: string): Promise<UserEntity | null> {
-    if (this.repository) {
-      return this.repository
-        .createQueryBuilder('user')
-        .addSelect('user.passwordHash')
-        .where('user.email = :email', { email })
-        .getOne();
-    }
-    const user = this.inMemoryUsers.find(
-      (candidate) => candidate.email === email,
-    );
-    if (!user) return null;
-    return { ...user, passwordHash: this.inMemoryPasswords.get(user.id) };
+    return this.repository
+      .createQueryBuilder('user')
+      .addSelect('user.passwordHash')
+      .where('user.email = :email', { email })
+      .getOne();
+  }
+
+  async findByLoginWithPassword(login: string): Promise<UserEntity | null> {
+    return this.repository
+      .createQueryBuilder('user')
+      .addSelect('user.passwordHash')
+      .where('lower(user.email) = lower(:login) OR lower(user.username) = lower(:login)', { login })
+      .getOne();
   }
 
   async findByEmail(email: string): Promise<UserEntity | null> {
-    return this.repository
-      ? this.repository.findOneBy({ email })
-      : (this.inMemoryUsers.find((user) => user.email === email) ?? null);
+    return this.repository.findOneBy({ email });
   }
 
   async createGoogleUser(
@@ -185,33 +121,17 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
     lastName: string,
   ): Promise<UserEntity> {
     await this.assertEmailAvailable(email);
-    const values: Partial<UserEntity> = {
-      firstName,
-      lastName,
-      email,
-      phoneNumber: '',
-      role: UserRole.USER,
-      notificationEnabled: true,
-      status: UserStatus.ACTIVE,
-    };
-    if (this.repository)
-      return this.repository.save(this.repository.create(values));
-    const now = new Date();
-    const user: UserEntity = {
-      id: randomUUID(),
-      ...values,
-      firstName,
-      lastName,
-      email,
-      phoneNumber: '',
-      role: UserRole.USER,
-      notificationEnabled: true,
-      status: UserStatus.ACTIVE,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.inMemoryUsers.unshift(user);
-    return user;
+    return this.repository.save(
+      this.repository.create({
+        firstName,
+        lastName,
+        email,
+        phoneNumber: '',
+        role: UserRole.USER,
+        notificationEnabled: true,
+        status: UserStatus.ACTIVE,
+      }),
+    );
   }
 
   async createInvitedUser(
@@ -221,40 +141,22 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
     expiresAt: Date,
   ): Promise<UserEntity> {
     await this.assertEmailAvailable(dto.email);
-    if (this.repository) {
-      const entity = this.repository.create({
-        ...dto,
-        accountId,
-        notificationEnabled: dto.notificationEnabled ?? true,
-        status: UserStatus.PENDING,
-        actionTokenHash: tokenHash,
-        actionTokenType: 'INVITE',
-        actionTokenExpiresAt: expiresAt,
-      });
-      try {
-        return await this.repository.save(entity);
-      } catch (error: unknown) {
-        this.handleUniqueEmailError(error, dto.email);
-        throw error;
-      }
+    try {
+      return await this.repository.save(
+        this.repository.create({
+          ...dto,
+          accountId,
+          notificationEnabled: dto.notificationEnabled ?? true,
+          status: UserStatus.PENDING,
+          actionTokenHash: tokenHash,
+          actionTokenType: 'INVITE',
+          actionTokenExpiresAt: expiresAt,
+        }),
+      );
+    } catch (error: unknown) {
+      this.handleUniqueEmailError(error, dto.email);
+      throw error;
     }
-    const now = new Date();
-    const user: UserEntity = {
-      id: randomUUID(),
-      accountId,
-      ...dto,
-      notificationEnabled: dto.notificationEnabled ?? true,
-      status: UserStatus.PENDING,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.inMemoryUsers.unshift(user);
-    this.inMemoryTokens.set(user.id, {
-      hash: tokenHash,
-      type: 'INVITE',
-      expiresAt,
-    });
-    return user;
   }
 
   async setActionToken(
@@ -263,38 +165,27 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
     type: 'INVITE' | 'RESET',
     expiresAt: Date,
   ): Promise<void> {
-    if (this.repository) {
-      await this.repository.update(userId, {
-        actionTokenHash: hash,
-        actionTokenType: type,
-        actionTokenExpiresAt: expiresAt,
-      });
-      return;
-    }
-    this.inMemoryTokens.set(userId, { hash, type, expiresAt });
+    await this.repository.update(userId, {
+      actionTokenHash: hash,
+      actionTokenType: type,
+      actionTokenExpiresAt: expiresAt,
+    });
   }
 
   async findByActionToken(
     hash: string,
     type: 'INVITE' | 'RESET',
   ): Promise<UserEntity | null> {
-    if (this.repository) {
-      return this.repository
-        .createQueryBuilder('user')
-        .addSelect([
-          'user.actionTokenHash',
-          'user.actionTokenType',
-          'user.actionTokenExpiresAt',
-        ])
-        .where('user.actionTokenHash = :hash', { hash })
-        .andWhere('user.actionTokenType = :type', { type })
-        .getOne();
-    }
-    const match = this.inMemoryUsers.find((user) => {
-      const token = this.inMemoryTokens.get(user.id);
-      return token?.hash === hash && token.type === type;
-    });
-    return match ?? null;
+    return this.repository
+      .createQueryBuilder('user')
+      .addSelect([
+        'user.actionTokenHash',
+        'user.actionTokenType',
+        'user.actionTokenExpiresAt',
+      ])
+      .where('user.actionTokenHash = :hash', { hash })
+      .andWhere('user.actionTokenType = :type', { type })
+      .getOne();
   }
 
   async activateWithPassword(
@@ -306,27 +197,7 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
     user.actionTokenHash = null;
     user.actionTokenType = null;
     user.actionTokenExpiresAt = null;
-    if (this.repository) return this.repository.save(user);
-    this.inMemoryPasswords.set(user.id, passwordHash);
-    this.inMemoryTokens.delete(user.id);
-    user.updatedAt = new Date();
-    return user;
-  }
-
-  async createAccount(accountName: string): Promise<AccountEntity> {
-    if (this.accountRepository)
-      return this.accountRepository.save(
-        this.accountRepository.create({ accountName }),
-      );
-    const now = new Date();
-    const account: AccountEntity = {
-      id: randomUUID(),
-      accountName,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.inMemoryAccounts.push(account);
-    return account;
+    return this.repository.save(user);
   }
 
   async update(
@@ -339,38 +210,91 @@ export class UserRepository implements OnModuleInit, OnModuleDestroy {
     if (dto.email && dto.email !== user.email)
       await this.assertEmailAvailable(dto.email, id);
     Object.assign(user, dto, { updatedAt: new Date() });
-    if (this.repository) {
-      try {
-        return await this.repository.save(user);
-      } catch (error: unknown) {
-        this.handleUniqueEmailError(error, dto.email ?? user.email);
-        throw error;
-      }
+    try {
+      return await this.repository.save(user);
+    } catch (error: unknown) {
+      this.handleUniqueEmailError(error, dto.email ?? user.email);
+      throw error;
     }
-    return user;
   }
 
   async delete(id: string, accountId?: string | null): Promise<boolean> {
-    if (this.repository)
-      return (
-        (await this.repository.delete(accountId ? { id, accountId } : { id }))
-          .affected === 1
-      );
-    const index = this.inMemoryUsers.findIndex((user) => user.id === id);
-    if (index < 0) return false;
-    this.inMemoryPasswords.delete(id);
-    this.inMemoryTokens.delete(id);
-    this.inMemoryUsers.splice(index, 1);
-    return true;
+    return (
+      (await this.repository.delete(accountId ? { id, accountId } : { id }))
+        .affected === 1
+    );
+  }
+
+  async createRefreshToken(
+    token: Pick<RefreshTokenEntity, 'id' | 'userId' | 'tokenHash' | 'expiresAt'>,
+  ): Promise<void> {
+    await this.refreshTokenRepository.save(
+      this.refreshTokenRepository.create(token),
+    );
+  }
+
+  async findActiveRefreshToken(id: string): Promise<RefreshTokenEntity | null> {
+    const token = await this.refreshTokenRepository
+      .createQueryBuilder('token')
+      .addSelect('token.tokenHash')
+      .where('token.id = :id', { id })
+      .getOne();
+    if (!token || token.revokedAt || token.expiresAt.getTime() <= Date.now())
+      return null;
+    return token;
+  }
+
+  async revokeRefreshToken(id: string, replacedById?: string): Promise<void> {
+    await this.refreshTokenRepository.update(id, {
+      revokedAt: new Date(),
+      replacedById: replacedById ?? null,
+    });
+  }
+
+  async createSession(session: Pick<
+    SessionEntity,
+    'id' | 'userId' | 'accountId' | 'email' | 'role' | 'accessTokenHash' | 'refreshTokenId' | 'expiresAt'
+  >): Promise<SessionEntity> {
+    return this.sessionRepository.save(this.sessionRepository.create(session));
+  }
+
+  async findActiveSession(id: string, accessTokenHash: string): Promise<SessionEntity | null> {
+    const session = await this.sessionRepository
+      .createQueryBuilder('session')
+      .addSelect('session.accessTokenHash')
+      .where('session.id = :id', { id })
+      .getOne();
+    if (
+      !session ||
+      session.revokedAt ||
+      session.expiresAt.getTime() <= Date.now() ||
+      session.accessTokenHash !== accessTokenHash
+    ) {
+      return null;
+    }
+    return session;
+  }
+
+  async touchSession(id: string): Promise<void> {
+    await this.sessionRepository.update(id, { lastUsedAt: new Date() });
+  }
+
+  async revokeSession(id: string): Promise<void> {
+    await this.sessionRepository.update(id, { revokedAt: new Date() });
+  }
+
+  async revokeSessionsForRefreshToken(refreshTokenId: string): Promise<void> {
+    await this.sessionRepository.update(
+      { refreshTokenId },
+      { revokedAt: new Date() },
+    );
   }
 
   private async assertEmailAvailable(
     email: string,
     excludedId?: string,
   ): Promise<void> {
-    const users = this.repository
-      ? await this.repository.findBy({ email })
-      : this.inMemoryUsers.filter((user) => user.email === email);
+    const users = await this.repository.findBy({ email });
     if (users.some((user) => user.id !== excludedId))
       throw new ConflictException(
         `A user with email '${email}' already exists`,
