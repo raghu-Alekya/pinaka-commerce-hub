@@ -239,15 +239,8 @@ export class ShiftReportService {
                over_short, opened_at, closed_at, created_at
           FROM public.pos_shifts WHERE store_id::text=$1 ORDER BY created_at DESC, id DESC`, [id]);
     const records: Array<{ date: string; report: Record<string, unknown>; orders: ReportOrder[]; payments: ReportPayment[] }> = [];
-    for (let index = 0; index < shifts.length; index += 100) {
-      const batch = shifts.slice(index, index + 100);
-      const ids = batch.map(shift => shift.id);
-      const [metaRows, orderRows, paymentRows, drawerRows, dropRows, voidRows] = await Promise.all([
-        this.rows<{shift_id: string; meta_name: string; meta_value: unknown}>(db,
-          `SELECT shift_id, meta_name, meta_value FROM public.pos_shift_meta
-             WHERE shift_id=ANY($1::text[])
-             ORDER BY CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END, meta_name`, [ids]),
-        this.rows<ReportOrder & {shift_id: string}>(db,
+    // Match orders once for the full shift set to avoid rescanning legacy order metadata per batch.
+    const orderRows = shifts.length ? await this.rows<ReportOrder & {shift_id: string}>(db,
           `WITH keys AS MATERIALIZED (
              SELECT shift.id AS shift_id, legacy.number AS legacy_number
                FROM public.pos_shifts shift
@@ -265,21 +258,21 @@ export class ShiftReportService {
            ), refs AS (
              SELECT shift_id, shift_id AS ref FROM keys
              UNION SELECT shift_id, legacy_number FROM keys WHERE legacy_number IS NOT NULL
-           ), scoped AS MATERIALIZED (
-             SELECT order_id, shift_id, local_shift_id, meta_data, client_order_id, status,
+           ), scoped AS NOT MATERIALIZED (
+             SELECT id, order_id, shift_id, local_shift_id, meta_data, client_order_id, status,
                     total, customer_name, payment_method_title, line_items, fee_lines, created_at
-               FROM public.store_orders WHERE store_id=$2::uuid
+               FROM public.store_orders
            ), matches AS (
-             SELECT o.order_id, r.shift_id FROM scoped o
+             SELECT o.id AS row_id, r.shift_id FROM scoped o
                CROSS JOIN LATERAL (VALUES (o.shift_id), (o.local_shift_id)) v(ref)
                JOIN refs r ON r.ref=v.ref
              UNION
-             SELECT o.order_id, r.shift_id FROM scoped o
+             SELECT o.id AS row_id, r.shift_id FROM scoped o
                JOIN public.store_orders_meta m ON m.order_id=o.order_id
                JOIN refs r ON r.ref=m.meta_value #>> '{}'
               WHERE lower(m.meta_key) IN ('shift_id','local_shift_id','_pos_shift_id')
              UNION
-             SELECT o.order_id, r.shift_id FROM scoped o
+             SELECT o.id AS row_id, r.shift_id FROM scoped o
                CROSS JOIN LATERAL jsonb_array_elements(CASE WHEN jsonb_typeof(o.meta_data)='array'
                  THEN o.meta_data ELSE '[]'::jsonb END) m(value)
                JOIN refs r ON r.ref=m.value->>'value'
@@ -287,8 +280,22 @@ export class ShiftReportService {
            )
            SELECT m.shift_id, o.order_id::text AS order_id, o.client_order_id, o.status,
                   o.total::float8 AS total, o.customer_name, o.payment_method_title, o.line_items, o.fee_lines, o.created_at
-             FROM matches m JOIN scoped o ON o.order_id=m.order_id
-            ORDER BY o.created_at, o.order_id`, [ids, id]),
+             FROM matches m JOIN scoped o ON o.id=m.row_id
+            ORDER BY o.created_at, o.order_id`, [shifts.map(shift => shift.id), id]) : [];
+    const ordersByShift = new Map<string, typeof orderRows>();
+    for (const row of orderRows) {
+      const rows = ordersByShift.get(row.shift_id) || [];
+      rows.push(row);
+      ordersByShift.set(row.shift_id, rows);
+    }
+    for (let index = 0; index < shifts.length; index += 100) {
+      const batch = shifts.slice(index, index + 100);
+      const ids = batch.map(shift => shift.id);
+      const [metaRows, paymentRows, drawerRows, dropRows, voidRows] = await Promise.all([
+        this.rows<{shift_id: string; meta_name: string; meta_value: unknown}>(db,
+          `SELECT shift_id, meta_name, meta_value FROM public.pos_shift_meta
+             WHERE shift_id=ANY($1::text[])
+             ORDER BY CASE WHEN status='ACTIVE' THEN 1 ELSE 0 END, meta_name`, [ids]),
         this.rows<ReportPayment & {shift_id: string}>(db,
           `SELECT shift_id, id::text AS id, order_id::text AS order_id, client_order_id,
                    payment_type::text AS payment_type, payment_method, payment_method_title,
@@ -309,7 +316,7 @@ export class ShiftReportService {
       ]);
       for (const shift of batch) {
         const meta = new Map(metaRows.filter(r => r.shift_id === shift.id).map(r => [r.meta_name, r.meta_value]));
-        const orders = orderRows.filter(r => r.shift_id === shift.id).map(r => ({ ...r, total: Number(r.total || 0), refunded: 0, fee_lines: r.fee_lines ?? [] }));
+        const orders = (ordersByShift.get(shift.id) || []).map(r => ({ ...r, total: Number(r.total || 0), refunded: 0, fee_lines: r.fee_lines ?? [] }));
         const payments = paymentRows.filter(r => r.shift_id === shift.id).map(r => ({ ...r, amount: Number(r.amount || 0), refund_amount: Number(r.refund_amount || 0) }));
         const drawer = drawerRows.filter(r => r.shift_id === shift.id);
         const drops = dropRows.filter(r => r.shift_id === shift.id).map(r => this.safeDropFromRecord(r.id, r.safe_data, r.created_at));
