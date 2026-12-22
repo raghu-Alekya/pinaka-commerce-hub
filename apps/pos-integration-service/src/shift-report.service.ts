@@ -333,9 +333,13 @@ export class ShiftReportService {
         });
         const inline = Array.isArray(report.void_items) ? report.void_items as Array<Record<string, unknown>> : [];
         const voidKeys = new Set(inline.map(v => `${v.order_id}|${v.item_id}|${v.quantity}`));
-        for (const v of voidRows.filter(r => r.shift_id === shift.id.toLowerCase()))
-          voidKeys.add(`${v.client_order_id}|${v.item_id}|${v.item_qty}`);
-        report.void_items_count = voidKeys.size;
+        let voidCount = inline.length;
+        for (const v of voidRows.filter(r => r.shift_id === shift.id.toLowerCase())) {
+          const key = `${v.client_order_id}|${v.item_id}|${v.item_qty}`;
+          if (!voidKeys.has(key)) voidCount++;
+          voidKeys.add(key);
+        }
+        report.void_items_count = voidCount;
         const parts = formatter.formatToParts(new Date(shift.created_at));
         const part = (type: string) => parts.find(p => p.type === type)?.value;
         records.push({ date: `${part('year')}-${part('month')}-${part('day')}`, report, orders, payments });
