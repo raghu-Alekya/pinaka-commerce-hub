@@ -14,9 +14,6 @@ import {
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
-import { unlink, writeFile } from 'node:fs/promises';
-import { basename, join } from 'node:path';
 import { RequireAuth } from '../../modules/shared/session-auth.guard';
 import {
   AddFastkeyProductsDto,
@@ -25,6 +22,7 @@ import {
   UpdateFastkeyDto,
 } from './fastkey.dto';
 import { FastkeyService } from './fastkey.service';
+import { FileStorageService } from '../../modules/file-storage/file-storage.service';
 
 type AuthenticatedRequest = {
   protocol?: string;
@@ -35,8 +33,6 @@ type AuthenticatedRequest = {
 
 type UploadedFastkeyImage = { buffer: Buffer; mimetype: string };
 
-const fastkeyImageDirectory = join(process.cwd(), 'uploads', 'fastkeys');
-mkdirSync(fastkeyImageDirectory, { recursive: true });
 const { memoryStorage } = require('multer');
 const fastkeyImageUpload = FileInterceptor('fastkey_image', {
   storage: memoryStorage(),
@@ -71,6 +67,8 @@ export class FastkeyController {
   constructor(
     @Inject(FastkeyService)
     private readonly service: FastkeyService,
+    @Inject(FileStorageService)
+    private readonly fileStorage: FileStorageService,
   ) {}
 
   @Post(['create', 'fastkeys/create'])
@@ -87,7 +85,7 @@ export class FastkeyController {
     try {
       if (file) {
         imagePath = await this.saveImage(file);
-        dto.fastkey_image = `${origin}${imagePath}`;
+        dto.fastkey_image = this.publicImageUrl(origin, imagePath);
       }
       return await this.service.create(dto, request.user?.id, origin);
     } catch (error) {
@@ -110,7 +108,7 @@ export class FastkeyController {
     try {
       if (file) {
         imagePath = await this.saveImage(file);
-        dto.fastkey_image = `${origin}${imagePath}`;
+        dto.fastkey_image = this.publicImageUrl(origin, imagePath);
       }
       const result = await this.service.update(dto, request.user?.id, origin);
       if (imagePath && result.previousImage) {
@@ -227,23 +225,19 @@ export class FastkeyController {
           ? '.webp'
           : '.jpg';
     const filename = `${randomUUID()}${extension}`;
-    await writeFile(join(fastkeyImageDirectory, filename), file.buffer);
-    return `/uploads/fastkeys/${filename}`;
+    return this.fileStorage.saveFastkeyImage(filename, file.buffer, file.mimetype);
+  }
+
+  private publicImageUrl(origin: string, imagePath: string): string {
+    return imagePath.startsWith('http://') || imagePath.startsWith('https://')
+      ? imagePath
+      : `${origin}${imagePath}`;
   }
 
   private async removeImage(imagePath: string): Promise<void> {
-    let pathname = imagePath;
-    try {
-      if (imagePath.startsWith('http://') || imagePath.startsWith('https://')) {
-        pathname = new URL(imagePath).pathname;
-      }
-    } catch {
-      return;
-    }
-    if (!pathname.startsWith('/uploads/fastkeys/')) return;
-    const filename = basename(pathname);
-    if (filename === 'no-image.png' || filename === 'no-image-2.png') return;
-    await unlink(join(fastkeyImageDirectory, filename)).catch(() => undefined);
+    const value = String(imagePath || '');
+    if (value.includes('no-image.png') || value.includes('no-image-2.png')) return;
+    await this.fileStorage.deletePublicUrl(value);
   }
 }
 

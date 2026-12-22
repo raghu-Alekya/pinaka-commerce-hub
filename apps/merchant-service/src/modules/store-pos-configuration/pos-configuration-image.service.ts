@@ -81,7 +81,7 @@ export class PosConfigurationImageService implements OnModuleInit {
     return {
       success: true as const,
       path,
-      url: `${origin}${path}`,
+      url: path.startsWith('http://') || path.startsWith('https://') ? path : `${origin}${path}`,
       imageName: imageName(file.originalname),
     };
   }
@@ -258,7 +258,7 @@ export class PosConfigurationImageService implements OnModuleInit {
     raw: string,
     strict: boolean,
   ): Promise<string | null> {
-    const owned = this.files.ownedStoreImagePath(location.merchantLabel, location.storeName, raw);
+    const owned = await this.files.ownedStoreImagePath(location.merchantLabel, location.storeName, raw);
     if (owned) return owned;
     if (raw.trim().startsWith(INLINE_IMAGE)) {
       const decoded = decodePosImageDataUrl(raw);

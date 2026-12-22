@@ -54,7 +54,7 @@ export class CreateEmployeeDto extends AuditInputDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(500)
+  @MaxLength(2048)
   profileImageUrl?: string;
 
   @IsOptional()
@@ -131,7 +131,7 @@ export class UpdateEmployeeDto extends AuditInputDto {
 
   @IsOptional()
   @IsString()
-  @MaxLength(500)
+  @MaxLength(2048)
   profileImageUrl?: string;
 
   @IsOptional()

@@ -31,5 +31,6 @@ import { AdministrationOverviewService } from './administration-overview/dto/adm
     DashboardFeaturesService,
     AdministrationOverviewService,
   ],
+  exports: [DashboardDatabase, DashboardAuthGuard],
 })
 export class DashboardModule {}
