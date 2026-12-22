@@ -90,11 +90,15 @@ export class LoyaltyController {
     if (!merchant) throw new BadRequestException('x-merchant-id header is required');
     if (!store) throw new BadRequestException('x-store-id header is required');
     const tokenMerchant = String(token.merchantId || '').trim();
+    const tokenMerchantCode = String((token as { merchantCode?: string }).merchantCode || '').trim();
     const tokenStore = String(token.storeId || '').trim();
-    if (!tokenMerchant || !tokenStore) {
-      throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
+    if (!tokenMerchant) {
+      throw new UnauthorizedException('Bearer token must include merchantId claim');
     }
-    if (merchant.toLowerCase() !== tokenMerchant.toLowerCase() || store.toLowerCase() !== tokenStore.toLowerCase()) {
+    const merchantMatches =
+      merchant.toLowerCase() === tokenMerchant.toLowerCase() ||
+      (Boolean(tokenMerchantCode) && merchant.toLowerCase() === tokenMerchantCode.toLowerCase());
+    if (!merchantMatches || (tokenStore && store.toLowerCase() !== tokenStore.toLowerCase())) {
       throw new ForbiddenException('Bearer token is not authorized for the requested merchant and store');
     }
     return { merchantId: merchant, storeId: store, actorId: token.sub };
