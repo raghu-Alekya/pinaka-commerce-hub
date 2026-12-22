@@ -273,18 +273,15 @@ export class AppController {
       this.assertShiftTokenScope(actor, existing.store_id, existing.merchant_id);
       const shift = await this.posRepository.updateShift(write.shiftId, write, async () => {
         if (!write.fields.includes('closing_balance')) return;
-        const preview = await this.shiftReport.previewClose(write.shiftId, Number(write.master.closing_balance));
-        const submittedTube = write.meta.find((row) => row.meta_name === 'tube_total_amount');
-        const tubeTotalAmount = submittedTube ? Number(submittedTube.meta_value) : preview.tubeTotalAmount;
         const submittedSafe = write.meta.find((row) => row.meta_name === 'opening_safe_cash');
         const safeCash = submittedSafe ? Number(submittedSafe.meta_value) : existing.opening_safe_cash;
         const declared = write.master.declared_cash;
         write.master.over_short = shiftCloseVariance(
-          Number(write.master.closing_balance), existing.expected_cash_in_drawer, safeCash, tubeTotalAmount,
+          Number(write.master.closing_balance), existing.expected_cash_in_drawer, safeCash,
         );
         write.master.discrepancy = declared == null
           ? write.master.over_short
-          : shiftCloseVariance(Number(declared), existing.expected_cash_in_drawer, safeCash, tubeTotalAmount);
+          : shiftCloseVariance(Number(declared), existing.expected_cash_in_drawer, safeCash);
         for (const field of ['over_short', 'discrepancy']) {
           if (!write.fields.includes(field)) write.fields.push(field);
         }
@@ -419,10 +416,11 @@ export class AppController {
   }
 
   @Get(['stores/:store_id/shifts/daily-summary', 'shifts/get-daily-shift-summary'])
-  getDailyShiftSummary(@Param('store_id') storeId?: string, @Query('store_id') queryStoreId?: string, @Headers('x-store-id') headerStoreId?: string) {
+  getDailyShiftSummary(@Param('store_id') storeId?: string, @Query('store_id') queryStoreId?: string, @Headers('x-store-id') headerStoreId?: string,
+    @Query('page') page?: string, @Query('per_page') perPage?: string) {
     const ids = [storeId, queryStoreId, headerStoreId].filter((id): id is string => Boolean(id?.trim())).map(id => id.trim());
     if (new Set(ids).size > 1) throw new BadRequestException('Conflicting store IDs');
-    return this.shiftReport.getDailyShiftSummary(ids[0]);
+    return this.shiftReport.getDailyShiftSummary(ids[0], page, perPage);
   }
 
   @Get('stores/:store_id/shifts/:shift_id')
