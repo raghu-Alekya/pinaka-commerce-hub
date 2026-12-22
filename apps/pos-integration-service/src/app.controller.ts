@@ -416,10 +416,11 @@ export class AppController {
   }
 
   @Get(['stores/:store_id/shifts/daily-summary', 'shifts/get-daily-shift-summary'])
-  getDailyShiftSummary(@Param('store_id') storeId?: string, @Query('store_id') queryStoreId?: string, @Headers('x-store-id') headerStoreId?: string) {
+  getDailyShiftSummary(@Param('store_id') storeId?: string, @Query('store_id') queryStoreId?: string, @Headers('x-store-id') headerStoreId?: string,
+    @Query('page') page?: string, @Query('per_page') perPage?: string) {
     const ids = [storeId, queryStoreId, headerStoreId].filter((id): id is string => Boolean(id?.trim())).map(id => id.trim());
     if (new Set(ids).size > 1) throw new BadRequestException('Conflicting store IDs');
-    return this.shiftReport.getDailyShiftSummary(ids[0]);
+    return this.shiftReport.getDailyShiftSummary(ids[0], page, perPage);
   }
 
   @Get('stores/:store_id/shifts/:shift_id')

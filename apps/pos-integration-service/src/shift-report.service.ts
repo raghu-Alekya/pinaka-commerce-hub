@@ -223,7 +223,7 @@ export class ShiftReportService {
     };
   }
 
-  async getDailyShiftSummary(storeId: string | undefined) {
+  async getDailyShiftSummary(storeId: string | undefined, pageInput?: string, perPageInput?: string) {
     const id = storeId?.trim();
     if (!id) throw new BadRequestException('store_id or x-store-id is required');
     const db = this.shifts.requireDataSource();
@@ -232,12 +232,32 @@ export class ShiftReportService {
     let formatter: Intl.DateTimeFormat;
     try { formatter = new Intl.DateTimeFormat('en-CA', { timeZone: store.timezone || 'UTC', year: 'numeric', month: '2-digit', day: '2-digit' }); }
     catch { throw new BadRequestException('Store timezone is invalid'); }
-    // Load summary inputs in batches. Full shift reports also load receipts,
-    // employees, vendors and product names, which the daily summary does not use.
+    const parsePage = (value: string | undefined, fallback: number, name: string) => {
+      if (value === undefined) return fallback;
+      if (!/^\d+$/.test(value) || !Number.isSafeInteger(Number(value)) || Number(value) < 1)
+        throw new BadRequestException(`${name} must be a positive integer`);
+      return Number(value);
+    };
+    const page = parsePage(pageInput, 1, 'page');
+    const perPage = parsePage(perPageInput, 100, 'per_page');
+    const offset = (page - 1) * perPage;
+    if (!Number.isSafeInteger(offset)) throw new BadRequestException('Pagination offset is too large');
+    const timeZone = store.timezone || 'UTC';
+    // Page by store-local day to keep each day's totals complete.
+    const [count] = await db.query(
+      `SELECT count(DISTINCT (created_at AT TIME ZONE $2)::date)::text AS total
+         FROM public.pos_shifts WHERE store_id::text=$1`, [id, timeZone]);
+    const total = Number(count.total);
     const shifts = await this.rows<ShiftRow & { created_at: Date | string }>(db,
-      `SELECT id, store_id, device_id, created_by, status, opening_balance, closing_balance,
-               over_short, opened_at, closed_at, created_at
-          FROM public.pos_shifts WHERE store_id::text=$1 ORDER BY created_at DESC, id DESC`, [id]);
+      `WITH days AS (
+         SELECT DISTINCT (created_at AT TIME ZONE $2)::date AS day
+           FROM public.pos_shifts WHERE store_id::text=$1
+          ORDER BY day DESC LIMIT $3 OFFSET $4
+       )
+       SELECT s.id, s.store_id, s.device_id, s.created_by, s.status, s.opening_balance, s.closing_balance,
+              s.over_short, s.opened_at, s.closed_at, s.created_at
+         FROM public.pos_shifts s JOIN days d ON (s.created_at AT TIME ZONE $2)::date=d.day
+        WHERE s.store_id::text=$1 ORDER BY s.created_at DESC, s.id DESC`, [id, timeZone, perPage, offset]);
     const records: Array<{ date: string; report: Record<string, unknown>; orders: ReportOrder[]; payments: ReportPayment[] }> = [];
     // Match orders once for the full shift set to avoid rescanning legacy order metadata per batch.
     const orderRows = shifts.length ? await this.rows<ReportOrder & {shift_id: string}>(db,
@@ -288,9 +308,8 @@ export class ShiftReportService {
       rows.push(row);
       ordersByShift.set(row.shift_id, rows);
     }
-    for (let index = 0; index < shifts.length; index += 100) {
-      const batch = shifts.slice(index, index + 100);
-      const ids = batch.map(shift => shift.id);
+    if (shifts.length) {
+      const ids = shifts.map(shift => shift.id);
       const [metaRows, paymentRows, drawerRows, dropRows, voidRows] = await Promise.all([
         this.rows<{shift_id: string; meta_name: string; meta_value: unknown}>(db,
           `SELECT shift_id, meta_name, meta_value FROM public.pos_shift_meta
@@ -314,7 +333,7 @@ export class ShiftReportService {
           `SELECT lower(shift_id) AS shift_id, client_order_id, item_id, item_qty::text AS item_qty
              FROM public.pos_void_items_events WHERE store_id::text=$1 AND lower(shift_id)=ANY($2::text[])`, [id, ids.map(v => v.toLowerCase())]),
       ]);
-      for (const shift of batch) {
+      for (const shift of shifts) {
         const meta = new Map(metaRows.filter(r => r.shift_id === shift.id).map(r => [r.meta_name, r.meta_value]));
         const orders = (ordersByShift.get(shift.id) || []).map(r => ({ ...r, total: Number(r.total || 0), refunded: 0, fee_lines: r.fee_lines ?? [] }));
         const payments = paymentRows.filter(r => r.shift_id === shift.id).map(r => ({ ...r, amount: Number(r.amount || 0), refund_amount: Number(r.refund_amount || 0) }));
@@ -352,7 +371,7 @@ export class ShiftReportService {
         records.push({ date: `${part('year')}-${part('month')}-${part('day')}`, report, orders, payments });
       }
     }
-    return { success: true, data: dailyShiftSummary(records) };
+    return { success: true, page, per_page: perPage, total, total_pages: Math.ceil(total / perPage), data: dailyShiftSummary(records) };
   }
 
   async getShiftsByDate(storeId: string | undefined, date: string | undefined) {
