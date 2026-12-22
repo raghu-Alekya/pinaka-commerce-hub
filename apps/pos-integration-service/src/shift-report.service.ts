@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { DataSource } from 'typeorm';
+
+type ReportQuery = Pick<DataSource, 'query'>;
 import { PosRepository } from './pos.repository';
 import {
   CashbackSettings,
@@ -120,7 +122,14 @@ type QueryError = { code?: string; driverError?: { code?: string } };
  */
 @Injectable()
 export class ShiftReportService {
-  constructor(@Inject(PosRepository) private readonly shifts: PosRepository) {}
+  constructor(@Inject(PosRepository) private readonly shifts: Pick<PosRepository, 'requireDataSource'>) {}
+
+  /** Calculate the current till without persisting a report, using the caller's transaction. */
+  static async readTillAmount(reader: ReportQuery, shiftId: string, dataSource: DataSource): Promise<number> {
+    const reports = new ShiftReportService({ requireDataSource: () => dataSource });
+    const { tillAmount } = await reports.assembleShiftReport(shiftId, undefined, reader);
+    return roundMoney(tillAmount);
+  }
 
   async getEmployeeName(employeeId: string | null | undefined): Promise<string | null> {
     const id = String(employeeId || '').trim();
@@ -184,10 +193,10 @@ export class ShiftReportService {
   }
 
   async getShiftById(shiftId: string | undefined, employeeId?: string): Promise<Record<string, unknown>> {
-    const { db, shift, report, tillAmount } = await this.assembleShiftReport(shiftId, employeeId);
+    const { shift, report, tillAmount } = await this.assembleShiftReport(shiftId, employeeId);
     if (tillAmount > 0) {
       shiftDebug('db', { action: 'getShiftById', table: 'pos_shift_meta', op: 'upsert', shift_id: shift.id, meta_name: 'shift_post_till_amount_value', till_amount: tillAmount });
-      await this.saveTillAmount(db, shift.id, tillAmount);
+      await this.saveTillAmount(this.shifts.requireDataSource(), shift.id, tillAmount);
     }
     return report;
   }
@@ -239,8 +248,8 @@ export class ShiftReportService {
       return Number(value);
     };
     const page = parsePage(pageInput, 1, 'page');
-    const perPage = parsePage(perPageInput, 100, 'per_page');
-    const offset = (page - 1) * perPage;
+    const per_page = parsePage(perPageInput, 10, 'per_page');
+    const offset = (page - 1) * per_page;
     if (!Number.isSafeInteger(offset)) throw new BadRequestException('Pagination offset is too large');
     const timeZone = store.timezone || 'UTC';
     // Page by store-local day to keep each day's totals complete.
@@ -257,7 +266,7 @@ export class ShiftReportService {
        SELECT s.id, s.store_id, s.device_id, s.created_by, s.status, s.opening_balance, s.closing_balance,
               s.over_short, s.opened_at, s.closed_at, s.created_at
          FROM public.pos_shifts s JOIN days d ON (s.created_at AT TIME ZONE $2)::date=d.day
-        WHERE s.store_id::text=$1 ORDER BY s.created_at DESC, s.id DESC`, [id, timeZone, perPage, offset]);
+        WHERE s.store_id::text=$1 ORDER BY s.created_at DESC, s.id DESC`, [id, timeZone, per_page, offset]);
     const records: Array<{ date: string; report: Record<string, unknown>; orders: ReportOrder[]; payments: ReportPayment[] }> = [];
     // Match orders once for the full shift set to avoid rescanning legacy order metadata per batch.
     const orderRows = shifts.length ? await this.rows<ReportOrder & {shift_id: string}>(db,
@@ -371,7 +380,7 @@ export class ShiftReportService {
         records.push({ date: `${part('year')}-${part('month')}-${part('day')}`, report, orders, payments });
       }
     }
-    return { success: true, page, per_page: perPage, total, total_pages: Math.ceil(total / perPage), data: dailyShiftSummary(records) };
+    return { success: true, page, per_page, total, total_pages: Math.ceil(total / per_page), data: dailyShiftSummary(records) };
   }
 
   async getShiftsByDate(storeId: string | undefined, date: string | undefined) {
@@ -413,8 +422,8 @@ export class ShiftReportService {
     return { success: true, count: data.length, data };
   }
 
-  private async assembleShiftReport(shiftId: string | undefined, employeeId?: string): Promise<{
-    db: DataSource;
+  private async assembleShiftReport(shiftId: string | undefined, employeeId?: string, reader?: ReportQuery): Promise<{
+    db: ReportQuery;
     shift: ShiftRow;
     report: Record<string, unknown>;
     meta: Map<string, unknown>;
@@ -425,7 +434,7 @@ export class ShiftReportService {
     const id = shiftId?.trim() || '';
     if (!id) throw new BadRequestException('Shift ID is required');
     const employee = employeeId?.trim() || '';
-    const db = this.shifts.requireDataSource();
+    const db = reader ?? this.shifts.requireDataSource();
     const shift = await this.loadShift(db, id);
     if (!shift) throw new NotFoundException('Shift not found');
 
@@ -499,7 +508,7 @@ export class ShiftReportService {
     return { db, shift, report, meta, tillAmount, orders, payments };
   }
 
-  private async getShiftVoidItems(db: DataSource, shiftId: string, storeId: string): Promise<Array<Record<string, unknown>>> {
+  private async getShiftVoidItems(db: ReportQuery, shiftId: string, storeId: string): Promise<Array<Record<string, unknown>>> {
     const rows = await this.rows<{
       id: string; client_order_id: string; item_id: string; item_qty: string | number;
       event_timestamp: Date | string | null; product_name: string | null;
@@ -564,7 +573,7 @@ export class ShiftReportService {
     }));
   }
 
-  private async getShiftCancelledOrders(db: DataSource, shiftId: string): Promise<Array<Record<string, unknown>>> {
+  private async getShiftCancelledOrders(db: ReportQuery, shiftId: string): Promise<Array<Record<string, unknown>>> {
     return this.rows<Record<string, unknown>>(db, `
       SELECT order_row.order_id::text AS order_id,
              order_row.client_order_id,
@@ -629,7 +638,7 @@ export class ShiftReportService {
     `, [shiftId]);
   }
 
-  private async loadShift(db: DataSource, shiftId: string): Promise<ShiftRow | null> {
+  private async loadShift(db: ReportQuery, shiftId: string): Promise<ShiftRow | null> {
     const rows = await this.rows<ShiftRow>(db, `
       SELECT id, store_id, device_id, created_by, status, opening_balance, closing_balance,
              over_short, opened_at, closed_at
@@ -640,7 +649,7 @@ export class ShiftReportService {
     return rows[0] ?? null;
   }
 
-  private async loadMeta(db: DataSource, shiftId: string): Promise<Map<string, unknown>> {
+  private async loadMeta(db: ReportQuery, shiftId: string): Promise<Map<string, unknown>> {
     const rows = await this.rows<{ meta_name: string; meta_value: unknown; status: string }>(db, `
       SELECT meta_name, meta_value, status
         FROM public.pos_shift_meta
@@ -652,12 +661,12 @@ export class ShiftReportService {
     return meta;
   }
 
-  private async getShiftOrders(db: DataSource, shiftId: string): Promise<ReportOrder[]> {
+  private async getShiftOrders(db: ReportQuery, shiftId: string): Promise<ReportOrder[]> {
     const rows = await this.rows<ReportOrder>(db, SHIFT_ORDERS_SQL, [shiftId]);
     return rows.map((row) => ({ ...row, refunded: 0, total: Number(row.total || 0), fee_lines: row.fee_lines ?? [] }));
   }
 
-  private async getShiftPayments(db: DataSource, shiftId: string): Promise<ReportPayment[]> {
+  private async getShiftPayments(db: ReportQuery, shiftId: string): Promise<ReportPayment[]> {
     const rows = await this.rows<ReportPayment>(db, `
       SELECT id::text AS id, order_id::text AS order_id, client_order_id,
              payment_type::text AS payment_type, payment_method, payment_method_title,
@@ -675,7 +684,7 @@ export class ShiftReportService {
     }));
   }
 
-  private async attachRefunds(db: DataSource, orders: ReportOrder[]): Promise<void> {
+  private async attachRefunds(db: ReportQuery, orders: ReportOrder[]): Promise<void> {
     const ids = orders.map((order) => order.order_id).filter((id) => /^[0-9a-f-]{36}$/i.test(id));
     if (!ids.length) return;
     const rows = await this.rows<{ order_id: string; refunded: number }>(db, `
@@ -697,7 +706,7 @@ export class ShiftReportService {
     for (const order of orders) order.refunded = refunded.get(order.order_id) || 0;
   }
 
-  private async getShiftDrawerTransactions(db: DataSource, shiftId: string): Promise<Array<{ id: string; transaction_type: string; total_sum: number; json_payload: Record<string, unknown> | null; status: string }>> {
+  private async getShiftDrawerTransactions(db: ReportQuery, shiftId: string): Promise<Array<{ id: string; transaction_type: string; total_sum: number; json_payload: Record<string, unknown> | null; status: string }>> {
     const rows = await this.rows<{ id: string; transaction_type: string; total_sum: number; json_payload: Record<string, unknown> | null; status: string }>(db, `
       SELECT id::text AS id, transaction_type, total_sum::float8 AS total_sum, json_payload, status
         FROM public.pos_shift_transactions
@@ -707,7 +716,7 @@ export class ShiftReportService {
     return rows.map((row) => ({ ...row, total_sum: Number(row.total_sum || 0) }));
   }
 
-  private async getShiftSafeDrops(db: DataSource, shiftId: string): Promise<SafeDropRow[]> {
+  private async getShiftSafeDrops(db: ReportQuery, shiftId: string): Promise<SafeDropRow[]> {
     const stored = await this.rows<{ id: string; safe_data: Record<string, unknown> | null; created_at: Date | string | null }>(db, `
       SELECT id::text AS id, safe_data, created_at
         FROM public.pos_safe_drop_transactions
@@ -744,7 +753,7 @@ export class ShiftReportService {
     };
   }
 
-  private async getShiftVendorPayoutsTotal(db: DataSource, shiftId: string): Promise<VendorPayoutRow[]> {
+  private async getShiftVendorPayoutsTotal(db: ReportQuery, shiftId: string): Promise<VendorPayoutRow[]> {
     const payments = await this.rows<ReportPayment>(db, `
       SELECT id::text AS id, order_id::text AS order_id, client_order_id,
              payment_type::text AS payment_type, payment_method, payment_method_title,
@@ -801,7 +810,7 @@ export class ShiftReportService {
     };
   }
 
-  private async attachVendorNames(db: DataSource, rows: VendorPayoutRow[]): Promise<void> {
+  private async attachVendorNames(db: ReportQuery, rows: VendorPayoutRow[]): Promise<void> {
     const ids = [...new Set(rows.map((row) => row.vendor_id).filter((id) => /^[0-9a-f-]{36}$/i.test(id)))];
     if (!ids.length) return;
     const names = await this.rows<{ id: string; vendor_name: string }>(db, `
@@ -815,7 +824,7 @@ export class ShiftReportService {
     }
   }
 
-  private async loadCashbackSettings(db: DataSource, storeId: string): Promise<CashbackSettings | null> {
+  private async loadCashbackSettings(db: ReportQuery, storeId: string): Promise<CashbackSettings | null> {
     const rows = await this.rows<{ configuration_value: CashbackSettings }>(db, `
       SELECT configuration_value
         FROM public.store_pos_configurations
@@ -825,7 +834,7 @@ export class ShiftReportService {
     return rows[0]?.configuration_value ?? null;
   }
 
-  private async loadEmployee(db: DataSource, employeeId: string): Promise<EmployeeRow | null> {
+  private async loadEmployee(db: ReportQuery, employeeId: string): Promise<EmployeeRow | null> {
     if (!employeeId) return null;
     const rows = await this.rows<EmployeeRow>(db, `
       SELECT id::text AS id, user_id::text AS user_id, first_name, last_name
@@ -843,7 +852,7 @@ export class ShiftReportService {
     return fallback[0] ?? null;
   }
 
-  private async shiftBelongsToEmployee(db: DataSource, shift: ShiftRow, meta: Map<string, unknown>, employeeId: string): Promise<boolean> {
+  private async shiftBelongsToEmployee(db: ReportQuery, shift: ShiftRow, meta: Map<string, unknown>, employeeId: string): Promise<boolean> {
     const wanted = employeeId.toLowerCase();
     const owners = [shift.created_by, this.metaText(meta, 'user_id'), this.metaText(meta, 'assigned_staff')]
       .map((value) => value.trim().toLowerCase())
@@ -875,7 +884,7 @@ export class ShiftReportService {
     });
   }
 
-  private async columnExists(db: DataSource, table: string, column: string): Promise<boolean> {
+  private async columnExists(db: ReportQuery, table: string, column: string): Promise<boolean> {
     const rows = await this.rows<{ found: boolean }>(db, `
       SELECT EXISTS (
         SELECT 1 FROM information_schema.columns
@@ -885,7 +894,7 @@ export class ShiftReportService {
     return rows[0]?.found === true;
   }
 
-  private async rows<T>(db: DataSource, sql: string, params: unknown[]): Promise<T[]> {
+  private async rows<T>(db: ReportQuery, sql: string, params: unknown[]): Promise<T[]> {
     try {
       return await db.query(sql, params);
     } catch (error) {
