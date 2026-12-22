@@ -7,7 +7,7 @@ import { MerchantRepository, DataSyncActor } from '../merchant/merchant.reposito
 import { RequireAuth } from '../shared/session-auth.guard';
 import { isWebConsoleRequest } from '../shared/console-access';
 import { BusinessType, RetailSubCategory, KycStatus, MerchantStatus } from '../../entities/merchant.entity';
-import { PlanCode } from '../../entities/subscription.entity';
+import { BillingCycle, PlanCode } from '../../entities/subscription.entity';
 import { CreateStoreDto, CreateStoresDto, UpdateStoreDto } from './store.dto';
 import { SaveStoreEmployeesDto, AssignStoreEmployeeLoginPinDto, StoreEmployeeAssignmentDto, UpdateStoreEmployeeAssignmentDto } from '../master/store-setup/store-setup.dto';
 import { WebsiteConnectionEntity } from '../../entities/website-connection.entity';
@@ -85,10 +85,8 @@ export class AppController {
     if (!plan || plan.status !== 'ACTIVE' || plan.isDeleted) throw new BadRequestException('Select an active commercial plan');
   }
 
-  private toBillingCycle(value?: string): 'MONTHLY' | 'ANNUAL' | 'FREE_TRIAL' {
-    if (value?.toUpperCase() === 'ANNUAL') return 'ANNUAL';
-    if (value?.toUpperCase() === 'FREE TRIAL') return 'FREE_TRIAL';
-    return 'MONTHLY';
+  private toBillingCycle(value?: string): BillingCycle {
+    return value?.toUpperCase() === 'ANNUAL' ? BillingCycle.ANNUAL : BillingCycle.MONTHLY;
   }
 
   private validateWizardPayload(body: any) {
@@ -106,24 +104,18 @@ export class AppController {
   private merchantFields(body: any) {
     return {
       id: body.merchantId,
-      businessName: body.businessName.trim(),
-      legalBusinessName: body.legalBusinessName.trim(),
-      businessType: this.toBusinessType(body.businessType),
-      retailSubCategory: body.retailSubCategory?.toUpperCase() || (body.businessType?.toUpperCase() === 'GROCERY' ? RetailSubCategory.GROCERY : body.businessType?.toUpperCase() === 'CONVENIENCE' ? RetailSubCategory.CONVENIENCE : undefined),
-      ownerName: `${body.firstName.trim()} ${body.lastName.trim()}`,
-      firstName: body.firstName.trim(),
-      lastName: body.lastName.trim(),
-      email: body.email.trim().toLowerCase(),
-      phone: body.phone.trim(),
+      businessDisplayName: String(body.legalBusinessName || body.businessName || '').trim(),
+      firstName: String(body.firstName || '').trim(),
+      lastName: String(body.lastName || '').trim(),
+      email: String(body.email || '').trim().toLowerCase(),
+      phone: String(body.phone || '').trim(),
       alternatePhone: body.alternatePhone?.trim() || undefined,
-      jobTitle: body.jobTitle?.trim() || undefined,
-      billingContact: body.billingContact !== false,
       taxId: body.taxId?.trim() || undefined,
-      country: body.country.trim(),
-      state: body.state.trim(),
+      country: String(body.country || '').trim(),
+      state: String(body.state || '').trim(),
       city: body.city?.trim() || undefined,
       postalCode: body.postalCode?.trim() || undefined,
-      businessAddress: body.businessAddress?.trim() || undefined,
+      addressLine1: body.businessAddress?.trim() || undefined,
       status: MerchantStatus.ACTIVE,
       onboardingStep: 'COMPLETED',
     };
@@ -182,7 +174,7 @@ export class AppController {
       billingCycle: this.toBillingCycle(body.billingCycle),
       trialDays: Number(body.trialPeriod) || 0,
     });
-    await this.merchantRepository.recordAuditLog('MERCHANT_ONBOARDING_COMPLETED', merchant.id, undefined, merchant.email, { storeCount: stores.length, plan: subscription.planCode });
+    await this.merchantRepository.recordAuditLog('MERCHANT_ONBOARDING_COMPLETED', merchant.id, undefined, merchant.email, { storeCount: stores.length, plan: subscription.plan?.planCode || subscription.planId });
     return { success: true, message: 'Merchant created successfully', merchant, stores, subscription };
   }
 
@@ -233,8 +225,6 @@ export class AppController {
     }
     const merchant = await this.merchantRepository.createMerchant({
       businessName: body.businessName,
-      businessType: body.businessType || BusinessType.RETAIL,
-      retailSubCategory: body.retailSubCategory,
       ownerName: body.ownerName,
       email: body.email,
       phone: body.phone,
@@ -253,12 +243,12 @@ export class AppController {
   }
 
   @Post('onboarding/step3-plan')
-  async step3Plan(@Body() body: { merchantId: string; planCode: PlanCode; billingCycle?: 'MONTHLY' | 'ANNUAL' }) {
+  async step3Plan(@Body() body: { merchantId: string; planCode: PlanCode; billingCycle?: BillingCycle }) {
     if (!body.merchantId || !body.planCode) {
       throw new BadRequestException('merchantId and planCode are required');
     }
     const sub = await this.merchantRepository.createOrUpdateSubscription(body.merchantId, body);
-    return { success: true, step: 3, subscriptionId: sub.id, entitlements: sub.entitlements, subscription: sub };
+    return { success: true, step: 3, subscriptionId: sub.id, entitlements: sub.plan?.includedFeatures || [], subscription: sub };
   }
 
   // --- All-in-One Complete Wizard Submission ---
@@ -266,13 +256,10 @@ export class AppController {
   async completeOnboarding(@Body() body: any) {
     const merchant = await this.merchantRepository.createMerchant({
       businessName: body.businessName || 'Fresh Mart Organics LLC',
-      businessType: body.businessType || BusinessType.RETAIL,
-      retailSubCategory: body.retailSubCategory || (body.businessType === BusinessType.RETAIL ? RetailSubCategory.GROCERY : undefined),
       ownerName: body.ownerName || 'Alex Johnson',
       email: body.email || 'alex@freshmart.com',
       phone: body.phone || '+1 (555) 234-5678',
       taxId: body.taxId || '12-3456789',
-      kycStatus: KycStatus.VERIFIED,
       status: MerchantStatus.ACTIVE,
       onboardingStep: 'COMPLETED',
     });
@@ -1658,7 +1645,7 @@ export class AppController {
     };
   }
 
-  private storeCreationFields(body: CreateStoreDto, country?: string) {
+  private storeCreationFields(body: CreateStoreDto, country?: string | null) {
     const timezones: Record<string, string> = {
       Kolkata: 'Asia/Kolkata', 'Central Time (CT)': 'America/Chicago',
       'Eastern Time (ET)': 'America/New_York', 'Pacific Time (PT)': 'America/Los_Angeles',
@@ -1945,7 +1932,7 @@ export class AppController {
       body.features,
       body.role_permissions,
     );
-    const employees = await this.attachStoreEmployees(body.merchantId || merchantId, store.id, body.employees);
+    const employees = await this.attachStoreEmployees(body.merchantId || merchantId || store.merchantId, store.id, body.employees);
     await this.syncOrderOutStore(store.merchantId, store.id);
     const setup = store.onboardingSetup || {};
     let rolePermissions: Array<Record<string, unknown>> = body.role_permissions ??
@@ -1995,7 +1982,7 @@ export class AppController {
     const list = await this.merchantRepository.getAllMerchants();
     const [stores, subscriptions] = await Promise.all([this.merchantRepository.listStores(), this.merchantRepository.listSubscriptions()]);
     const merchants = list.map(merchant => ({ ...merchant,
-      storeCount: stores.filter(store => store.merchantId === merchant.merchantId || store.merchantId === merchant.id || store.merchantUuid === merchant.id).length,
+      storeCount: stores.filter(store => store.merchantId === merchant.merchantId || store.merchantId === merchant.id).length,
       subscription: subscriptions.find(subscription => subscription.merchantId === merchant.id) || null,
     }));
     return { success: true, count: merchants.length, merchants };

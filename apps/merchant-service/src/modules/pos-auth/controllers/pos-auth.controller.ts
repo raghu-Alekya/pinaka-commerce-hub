@@ -1,7 +1,8 @@
 import { Controller, Get, Post, Body, Headers, HttpCode, HttpStatus, createParamDecorator, ExecutionContext, Inject, Req } from '@nestjs/common';
 import { Public } from '@pinaka-delivery-hub/auth';
 import { RequireAuth } from '../../shared/session-auth.guard';
-import { PosAuthService, DeviceContext } from '../services/pos-auth.service';
+import { PosAuthService } from '../services/pos-auth.service';
+import type { DeviceContext } from '../services/pos-auth.service';
 import { MerchantStoreLoginDto } from '../dto/merchant-store-login.dto';
 import { PosLoginDto } from '../dto/pos-login.dto';
 

@@ -491,7 +491,7 @@ export class AppController {
       };
     });
     const completed = orders.filter((order) => order.status.toLowerCase() === 'completed').length;
-    const pendingPayment = orders.filter((order) => String(order.paymentStatus).toLowerCase() === 'pending').length;
+    const pendingPayment = orders.filter((order) => String(order.payment_status).toLowerCase() === 'pending').length;
     const totalValue = orders.reduce((sum, order) => sum + order.total, 0);
     return {
       success: true,
@@ -532,7 +532,7 @@ export class AppController {
     const response = this.orderDetails.present(data);
     const transactions = await this.orderRepository.getOrderPaymentTransactions([data.order.id]);
     const transactionId = cardTransactionId(transactions.get(data.order.id));
-    response.transaction_id = transactionId || response.transaction_id || '';
+    response.transaction_id = transactionId || ('transaction_id' in response ? response.transaction_id : '') || '';
     if (!String(data.storeOrder?.status || data.order.orderStatus || '').toLowerCase().includes('partial')) return response;
     const refunds = await this.orderRepository.getOrderRefunds(data.order.id);
     return { ...response, refunds };

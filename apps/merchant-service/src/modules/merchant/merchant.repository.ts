@@ -10,7 +10,6 @@ import { StoreZoneEntity } from '../../entities/store-zone.entity';
 import { StoreTableEntity } from '../../entities/store-table.entity';
 import { nationalPhone } from './countries';
 import { decryptMerchantPassword } from './merchant-password-crypto';
-import { storeSetup } from '../master/store-setup/store-setup';
 import { withPlanLicenseCounts } from './merchant-crud.service';
 import * as crypto from 'crypto';
 import {
@@ -86,10 +85,7 @@ import {
 import { SessionEntity } from '@pinaka-delivery-hub/auth';
 import {
   MerchantEntity,
-  BusinessType,
-  RetailSubCategory,
   MerchantStatus,
-  KycStatus,
 } from '../../entities/merchant.entity';
 import {
   StoreEntity,
@@ -99,9 +95,9 @@ import {
 } from '../../entities/store.entity';
 import {
   SubscriptionEntity,
-  PlanCode,
   SubscriptionStatus,
   BillingCycle,
+  PlanCode,
 } from '../../entities/subscription.entity';
 import { OnboardingAuditEntity } from '../../entities/onboarding-audit.entity';
 import { SubscriptionPlanEntity } from '../../entities/subscription-plan.entity';
@@ -135,6 +131,14 @@ import { FileStorageService } from '../file-storage/file-storage.service';
 import { ProductEntity } from '../../entities/product.entity';
 import { ProductCategoryEntity } from '../../entities/product-category.entity';
 import { ProductTagEntity } from '../../entities/product-tag.entity';
+
+type StoreWriteInput = Omit<Partial<StoreEntity>, 'storeType'> & {
+  storeType?: string | StoreTypeEntity;
+  address?: { street?: string; addressLine2?: string; city?: string; state?: string; zipCode?: string; country?: string };
+  email?: string;
+  baseUrl?: string;
+  taxRate?: number;
+};
 
 interface WordPressProductNode {
   id?: number;
@@ -1060,7 +1064,6 @@ export class MerchantRepository implements OnModuleInit {
       if (this.dataSource?.isInitialized) {
         await this.dataSource.destroy().catch(() => undefined);
       }
-      this.dataSource = undefined;
       console.warn(
         `⚠️ [PCH Merchant DB] Offline (${this.databaseError}). Merchant database features will return service unavailable until PostgreSQL is online.`,
       );
@@ -1133,7 +1136,7 @@ export class MerchantRepository implements OnModuleInit {
     const m = body.merchant;
     const incoming = body.stores || [];
     const storeCodes = incoming.map(
-      (store) => store.storeCode || store.storeName,
+      (store) => store.store_code || store.storeName,
     );
     if (new Set(storeCodes).size !== storeCodes.length)
       throw new BadRequestException('Store codes must be unique');
@@ -1235,29 +1238,31 @@ export class MerchantRepository implements OnModuleInit {
           );
         for (const item of incoming) {
           const storeId = crypto.randomUUID();
-          const type = await this.getStoreTypeByIdOrCode(item.storeTypeId);
+          const storeTypeRef = item.storeTypeId || item.store_type_id || item.type;
+          if (!storeTypeRef) throw new BadRequestException('storeTypeId is required');
+          const type = await this.getStoreTypeByIdOrCode(storeTypeRef);
           if (!type || type.status !== 'ACTIVE')
             throw new BadRequestException('Select an active store type');
           await stores.save(
             await this.buildStore(merchant.id, {
               id: storeId,
               storeTypeId: type.id,
-              storeCode: item.storeCode && /^STR-[0-9]{5}$/.test(item.storeCode) ? item.storeCode : undefined,
+              storeCode: item.store_code && /^STR-[0-9]{5}$/.test(item.store_code) ? item.store_code : undefined,
               storeName: item.storeName,
               phone: item.phone,
-              storeEmail: item.storeEmail,
+              storeEmail: item.store_email || item.email,
               currency: item.currency || 'USD',
               timezone: item.timezone || 'UTC',
               activationPin: item.activationPin,
-              addressLine1: item.addressLine1,
+              addressLine1: item.address_line1,
               addressLine2: item.addressLine2,
               city: item.city,
               state: item.state,
-              postalCode: item.postalCode,
+              postalCode: item.postal_code,
               country: item.country || m.country,
               status: item.status || StoreStatus.PENDING,
               operationalStatus:
-                item.operationalStatus || OperationalStatus.OPEN,
+                item.operational_status || OperationalStatus.OPEN,
             }),
           );
         }
@@ -1304,6 +1309,7 @@ export class MerchantRepository implements OnModuleInit {
       businessName?: string;
       ownerName?: string;
       businessAddress?: string;
+      legalBusinessName?: string;
     },
   ): Promise<MerchantEntity> {
     const rowId = crypto.randomUUID();
@@ -1317,6 +1323,7 @@ export class MerchantRepository implements OnModuleInit {
         updatedAt: null as unknown as Date,
         businessDisplayName:
           data.businessDisplayName ||
+          data.legalBusinessName ||
           data.businessName ||
           'New Merchant Business',
         firstName: data.firstName || firstName,
@@ -1356,14 +1363,19 @@ export class MerchantRepository implements OnModuleInit {
 
   async updateMerchant(
     id: string,
-    data: Partial<MerchantEntity>,
+    data: Partial<MerchantEntity> & { businessName?: string; legalBusinessName?: string; ownerName?: string; businessAddress?: string },
   ): Promise<MerchantEntity | null> {
     const merchant = await this.merchantRepo.findOne({
       where: { merchantId: id },
       order: { createdAt: 'DESC' },
     });
     if (!merchant) return null;
+    const ownerName = data.ownerName?.trim();
+    const [firstName, ...lastName] = ownerName ? ownerName.split(/\s+/) : [];
     Object.assign(merchant, data, {
+      businessDisplayName: data.businessDisplayName ?? data.legalBusinessName ?? data.businessName ?? merchant.businessDisplayName,
+      addressLine1: data.addressLine1 ?? data.businessAddress ?? merchant.addressLine1,
+      ...(ownerName ? { firstName, lastName: lastName.join(' ') } : {}),
       id: merchant.id,
       merchantId: merchant.merchantId,
       updatedAt: new Date(),
@@ -1400,7 +1412,7 @@ export class MerchantRepository implements OnModuleInit {
     const subscription =
       (await this.listSubscriptions(merchant.id))[0] || null;
     return {
-      merchant: { ...merchant, id: merchant.merchantId! },
+      merchant: { ...merchant, id: merchant.merchantId!, businessName: merchant.businessDisplayName ?? null },
       stores,
       subscription,
     };
@@ -1512,7 +1524,8 @@ export class MerchantRepository implements OnModuleInit {
 
   private async buildStore(
     merchantUuid: string,
-    data: Partial<StoreEntity> & {
+    data: Omit<Partial<StoreEntity>, 'storeType'> & {
+      storeType?: string | StoreTypeEntity;
       address?: {
         street?: string;
         addressLine2?: string;
@@ -1575,12 +1588,13 @@ export class MerchantRepository implements OnModuleInit {
   }
 
   async resolveStoreTypeId(
-    data: Partial<StoreEntity> & { storeType?: string },
+    data: Omit<Partial<StoreEntity>, 'storeType'> & { storeType?: string | StoreTypeEntity },
   ): Promise<string> {
     if (this.isUuid(data.storeTypeId)) return data.storeTypeId;
-    const type = await this.getStoreTypeByIdOrCode(
-      String(data.storeType || data.storeTypeId || 'RETAIL'),
-    );
+    const storeTypeRef = typeof data.storeType === 'string'
+      ? data.storeType
+      : data.storeType?.id || data.storeTypeId || 'RETAIL';
+    const type = await this.getStoreTypeByIdOrCode(String(storeTypeRef));
     if (!type?.id) throw new BadRequestException('storeTypeId is required');
     return type.id;
   }
@@ -1607,7 +1621,7 @@ export class MerchantRepository implements OnModuleInit {
 
   async createStore(
     merchantId: string,
-    data: Partial<StoreEntity> & { storeType?: string },
+    data: StoreWriteInput,
   ): Promise<StoreEntity> {
     const identity = await this.merchantIdentity(merchantId);
     if (!identity)
@@ -1664,7 +1678,7 @@ export class MerchantRepository implements OnModuleInit {
 
   async createStoresBatch(
     merchantId: string,
-    data: Partial<StoreEntity>[],
+    data: StoreWriteInput[],
   ): Promise<StoreEntity[]> {
     const identity = await this.merchantIdentity(merchantId);
     if (!identity)
@@ -1701,7 +1715,7 @@ export class MerchantRepository implements OnModuleInit {
       await this.storeRepo.manager.transaction(async (manager) => {
         const newActiveStores = stores.filter(store => store.status === StoreStatus.ACTIVE).length;
         if (newActiveStores) await this.assertStoreLimit(manager, identity.merchantUuid, newActiveStores);
-        await manager.insert(StoreEntity, stores);
+        await manager.save(StoreEntity, stores);
       });
       const saved: Array<{ id: string; storeCode: string }> = await this.dataSource.query(
         `SELECT id::text AS id, store_code AS "storeCode" FROM public.stores WHERE id = ANY($1::uuid[])`,
@@ -1834,7 +1848,7 @@ export class MerchantRepository implements OnModuleInit {
       merchantName: data.merchantName || data.merchantId,
       serialNumber,
       deviceActiveCode: (data as any).deviceActiveCode || `PK-${Math.floor(100000 + Math.random() * 900000)}`,
-      status: data.status || 'Active',
+      status: data.status?.toUpperCase() === 'INACTIVE' ? RecordStatus.INACTIVE : RecordStatus.ACTIVE,
       createdAt: data.createdAt || new Date(),
       createdBy: data.createdBy,
       updatedBy: data.updatedBy,
@@ -1905,7 +1919,7 @@ export class MerchantRepository implements OnModuleInit {
     }
   }
 
-  async deleteDevice(id: string, updatedBy: string): Promise<boolean> {
+  async deleteDevice(id: string, updatedBy?: string): Promise<boolean> {
     if (!this.deviceRepo) throw new ServiceUnavailableException('Database not connected');
     const result = await this.deviceRepo.update(
       { id, isDeleted: false },
@@ -1924,7 +1938,7 @@ export class MerchantRepository implements OnModuleInit {
       const filtered = all.filter(device =>
         (!filters.merchantId || device.merchantId === filters.merchantId) &&
         (!filters.deviceType || device.deviceType === filters.deviceType) &&
-        (!filters.search || [device.deviceName, device.deviceCode, device.serialNumber].some(value => value.toLowerCase().includes(filters.search!.toLowerCase()))) &&
+        (!filters.search || [device.deviceName, device.deviceCode, device.serialNumber].some(value => value?.toLowerCase().includes(filters.search!.toLowerCase()))) &&
         (!filters.from || device.createdAt >= filters.from) && (!filters.to || device.createdAt < filters.to));
       const devices = filtered.slice((filters.page - 1) * filters.limit, filters.page * filters.limit);
       return { devices, total: filtered.length, summary: {} };
@@ -2138,7 +2152,7 @@ export class MerchantRepository implements OnModuleInit {
             key => key.toLowerCase() === action.toLowerCase(),
           );
           if (actionKey === undefined) continue;
-          const rawAllowed = grants[actionKey];
+          const rawAllowed: unknown = grants[actionKey];
           const allowed = rawAllowed === true || rawAllowed === 1 ||
             (typeof rawAllowed === 'string' && rawAllowed.trim().toLowerCase() === 'true');
           await this.dataSource.query(
@@ -2386,7 +2400,8 @@ export class MerchantRepository implements OnModuleInit {
     merchantId: string,
     storeId: string,
     employees: Array<{
-      employee_id: string;
+      employee_id?: string;
+      employeeId?: string;
       role_template_id?: string;
       login_pin?: string;
     }> = [],
@@ -2402,7 +2417,8 @@ export class MerchantRepository implements OnModuleInit {
       );
     const keepIds: string[] = [];
     for (const item of employees) {
-      const empIdParam = item.employee_id || (item as any).employeeId;
+      const empIdParam = item.employee_id || item.employeeId;
+      if (!empIdParam) throw new BadRequestException('employee_id is required');
       const [employee] = await this.dataSource.query(
         `SELECT id, login_pin AS "loginPin",
                 login_pin_hash AS "loginPinHash"
@@ -2854,7 +2870,7 @@ export class MerchantRepository implements OnModuleInit {
 
   async createOrUpdateSubscription(
     merchantId: string,
-    data: Partial<SubscriptionEntity>,
+    data: Partial<SubscriptionEntity> & { planCode?: PlanCode; trialDays?: number; entitlements?: string[] },
   ): Promise<SubscriptionEntity> {
     const previous = (await this.listSubscriptions(merchantId)).find((row) =>
       [
@@ -3101,7 +3117,7 @@ export class MerchantRepository implements OnModuleInit {
       if (input[key] !== undefined) fields[key] = input[key];
     }
     const selected =
-      input.planId || input.planCode || existing?.planId || existing?.planCode;
+      input.planId || input.planCode || existing?.planId || existing?.plan?.planCode;
     if (!selected)
       throw new BadRequestException('Select an active commercial plan');
     const changingPlan =
@@ -3139,13 +3155,13 @@ export class MerchantRepository implements OnModuleInit {
           : null;
       };
       if (input.licensedStoreCount === undefined) {
-        const fromPlan = plan.includedStores ?? (plan as any).included_stores;
+        const fromPlan = plan.storesLimit;
         fields.licensedStoreCount =
           fromPlan != null ? Number(fromPlan) : entitlementLimit('MAX_STORES');
       }
       if (input.licensedDeviceCount === undefined) {
         const fromPlan =
-          plan.includedTerminals ?? (plan as any).included_terminals;
+          plan.terminalLimit;
         fields.licensedDeviceCount =
           fromPlan != null ? Number(fromPlan) : entitlementLimit('MAX_DEVICES');
       }
@@ -5615,11 +5631,15 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     if (!this.storeTypeRepo) {
       throw new ServiceUnavailableException('Store types require PostgreSQL');
     }
+    const storeTypeCode = (dto.storeTypeCode || dto.code)?.trim().toUpperCase();
+    if (!storeTypeCode) throw new BadRequestException('storeTypeCode is required');
+    const status = String(dto.status || StoreTypeStatus.ACTIVE).toUpperCase();
+    if (!Object.values(StoreTypeStatus).includes(status as StoreTypeStatus)) throw new BadRequestException('Invalid store type status');
     const entity = this.storeTypeRepo.create({
-      storeTypeCode: dto.storeTypeCode.trim().toUpperCase(),
+      storeTypeCode,
       name: dto.name.trim(),
       description: dto.description?.trim() || '',
-      status: dto.status || StoreTypeStatus.ACTIVE,
+      status: status as StoreTypeStatus,
     });
     return this.storeTypeRepo.save(entity);
   }
@@ -5895,6 +5915,8 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
   }
 
   async createFeature(dto: CreateFeatureDto): Promise<FeatureEntity> {
+    const featureCode = dto.feature_code?.trim().toUpperCase();
+    if (!featureCode) throw new BadRequestException('feature_code is required');
     const name = dto.name.trim();
     const duplicate = await this.featureRepo
       .createQueryBuilder('feature')
@@ -5904,7 +5926,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       throw new ConflictException(`Feature name '${name}' already exists`);
     }
     const entity = this.featureRepo.create({
-      featureCode: dto.feature_code.trim().toUpperCase(),
+      featureCode,
       name,
       description: dto.description?.trim() || '',
       featureType: dto.feature_type,
@@ -6601,8 +6623,9 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
   async createRoleTemplate(
     dto: CreateRoleTemplateDto,
   ): Promise<RoleTemplateEntity> {
+    const roleCode = dto.roleCode?.trim().toUpperCase() || `ROLE-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
     const entity = this.roleTemplateRepo.create({
-      roleCode: dto.roleCode.trim().toUpperCase(),
+      roleCode,
       name: dto.name.trim(),
       description: dto.description?.trim() || '',
       scopeType: dto.scopeType || RoleScopeType.STORE,
@@ -6762,19 +6785,23 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
   }
 
   async createPlan(dto: CreatePlanDto): Promise<PlanEntity> {
+    const planCode = dto.planCode?.trim().toUpperCase() || `PLAN-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const storeTypeRef = dto.storeTypeId || dto.storeType;
+    const storeType = storeTypeRef ? await this.getStoreTypeByIdOrCode(storeTypeRef) : null;
+    if (storeTypeRef && !storeType) throw new BadRequestException('Store type not found');
     const entity = this.planMasterRepo.create({
-      planCode: dto.planCode.trim().toUpperCase(),
+      planCode,
       name: dto.name.trim(),
       description: dto.description?.trim() || '',
       billingModel: dto.billingModel,
       basePrice: dto.basePrice,
-      currency: dto.currency.trim().toUpperCase(),
+      currency: dto.currency?.trim().toUpperCase() || 'USD',
       billingCycle: dto.billingCycle,
-      storeType: dto.storeType?.trim().toUpperCase() || null,
-      includedStores: dto.includedStores ?? 0,
-      includedTerminals: dto.includedTerminals ?? 0,
+      storeTypeId: storeType?.id || dto.storeTypeId || null,
+      storesLimit: dto.storesLimit ?? dto.includedStores ?? 0,
+      terminalLimit: dto.terminalLimit ?? dto.includedTerminals ?? 0,
       additionalTerminalPrice: dto.additionalTerminalPrice ?? 0,
-      includedEmployees: dto.includedEmployees ?? 0,
+      employeesLimit: dto.employeesLimit ?? dto.includedEmployees ?? 0,
       additionalEmployeePrice: dto.additionalEmployeePrice ?? 0,
       trialPeriod: dto.trialPeriod ?? 0,
       effectiveFrom: dto.effectiveFrom ? new Date(dto.effectiveFrom) : null,
@@ -6800,16 +6827,20 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
       existing.currency = dto.currency.trim().toUpperCase();
     if (dto.billingCycle !== undefined)
       existing.billingCycle = dto.billingCycle;
-    if (dto.storeType !== undefined)
-      existing.storeType = dto.storeType?.trim().toUpperCase() || null;
-    if (dto.includedStores !== undefined)
-      existing.includedStores = dto.includedStores;
-    if (dto.includedTerminals !== undefined)
-      existing.includedTerminals = dto.includedTerminals;
+    const storeTypeRef = dto.storeTypeId || dto.storeType;
+    if (storeTypeRef !== undefined) {
+      const storeType = storeTypeRef ? await this.getStoreTypeByIdOrCode(storeTypeRef) : null;
+      if (storeTypeRef && !storeType) throw new BadRequestException('Store type not found');
+      existing.storeTypeId = storeType?.id || null;
+    }
+    if (dto.storesLimit !== undefined) existing.storesLimit = dto.storesLimit;
+    if (dto.includedStores !== undefined) existing.storesLimit = dto.includedStores;
+    if (dto.terminalLimit !== undefined) existing.terminalLimit = dto.terminalLimit;
+    if (dto.includedTerminals !== undefined) existing.terminalLimit = dto.includedTerminals;
     if (dto.additionalTerminalPrice !== undefined)
       existing.additionalTerminalPrice = dto.additionalTerminalPrice;
-    if (dto.includedEmployees !== undefined)
-      existing.includedEmployees = dto.includedEmployees;
+    if (dto.employeesLimit !== undefined) existing.employeesLimit = dto.employeesLimit;
+    if (dto.includedEmployees !== undefined) existing.employeesLimit = dto.includedEmployees;
     if (dto.additionalEmployeePrice !== undefined)
       existing.additionalEmployeePrice = dto.additionalEmployeePrice;
     if (dto.trialPeriod !== undefined) existing.trialPeriod = dto.trialPeriod;
@@ -7643,7 +7674,7 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     items: CreateStoreRolePermissionDto[],
   ): Promise<Record<string, unknown>[]> {
     const seen = new Set<string>();
-    const saved = [];
+    const saved: Record<string, unknown>[] = [];
     for (const item of items) {
       if (seen.has(item.permissionId))
         throw new BadRequestException('Duplicate permissionId in items');
@@ -7850,8 +7881,9 @@ async acknowledgeProductDataChanges(deviceId: string | undefined, version: numbe
     try {
       return await this.dataSource.transaction(async (manager) => {
         const employeeRepo = manager.getRepository(EmployeeEntity);
-        const email = dto.email.trim().toLowerCase();
-        const username = dto.username.trim().toLowerCase();
+        const email = dto.email?.trim().toLowerCase();
+        const username = dto.username?.trim().toLowerCase();
+        if (!email || !username) throw new BadRequestException('Employee email and username are required');
         const duplicate = await manager.query(
           'SELECT 1 FROM public.users WHERE lower(email)=lower($1) OR lower(username)=lower($2) LIMIT 1',
           [email, username],

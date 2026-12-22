@@ -2279,7 +2279,7 @@ function currentProductPrice(product: Record<string, unknown>, variationId: stri
   return sale;
 }
 
-function fnbListCreatedVia(orderType: string, createdVia: string | null | undefined): string {
+function fnbListCreatedVia(orderType: string | null | undefined, createdVia: string | null | undefined): string {
   if (createdVia === 'orderout' || orderType === 'online') return 'online';
   if (orderType === 'takeaway') return 'takeaway';
   if (orderType === 'dine_in') return 'rest-api';

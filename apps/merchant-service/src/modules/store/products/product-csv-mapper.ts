@@ -118,7 +118,7 @@ export async function mapCsvProduct(product: AssembledCsvProduct, partial = fals
 
   if (errors.length > 0) return { errors };
 
-  const dto = plainToInstance(partial ? UpdateProductDto : CreateProductDto, {
+  const plainDto = {
     ...(type ? { type } : {}),
     ...(parsedType.modifiers.includes('virtual') ? { virtual: true } : {}),
     ...(parsedType.modifiers.includes('downloadable') ? { downloadable: true } : {}),
@@ -151,7 +151,10 @@ export async function mapCsvProduct(product: AssembledCsvProduct, partial = fals
     ...(images.length ? { images } : {}),
     ...(attributeList(record, false).length ? { attributes: attributeList(record, false) } : {}),
     ...(type === 'variable' && (!partial || variations.length > 0) ? { variations } : {}),
-  });
+  };
+  const dto = partial
+    ? plainToInstance(UpdateProductDto, plainDto)
+    : plainToInstance(CreateProductDto, plainDto);
   const validationErrors = flattenValidationErrors(product.row, sku, await validate(dto));
   if (validationErrors.length > 0) return { errors: validationErrors };
   return { dto, warnings };
@@ -282,7 +285,7 @@ function imageList(value: string | undefined, row: number, sku: string, warnings
 }
 
 function attributeList(record: CsvRecord, variation: boolean) {
-  const attributes = [];
+  const attributes: Record<string, unknown>[] = [];
   for (let index = 1; index <= 5; index += 1) {
     const name = text(record[`Attribute ${index} name`]);
     const values = text(record[`Attribute ${index} value(s)`]);
@@ -297,7 +300,7 @@ function attributeList(record: CsvRecord, variation: boolean) {
 function flattenValidationErrors(row: number, sku: string, errors: ValidationError[], fieldPrefix = ''): CsvRowError[] {
   return errors.flatMap((error) => {
     const field = `${fieldPrefix}${error.property}`;
-    const own = Object.values(error.constraints ?? {}).map((message) => ({ row, sku, field, message }));
+    const own: CsvRowError[] = Object.values(error.constraints ?? {}).map((message) => ({ row, sku, field, message }));
     return own.concat(flattenValidationErrors(row, sku, error.children ?? [], `${field}.`));
   });
 }

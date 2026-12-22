@@ -171,7 +171,7 @@ export class OrderUpdateService {
     const feeLines = Array.isArray(graph.storeOrder?.feeLines) ? graph.storeOrder.feeLines as PosFeeLine[] : [];
     const merchantFeeDiscount = feeLines.reduce((sum, fee) => {
       if (!isMerchantDiscountFee(fee)) return sum;
-      const amount = Number(fee.total ?? fee.amount ?? 0);
+      const amount = Number(fee.total ?? 0);
       return sum + (Number.isFinite(amount) ? Math.max(0, -amount) : 0);
     }, 0);
     const merchantDiscount = Math.max(this.coverage(graph).merchantDiscount, merchantFeeDiscount);

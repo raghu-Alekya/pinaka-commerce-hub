@@ -5,9 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
 import { basename, join } from 'node:path';
-import { RelationshipOwnerGuard, RelationshipRequest, relationshipUserId } from '../shared/relationships.controller';
+import { RelationshipOwnerGuard, relationshipUserId } from '../shared/relationships.controller';
+import type { RelationshipRequest } from '../shared/relationships.controller';
 import { MerchantRepository } from '../merchant/merchant.repository';
-import { CreateEmployeeDto, UpdateEmployeeDto } from './employee.dto';
+import { CreateEmployeeDto as CreateEmployeeDtoRuntime, UpdateEmployeeDto as UpdateEmployeeDtoRuntime } from './employee.dto';
+import type { CreateEmployeeDto, UpdateEmployeeDto } from './employee.dto';
 import { MediaLibraryRepository } from '../store/media-library.repository';
 
 const employeeImageDirectory = join(process.cwd(), 'uploads', 'employees');
@@ -66,7 +68,7 @@ export class EmployeeController {
 
   @Post()
   @UseInterceptors(employeeImageUpload)
-  async create(@Body(new EmployeeValidationPipe({ expectedType: CreateEmployeeDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: CreateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
+  async create(@Body(new EmployeeValidationPipe({ expectedType: CreateEmployeeDtoRuntime, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: CreateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
     let imageUrl: string | undefined;
     let saved = false;
     try {
@@ -90,7 +92,7 @@ export class EmployeeController {
 
   @Put(':idOrCode')
   @UseInterceptors(employeeImageUpload)
-  async update(@Param('idOrCode') idOrCode: string, @Body(new EmployeeValidationPipe({ expectedType: UpdateEmployeeDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: UpdateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
+  async update(@Param('idOrCode') idOrCode: string, @Body(new EmployeeValidationPipe({ expectedType: UpdateEmployeeDtoRuntime, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: UpdateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
     let imageUrl: string | undefined;
     let saved = false;
     try {
@@ -115,7 +117,7 @@ export class EmployeeController {
 
   @Patch(':idOrCode')
   @UseInterceptors(employeeImageUpload)
-  patch(@Param('idOrCode') idOrCode: string, @Body(new EmployeeValidationPipe({ expectedType: UpdateEmployeeDto, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: UpdateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
+  patch(@Param('idOrCode') idOrCode: string, @Body(new EmployeeValidationPipe({ expectedType: UpdateEmployeeDtoRuntime, transform: true, whitelist: true, forbidNonWhitelisted: true })) body: UpdateEmployeeDto | Record<string, any>, @Req() request: RelationshipRequest, @UploadedFile() file?: UploadedEmployeeImage) {
     return this.update(idOrCode, body, request, file);
   }
 

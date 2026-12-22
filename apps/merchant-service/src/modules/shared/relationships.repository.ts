@@ -371,7 +371,7 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
           'StoreTypeRoleTemplates',
           'RoleTemplateStoreTypes',
         ].includes(config.name);
-        const resolved = [];
+        const resolved: Record<string, unknown>[] = [];
         for (const item of prepared) {
           if (config.name === 'EmployeeStores')
             item.child = await this.resolveStoreUuid(item.child, merchant!);
@@ -472,7 +472,7 @@ export class RelationshipsRepository implements OnModuleInit, OnModuleDestroy {
             );
           }
         }
-        const items = [];
+        const items: Record<string, unknown>[] = [];
         for (const child of children) {
           const current = await manager.query(
             `SELECT 1 FROM public.${config.table} WHERE ${quoteIdent(config.parentColumn)} = $1 AND ${quoteIdent(config.childColumn)} = $2`,

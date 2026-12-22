@@ -716,7 +716,7 @@ export class ShiftReportService {
   private async shiftBelongsToEmployee(db: DataSource, shift: ShiftRow, meta: Map<string, unknown>, employeeId: string): Promise<boolean> {
     const wanted = employeeId.toLowerCase();
     const owners = [shift.created_by, this.metaText(meta, 'user_id'), this.metaText(meta, 'assigned_staff')]
-      .map((value) => value.trim().toLowerCase())
+      .map((value) => String(value ?? '').trim().toLowerCase())
       .filter(Boolean);
     if (owners.includes(wanted)) return true;
     const employee = await this.loadEmployee(db, employeeId);

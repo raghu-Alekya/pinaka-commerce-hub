@@ -178,8 +178,8 @@ export class OrderoutOnboardingRepository {
         orderout_account_id: account_id,
         account_name: request.account_name,
         status: 'ACTIVE',
-        request_payload: request as unknown as Record<string, unknown>,
-        response_payload: response,
+        request_payload: request as unknown as Record<string, any>,
+        response_payload: response as Record<string, any>,
       });
       await manager.getRepository(OrderoutRestaurantEntity).insert({
         store_id,
@@ -188,8 +188,8 @@ export class OrderoutOnboardingRepository {
         orderout_restaurant_id: restaurant_id,
         pos_uuid: store_id,
         status: 'ACTIVE',
-        request_payload: request as unknown as Record<string, unknown>,
-        response_payload: response,
+        request_payload: request as unknown as Record<string, any>,
+        response_payload: response as Record<string, any>,
       });
     });
   }
@@ -207,8 +207,8 @@ export class OrderoutOnboardingRepository {
       orderout_account_id: account_id,
       account_name,
       status: 'ACTIVE',
-      request_payload: request,
-      response_payload: response,
+      request_payload: request as Record<string, any>,
+      response_payload: response as Record<string, any>,
     });
   }
 
@@ -220,7 +220,7 @@ export class OrderoutOnboardingRepository {
     const dataSource = await this.connection();
     await dataSource.getRepository(OrderoutAccountEntity).update(
       { merchant_id, is_deleted: false },
-      { account_name, request_payload: request, last_error: null },
+      { account_name, request_payload: request as Record<string, any>, last_error: null },
     );
   }
 
@@ -240,8 +240,8 @@ export class OrderoutOnboardingRepository {
       orderout_restaurant_id: restaurant_id,
       pos_uuid: store_id,
       status: 'ACTIVE',
-      request_payload: request,
-      response_payload: response,
+      request_payload: request as Record<string, any>,
+      response_payload: response as Record<string, any>,
     });
   }
 
@@ -259,8 +259,8 @@ export class OrderoutOnboardingRepository {
         orderout_account_id: account_id,
         orderout_restaurant_id: restaurant_id,
         pos_uuid: store_id,
-        request_payload: request,
-        response_payload: response,
+        request_payload: request as Record<string, any>,
+        response_payload: response as Record<string, any>,
         status: 'ACTIVE',
         last_error: null,
       },
@@ -275,7 +275,7 @@ export class OrderoutOnboardingRepository {
     const dataSource = await this.connection();
     await dataSource.getRepository(OrderoutRestaurantEntity).update(
       { store_id, is_deleted: false },
-      { request_payload: request, response_payload: response, status: 'ACTIVE', last_error: null },
+      { request_payload: request as Record<string, any>, response_payload: response as Record<string, any>, status: 'ACTIVE', last_error: null },
     );
   }
 

@@ -416,7 +416,7 @@ export class SettingsApiService {
     }
     if (key === 'enable_safes_drop' && enabled) {
       const currentFlags = await this.repository.readConfigurationFlags(scope);
-      if (!this.boolean(currentFlags.safe_and_safe_drop?.enabled)) {
+      if (!this.boolean(currentFlags.safe_and_safe_drop?.enabled, 'safe_and_safe_drop.enabled')) {
         throw new BadRequestException('Safe must be enabled before Safe Drop can be enabled.');
       }
     }

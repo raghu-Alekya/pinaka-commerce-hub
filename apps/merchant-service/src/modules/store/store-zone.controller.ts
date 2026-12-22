@@ -11,7 +11,8 @@ import { StoreZoneEntity } from '../../entities/store-zone.entity';
 import { MerchantRepository } from '../merchant/merchant.repository';
 import { relationshipUserId } from '../shared/relationships.controller';
 import { RequireAuth } from '../shared/session-auth.guard';
-import { requireRestaurantStore, storeLayoutScope, StoreLayoutRequest } from './store-layout-access';
+import { requireRestaurantStore, storeLayoutScope } from './store-layout-access';
+import type { StoreLayoutRequest } from './store-layout-access';
 
 class StoreZoneScopeDto {
   @IsUUID()

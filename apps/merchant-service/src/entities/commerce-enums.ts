@@ -47,6 +47,8 @@ export enum SubscriptionStatus {
   INACTIVE = 'INACTIVE',
   CANCELLED = 'CANCELLED',
   PENDING = 'PENDING',
+  TRIAL = 'TRIAL',
+  PAST_DUE = 'PAST_DUE',
   EXPIRED = 'EXPIRED',
 }
 

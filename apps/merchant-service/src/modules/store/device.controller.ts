@@ -19,6 +19,7 @@ import { MerchantRepository } from "../merchant/merchant.repository";
 import { CreateDeviceDto, UpdateDeviceDto } from "./device.dto";
 import { MerchantEntity } from "../../entities/merchant.entity";
 import { DeviceEntity } from "../../entities/device.entity";
+import { RecordStatus } from "../../entities/commerce-enums";
 
 @Controller(["api/v1/devices", "connector/api/v1/devices", "devices"])
 export class DeviceController {
@@ -49,7 +50,7 @@ export class DeviceController {
       deviceCode,
       deviceType: body.deviceType,
       merchantId,
-      merchantName: merchant.businessName,
+      merchantName: merchant.businessName ?? merchant.businessDisplayName ?? merchant.merchantId,
       serialNumber,
       status: body.status || "Active",
       createdAt: new Date(),
@@ -103,7 +104,7 @@ export class DeviceController {
       devices: result.devices.map((device: DeviceEntity) =>
         this.publicDevice(
           device,
-          merchantNames.get(device.merchantId),
+          merchantNames.get(device.merchantId) ?? undefined,
         ),
       ),
     };
@@ -126,7 +127,7 @@ export class DeviceController {
     const devices = await this.repository.listDevicesByMerchantId(merchantId);
     return {
       count: devices.length,
-      devices: devices.map((device) => this.publicDevice(device, merchant.businessName)),
+      devices: devices.map((device) => this.publicDevice(device, merchant.businessName ?? undefined)),
     };
   }
 
@@ -139,7 +140,7 @@ export class DeviceController {
       success: true,
       device: this.publicDevice(
         device,
-        merchants.find((item) => item.id === device.merchantId)?.businessName,
+        merchants.find((item) => item.id === device.merchantId)?.businessName ?? undefined,
       ),
     };
   }
@@ -171,7 +172,7 @@ export class DeviceController {
       deviceCode: body.deviceCode ?? current.deviceCode,
       serialNumber: body.serialNumber ?? current.serialNumber,
       merchantId,
-      merchantName: merchant.businessName,
+      merchantName: merchant.businessName ?? merchant.businessDisplayName ?? merchant.merchantId,
       status: body.status ?? current.status,
     });
     return {
@@ -200,7 +201,7 @@ export class DeviceController {
 
   @Delete(":deviceId")
   async remove(@Param("deviceId", new ParseUUIDPipe()) deviceId: string) {
-    if (!(await this.repository.deleteDevice(deviceId)))
+    if (!(await this.repository.deleteDevice(deviceId, undefined)))
       throw new NotFoundException("Device not found");
     return { success: true, message: "Device deleted" };
   }
@@ -219,7 +220,7 @@ export class DeviceController {
       merchantName: merchantName || device.merchantName || device.merchantId,
       serialNumber: device.serialNumber,
       createdAt: device.createdAt,
-      connectionStatus: device.status === "Inactive" ? "Inactive" : "Offline",
+      connectionStatus: device.status === RecordStatus.INACTIVE ? "Inactive" : "Offline",
       lastSeenAt: null,
     };
   }

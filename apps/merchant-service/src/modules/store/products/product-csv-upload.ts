@@ -6,19 +6,20 @@ import {
   HttpStatus,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
+import type { MulterOptions } from '@nestjs/platform-express/multer/interfaces/multer-options.interface';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, join } from 'node:path';
-import { diskStorage, MulterError, type Options } from 'multer';
+import { diskStorage, MulterError } from 'multer';
 
 /** Multer counts the file part only. 100 MB is 100 * 1024 * 1024 bytes. */
 export const PRODUCT_CSV_MAX_BYTES = 100 * 1024 * 1024;
 
 export const productCsvTempDirectory = join(tmpdir(), 'pch-product-imports');
 
-export const productCsvMulterOptions: Options = {
+export const productCsvMulterOptions: MulterOptions = {
   storage: diskStorage({
     destination: (_request, _file, callback) => {
       mkdirSync(productCsvTempDirectory, { recursive: true });
@@ -32,7 +33,7 @@ export const productCsvMulterOptions: Options = {
   fileFilter: (_request, file, callback) => {
     const extension = extname(file.originalname).toLowerCase();
     if (extension !== '.csv') {
-      callback(new BadRequestException('Only CSV files are allowed'));
+      callback(new BadRequestException('Only CSV files are allowed'), false);
       return;
     }
     callback(null, true);

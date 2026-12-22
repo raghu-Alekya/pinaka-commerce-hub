@@ -57,14 +57,23 @@ export class PlanEntity extends AuditColumns {
   @Column({ name: 'stores_limit', type: 'integer', default: 0 })
   storesLimit!: number;
 
+  get includedStores(): number { return this.storesLimit; }
+  set includedStores(value: number) { this.storesLimit = value; }
+
   @Column({ name: 'terminal_limit', type: 'integer', default: 0 })
   terminalLimit!: number;
+
+  get includedTerminals(): number { return this.terminalLimit; }
+  set includedTerminals(value: number) { this.terminalLimit = value; }
 
   @Column({ name: 'additional_terminal_price', type: 'numeric', precision: 12, scale: 2, default: 0 })
   additionalTerminalPrice!: number;
 
   @Column({ name: 'employees_limit', type: 'integer', default: 0 })
   employeesLimit!: number;
+
+  get includedEmployees(): number { return this.employeesLimit; }
+  set includedEmployees(value: number) { this.employeesLimit = value; }
 
   @Column({ name: 'additional_employee_price', type: 'numeric', precision: 12, scale: 2, default: 0 })
   additionalEmployeePrice!: number;

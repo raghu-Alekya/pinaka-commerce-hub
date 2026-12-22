@@ -3,13 +3,15 @@
   "$schema": "../../node_modules/nx/schemas/project-schema.json",
   "sourceRoot": "apps/order-service/src",
   "projectType": "application",
-  "tags": ["type:app"],
+  "tags": [
+    "type:app"
+  ],
   "targets": {
     "serve": {
       "command": "npx tsx apps/order-service/src/main.ts"
     },
     "build": {
-      "command": "npx tsc --noEmit"
+      "command": "npx tsc --noEmit -p apps/order-service/tsconfig.build.json"
     }
   }
 }

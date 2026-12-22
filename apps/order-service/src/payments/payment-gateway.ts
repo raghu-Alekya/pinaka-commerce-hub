@@ -890,7 +890,7 @@ async function requestPayroc(
     return { ok: true, status: response.status, raw };
   } catch (error: unknown) {
     const failure = transportFailure(error, 'Payroc payment failed');
-    logPayrocPayment('payroc_http_error', { method, url, message: failure.message });
+    logPayrocPayment('payroc_http_error', { method, url, message: 'message' in failure ? failure.message : 'Payroc payment failed' });
     return { ok: false, outcome: failure };
   }
 }

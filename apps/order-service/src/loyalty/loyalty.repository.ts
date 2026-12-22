@@ -49,7 +49,7 @@ export interface OrderRow {
   meta_data: unknown;
 }
 
-type Queryable = { query: (sql: string, parameters?: unknown[]) => Promise<unknown> };
+type Queryable = { query: (sql: string, parameters?: unknown[]) => Promise<unknown[]> };
 
 @Injectable()
 export class LoyaltyRepository {

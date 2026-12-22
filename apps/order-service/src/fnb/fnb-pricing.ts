@@ -120,7 +120,7 @@ export function resolveFnbCatalogProduct(input: ResolveFnbCatalogProductInput): 
     throw new FnbValidationError('product_id', `Product '${productId}' is inactive`);
   }
 
-  const payload = record(product.payload);
+  const payload = record(product.payload) ?? {};
   const variation = resolveVariation(product, variationId);
   const priceSource = variation ?? payload;
   const priced = activeUnitPrice(
@@ -284,8 +284,8 @@ export function readFnbTaxConfiguration(value: unknown): FnbTaxConfiguration {
       ? 0
       : requiredRate(source.defaultTaxRate, 'default tax rate'),
     decimalPlaces: decimalPlaces(source.decimalPlaces),
-    taxCalculation: mode ? mode : 'item-price',
-    rounding: rounding ? rounding : 'nearest-cent',
+    taxCalculation: mode as FnbTaxCalculation ?? 'item-price',
+    rounding: rounding as FnbRoundingMode ?? 'nearest-cent',
     currency: text(source.currency).toUpperCase(),
     taxClasses: taxClasses(source.taxClasses),
   };

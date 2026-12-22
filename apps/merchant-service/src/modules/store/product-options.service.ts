@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { BadGatewayException, BadRequestException, Inject, Injectable } from '@nestjs/common';
 import { MerchantRepository } from '../merchant/merchant.repository';
 
 @Injectable()
@@ -7,6 +7,27 @@ export class ProductOptionsService {
     @Inject(MerchantRepository)
     private readonly merchantRepository: MerchantRepository,
   ) {}
+
+
+  async collect(params: { wordpressUrl: string; wordpressJwt: string }, path: string): Promise<unknown[]> {
+    const baseUrl = params.wordpressUrl?.trim().replace(/\/+$/, '');
+    const token = params.wordpressJwt?.trim();
+    const resource = path.trim().replace(/^\/+/, '');
+    if (!baseUrl || !token || !resource) throw new BadRequestException('WordPress URL, JWT, and resource path are required');
+    let response: Response;
+    try {
+      response = await fetch(`${baseUrl}/wp-json/wc/v3/${resource}?per_page=100&page=1`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' },
+        signal: AbortSignal.timeout(20000),
+      });
+    } catch (error) {
+      throw new BadGatewayException(`WordPress request failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!response.ok) throw new BadGatewayException(`WordPress returned HTTP ${response.status} for ${resource}`);
+    const payload: unknown = await response.json();
+    if (!Array.isArray(payload)) throw new BadGatewayException('WordPress returned an invalid collection response');
+    return payload;
+  }
 
   /** Returns catalog options using PCH's store scoped catalog records. */
   async getForStore(merchantId: string, storeId: string) {
