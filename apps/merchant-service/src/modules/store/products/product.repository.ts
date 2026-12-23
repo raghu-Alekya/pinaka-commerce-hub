@@ -19,7 +19,7 @@ export class ProductRepository {
 
   private get repository() {
     return this.merchantRepository
-      .getDataSource()
+      .requireDataSource()
       .getRepository(ProductEntity);
   }
 
@@ -76,7 +76,7 @@ export class ProductRepository {
 
   private async ensureCategoriesExist(storeId: string, terms?: Record<string, unknown>[]) {
     if (!terms?.length) return terms;
-    const repository = this.merchantRepository.getDataSource().getRepository(ProductCategoryEntity);
+    const repository = this.merchantRepository.requireDataSource().getRepository(ProductCategoryEntity);
     const resolved: Record<string, unknown>[] = [];
     for (const term of terms) {
       if (term.id != null) {
@@ -113,7 +113,7 @@ export class ProductRepository {
 
   private async ensureTagsExist(storeId: string, terms?: Record<string, unknown>[]) {
     if (!terms?.length) return terms;
-    const repository = this.merchantRepository.getDataSource().getRepository(ProductTagEntity);
+    const repository = this.merchantRepository.requireDataSource().getRepository(ProductTagEntity);
     const resolved: Record<string, unknown>[] = [];
     for (const term of terms) {
       if (term.id != null) {
@@ -153,7 +153,7 @@ export class ProductRepository {
     const variations = (dto.variations ?? []) as Array<Record<string, any>>;
     if (!attributes.length && !variations.some(variation => Array.isArray(variation.attributes) && variation.attributes.length)) return dto;
 
-    const db = this.merchantRepository.getDataSource();
+    const db = this.merchantRepository.requireDataSource();
     const [store] = await db.query('SELECT merchant_id::text AS merchant_id FROM public.stores WHERE id = $1::uuid', [storeId]);
     if (!store?.merchant_id) throw new BadRequestException('Cannot create product attributes because the store merchant was not found');
     await db.query(`CREATE TABLE IF NOT EXISTS public.store_product_attributes (
@@ -275,7 +275,7 @@ export class ProductRepository {
   }
 
   async getCatalogTaxonomies(storeId: string, selections: Pick<UpdateProductDto, 'categories' | 'tags' | 'attributes'>) {
-    const db = this.merchantRepository.getDataSource();
+    const db = this.merchantRepository.requireDataSource();
     const groups = [
       ['categories', 'store_product_categories'],
       ['tags', 'store_product_tags'],
@@ -351,14 +351,14 @@ export class ProductRepository {
     if (!Object.entries(dto).some(([key, value]) => key !== 'productIds' && value !== undefined && (!Array.isArray(value) || value.length)))
       throw new BadRequestException('Provide at least one field to update');
     if (dto.taxClass) {
-      const config = await readPosConfigDocument(this.merchantRepository.getDataSource(), storeId, 'currency_taxes');
+      const config = await readPosConfigDocument(this.merchantRepository.requireDataSource(), storeId, 'currency_taxes');
       const configured = Array.isArray(config?.taxClasses) && config.taxClasses.some(
         (taxClass: { name?: string }) => String(taxClass.name || '').toLowerCase() === dto.taxClass!.toLowerCase(),
       );
       if (!configured) throw new BadRequestException(`Tax class "${dto.taxClass}" is not configured for this store`);
     }
 
-    return this.merchantRepository.getDataSource().transaction(async manager => {
+    return this.merchantRepository.requireDataSource().transaction(async manager => {
       const repository = manager.getRepository(ProductEntity);
       const products = await repository.createQueryBuilder('product')
         .where('product.store_id = :storeId', { storeId })
@@ -431,7 +431,7 @@ export class ProductRepository {
   ) {
     dto = await this.ensureCatalogAttributes(storeId, dto) as UpdateProductDto;
     dto = await this.ensureCatalogTaxonomies(storeId, dto) as UpdateProductDto;
-    return this.merchantRepository.getDataSource().transaction(async manager => {
+    return this.merchantRepository.requireDataSource().transaction(async manager => {
       const repository = manager.getRepository(ProductEntity);
       const product = await repository.findOne({
         where: { id: productId, storeId, isDeleted: false },
@@ -492,7 +492,7 @@ export class ProductRepository {
   }
 
   async deleteVariation(storeId: string, productId: string, variationId: string, merchantId?: string) {
-    return this.merchantRepository.getDataSource().transaction(async manager => {
+    return this.merchantRepository.requireDataSource().transaction(async manager => {
       if (merchantId) {
         const [store] = await manager.query(`
           SELECT 1 FROM public.stores

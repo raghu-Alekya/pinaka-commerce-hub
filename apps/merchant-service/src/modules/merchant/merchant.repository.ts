@@ -759,6 +759,9 @@ export class MerchantRepository implements OnModuleInit {
       throw error;
     }
   }
+  getDataSource(): DataSource {
+    return this.requireDataSource();
+  }
 
   private dataSource!: DataSource;
   private merchantRepo!: Repository<MerchantEntity>;

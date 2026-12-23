@@ -9,6 +9,23 @@ param(
 $ErrorActionPreference = 'Stop'
 $serviceRoot = Split-Path -Parent $PSScriptRoot
 $nodeExecutable = (Get-Command node -ErrorAction Stop).Source
+function Ensure-WorkspaceDependencies {
+    Push-Location $serviceRoot
+    try {
+        & $nodeExecutable -e "require.resolve('@aws-sdk/client-s3')" 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) { return }
+        Write-Host 'Installing workspace dependencies required by merchant-service S3 storage...'
+        $pnpm = Get-Command pnpm -ErrorAction SilentlyContinue
+        if (-not $pnpm) { throw 'pnpm is required to install @aws-sdk/client-s3. Run: pnpm install --frozen-lockfile' }
+        & $pnpm.Source install --frozen-lockfile
+        if ($LASTEXITCODE -ne 0) { throw 'pnpm install --frozen-lockfile failed.' }
+        & $nodeExecutable -e "require.resolve('@aws-sdk/client-s3')" 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw '@aws-sdk/client-s3 is still missing after pnpm install.' }
+    } finally {
+        Pop-Location
+    }
+}
+Ensure-WorkspaceDependencies
 $logRoot = Join-Path $serviceRoot 'logs'
 New-Item -ItemType Directory -Path $logRoot -Force | Out-Null
 function Get-StartupDiagnostics([string]$Name) {

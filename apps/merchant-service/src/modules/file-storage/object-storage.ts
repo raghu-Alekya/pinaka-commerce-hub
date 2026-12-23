@@ -1,10 +1,3 @@
-import {
-  DeleteObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { S3_CACHE_CONTROL, type ResolvedStorageConfig } from './storage-config.constants';
@@ -14,8 +7,11 @@ export type ListedObject = {
   name: string;
 };
 
+type S3Sdk = typeof import('@aws-sdk/client-s3');
+
 export class ObjectStorage {
-  private s3?: { region: string; client: S3Client };
+  private s3?: { region: string; client: InstanceType<S3Sdk['S3Client']> };
+  private s3Sdk?: Promise<S3Sdk>;
 
   constructor(private readonly localRoot: string) {}
 
@@ -26,7 +22,8 @@ export class ObjectStorage {
     contentType: string,
   ): Promise<void> {
     if (config.storageProvider === 's3') {
-      await this.client(config).send(new PutObjectCommand({
+      const { sdk, client } = await this.client(config);
+      await client.send(new sdk.PutObjectCommand({
         Bucket: config.s3Bucket,
         Key: objectKey,
         Body: contents,
@@ -52,7 +49,8 @@ export class ObjectStorage {
 
   async delete(config: ResolvedStorageConfig, objectKey: string): Promise<void> {
     if (config.storageProvider === 's3') {
-      await this.client(config).send(new DeleteObjectCommand({
+      const { sdk, client } = await this.client(config);
+      await client.send(new sdk.DeleteObjectCommand({
         Bucket: config.s3Bucket,
         Key: objectKey,
       }));
@@ -76,7 +74,8 @@ export class ObjectStorage {
   async size(config: ResolvedStorageConfig, objectKey: string, relativePath: string): Promise<number | null> {
     if (config.storageProvider === 's3') {
       try {
-        const head = await this.client(config).send(new HeadObjectCommand({
+        const { sdk, client } = await this.client(config);
+        const head = await client.send(new sdk.HeadObjectCommand({
           Bucket: config.s3Bucket,
           Key: objectKey,
         }));
@@ -95,10 +94,11 @@ export class ObjectStorage {
     localRelativePrefix: string,
   ): Promise<ListedObject[]> {
     if (config.storageProvider === 's3') {
+      const { sdk, client } = await this.client(config);
       const listed: ListedObject[] = [];
       let token: string | undefined;
       do {
-        const page = await this.client(config).send(new ListObjectsV2Command({
+        const page = await client.send(new sdk.ListObjectsV2Command({
           Bucket: config.s3Bucket,
           Prefix: prefix.endsWith('/') ? prefix : `${prefix}/`,
           ContinuationToken: token,
@@ -169,13 +169,30 @@ export class ObjectStorage {
     return listed;
   }
 
-  private client(config: ResolvedStorageConfig): S3Client {
+  private loadS3Sdk(): Promise<S3Sdk> {
+    if (!this.s3Sdk) {
+      this.s3Sdk = import('@aws-sdk/client-s3').catch((error: unknown) => {
+        this.s3Sdk = undefined;
+        const detail = error instanceof Error ? error.message : String(error);
+        throw new Error(
+          `S3 storage requires @aws-sdk/client-s3. Run pnpm install in the repo root. ${detail}`,
+        );
+      });
+    }
+    return this.s3Sdk;
+  }
+
+  private async client(config: ResolvedStorageConfig): Promise<{
+    sdk: S3Sdk;
+    client: InstanceType<S3Sdk['S3Client']>;
+  }> {
+    const sdk = await this.loadS3Sdk();
     if (!this.s3 || this.s3.region !== config.s3Region) {
       this.s3 = {
         region: config.s3Region,
-        client: new S3Client({ region: config.s3Region }),
+        client: new sdk.S3Client({ region: config.s3Region }),
       };
     }
-    return this.s3.client;
+    return { sdk, client: this.s3.client };
   }
 }

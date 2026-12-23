@@ -63,7 +63,7 @@ export class StoreZoneController {
   ) {
     const actor = relationshipUserId(request);
     this.where(request, { merchantId: body.merchant_id, storeId: body.store_id });
-    const zone = await this.merchants.getDataSource().transaction(async manager => {
+    const zone = await this.merchants.requireDataSource().transaction(async manager => {
       const store = await requireRestaurantStore(manager, body.store_id, body.merchant_id);
       await this.assertZoneNameAvailable(manager, store.id, body.zone_name);
       const zones = manager.getRepository(StoreZoneEntity);
@@ -103,7 +103,7 @@ export class StoreZoneController {
   @Get('get-zones-by-id')
   async get(@Query('zone_id', ParseUUIDPipe) zoneId: string, @Req() request: StoreLayoutRequest) {
     const where = this.where(request, { uuid: zoneId });
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     const zone = await db.getRepository(StoreZoneEntity).findOneBy(where);
     if (!zone) throw new NotFoundException('Store zone not found');
     await requireRestaurantStore(db, zone.storeId, zone.merchantId);
@@ -151,7 +151,7 @@ export class StoreZoneController {
   }
 
   private async listZones(where: FindOptionsWhere<StoreZoneEntity>) {
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     if (typeof where.storeId === 'string') {
       await requireRestaurantStore(db, where.storeId, typeof where.merchantId === 'string' ? where.merchantId : undefined);
     }
@@ -169,7 +169,7 @@ export class StoreZoneController {
   }
 
   private async writeZone(where: FindOptionsWhere<StoreZoneEntity>, updates: Partial<StoreZoneEntity>) {
-    return this.merchants.getDataSource().transaction(async manager => {
+    return this.merchants.requireDataSource().transaction(async manager => {
       const repository = manager.getRepository(StoreZoneEntity);
       const zone = await repository.findOne({ where, lock: { mode: 'pessimistic_write' } });
       if (!zone) throw new NotFoundException('Store zone not found');

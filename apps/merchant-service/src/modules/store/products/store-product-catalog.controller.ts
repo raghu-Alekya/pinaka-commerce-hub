@@ -21,7 +21,7 @@ export class StoreProductCatalogController {
   ) {
     const store = await this.merchantRepository.getStoreById(storeId);
     if (!store) throw new NotFoundException(`Store '${storeId}' not found`);
-    const source = this.merchantRepository.getDataSource();
+    const source = this.merchantRepository.requireDataSource();
     const [categoryRows, productRows, tagRows, currencyTaxes] = await Promise.all([
       source.getRepository(ProductCategoryEntity).find({ where: { storeId: store.id, isDeleted: false }, order: { createdAt: 'ASC' } }),
       source.getRepository(ProductEntity).find({ where: { storeId: store.id, isDeleted: false }, order: { createdAt: 'ASC' } }),
