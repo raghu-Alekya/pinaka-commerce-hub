@@ -17,7 +17,7 @@ export class ProductCategoryRepository {
 
   private get repository() {
     return this.merchantRepository
-      .getDataSource()
+      .requireDataSource()
       .getRepository(ProductCategoryEntity);
   }
 
@@ -106,7 +106,7 @@ export class ProductCategoryRepository {
     });
 
     const productCounts: Array<{ category_id: string; product_count: number | string }> = categories.length
-      ? await this.merchantRepository.getDataSource().query(
+      ? await this.merchantRepository.requireDataSource().query(
         `SELECT category.id AS category_id, COUNT(DISTINCT product.id)::int AS product_count
          FROM public.store_product_categories AS category
          LEFT JOIN public.store_product_items AS product

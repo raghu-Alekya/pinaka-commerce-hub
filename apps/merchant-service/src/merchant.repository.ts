@@ -794,6 +794,10 @@ export class MerchantRepository implements OnModuleInit {
     return this.dataSource;
   }
 
+  getDataSource(): DataSource {
+    return this.requireDataSource();
+  }
+
   async onModuleInit() {
     this.dataSource = await connectPostgres(
       'PCH Merchant DB',

@@ -895,12 +895,8 @@ export class MerchantRepository implements OnModuleInit {
     }
   }
   getDataSource(): DataSource {
-  if (!this.dataSource?.isInitialized) {
-    throw new Error('Merchant database connection is not initialized');
+    return this.requireDataSource();
   }
-
-  return this.dataSource;
-}
 
   private dataSource!: DataSource;
   private merchantRepo!: Repository<MerchantEntity>;

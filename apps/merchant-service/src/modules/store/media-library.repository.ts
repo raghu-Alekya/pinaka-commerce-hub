@@ -27,7 +27,7 @@ export class MediaLibraryRepository {
   ) {}
 
   ensureSchema(): Promise<DataSource> {
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     if (!this.schemaInitialization) {
       this.schemaInitialization = db.transaction(async (manager) => {
         // Serialize first-use schema creation across concurrent requests and workers.

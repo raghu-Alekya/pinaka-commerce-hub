@@ -16,7 +16,7 @@ export class ProductTagRepository {
 
   private get repository() {
     return this.merchantRepository
-      .getDataSource()
+      .requireDataSource()
       .getRepository(ProductTagEntity);
   }
 
@@ -74,7 +74,7 @@ export class ProductTagRepository {
     });
 
     const productCounts: Array<{ tag_id: string; product_count: number | string }> = tags.length
-      ? await this.merchantRepository.getDataSource().query(
+      ? await this.merchantRepository.requireDataSource().query(
         `SELECT tag.id AS tag_id, COUNT(DISTINCT product.id)::int AS product_count
          FROM public.store_product_tags AS tag
          LEFT JOIN public.store_product_items AS product

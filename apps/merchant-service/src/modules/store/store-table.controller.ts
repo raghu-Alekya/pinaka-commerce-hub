@@ -106,7 +106,7 @@ export class StoreTableController {
   ) {
     const actor = relationshipUserId(request);
     const scope = this.bodyScope(request, body);
-    const table = await this.merchants.getDataSource().transaction(async manager => {
+    const table = await this.merchants.requireDataSource().transaction(async manager => {
       await this.requireZone(manager, scope);
       await this.assertTableNameAvailable(manager, scope.storeId, body.table_name);
       const tables = manager.getRepository(StoreTableEntity);
@@ -170,7 +170,7 @@ export class StoreTableController {
     @Req() request: StoreLayoutRequest,
   ) {
     const scope = this.bodyScope(request, query);
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     await this.requireZone(db, scope);
     const tables = await db.getRepository(StoreTableEntity).find({ where: scope, order: { tableName: 'ASC', uuid: 'ASC' } });
     const candidates = this.presentTables(tables);
@@ -207,7 +207,7 @@ export class StoreTableController {
 
   @Get('get-tables-by-id')
   async get(@Query('table_id', ParseUUIDPipe) tableId: string, @Req() request: StoreLayoutRequest) {
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     const table = await db.getRepository(StoreTableEntity).findOneBy(storeLayoutScope<TableFilters>(request, { uuid: tableId }));
     if (!table) throw new NotFoundException('Store table not found');
     await this.requireZone(db, table);
@@ -251,7 +251,7 @@ export class StoreTableController {
 
   private async listTables(request: StoreLayoutRequest, filters: TableFilters) {
     const where = storeLayoutScope(request, filters);
-    const db = this.merchants.getDataSource();
+    const db = this.merchants.requireDataSource();
     if (where.storeId) await requireRestaurantStore(db, where.storeId, where.merchantId);
     if (where.zoneId) {
       const zoneWhere: FindOptionsWhere<StoreZoneEntity> = {
@@ -289,7 +289,7 @@ export class StoreTableController {
 
   private async writeTable(request: StoreLayoutRequest, body: TableTargetDto, changes: Partial<StoreTableEntity>) {
     const scope = this.bodyScope(request, body);
-    return this.merchants.getDataSource().transaction(async manager => {
+    return this.merchants.requireDataSource().transaction(async manager => {
       await this.requireZone(manager, scope);
       await this.lockZoneTables(manager, scope.zoneId);
       const repository = manager.getRepository(StoreTableEntity);
@@ -319,7 +319,7 @@ export class StoreTableController {
       throw new BadRequestException('Choose distinct child tables other than the parent');
     }
 
-    return this.merchants.getDataSource().transaction(async manager => {
+    return this.merchants.requireDataSource().transaction(async manager => {
       await this.requireZone(manager, scope);
       await this.lockZoneTables(manager, scope.zoneId);
       const repository = manager.getRepository(StoreTableEntity);

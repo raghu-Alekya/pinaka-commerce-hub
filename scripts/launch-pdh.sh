@@ -42,6 +42,28 @@ if ! command -v node >/dev/null 2>&1; then
   exit 1
 fi
 
+ensure_workspace_dependencies() {
+  if node -e "require.resolve('@aws-sdk/client-s3')" >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "Installing workspace dependencies required by merchant-service S3 storage..."
+  if command -v pnpm >/dev/null 2>&1; then
+    pnpm install --frozen-lockfile
+  elif command -v corepack >/dev/null 2>&1; then
+    corepack enable
+    pnpm install --frozen-lockfile
+  else
+    echo "pnpm is required to install @aws-sdk/client-s3. Run: pnpm install --frozen-lockfile" >&2
+    exit 1
+  fi
+  if ! node -e "require.resolve('@aws-sdk/client-s3')" >/dev/null 2>&1; then
+    echo "@aws-sdk/client-s3 is still missing after pnpm install." >&2
+    exit 1
+  fi
+}
+
+ensure_workspace_dependencies
+
 lock_holders() {
   if command -v fuser >/dev/null 2>&1; then
     fuser -v "$LOCK_FILE" 2>&1 || true
