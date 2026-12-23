@@ -108,6 +108,13 @@ import { StoreTypeRoleTemplateEntity } from '../../entities/store-type-role-temp
 import { StoreRoleFeatureEntity } from '../../entities/store-role-feature.entity';
 import { MerchantVendorEntity } from '../../entities/merchant-vendor.entity';
 import { MerchantTendorEntity } from '../../entities/merchant-tendor.entity';
+import { ProductEntity } from '../../entities/product.entity';
+import { ProductCategoryEntity } from '../../entities/product-category.entity';
+import { ProductTagEntity } from '../../entities/product-tag.entity';
+import { StoreZoneEntity } from '../../entities/store-zone.entity';
+import { StoreTableEntity } from '../../entities/store-table.entity';
+import { EmployeeStoreEntity } from '../../entities/employee-store.entity';
+import { StoreVendorPaymentEntity } from '../../entities/store-vendor-payment.entity';
 import { ensureVendorSchema } from '../vendor/vendor.schema';
 import { ensureStoreAccessSchema } from '../master/store-setup/store-access.schema';
 import { ensureStoreRoleTemplateSchema } from '../master/store-setup/store-role-template.schema';
@@ -802,7 +809,10 @@ export class MerchantRepository implements OnModuleInit {
       'PCH Merchant DB',
       [
         MerchantEntity,
+        StoreVendorPaymentEntity,
         StoreEntity,
+        StoreZoneEntity,
+        StoreTableEntity,
         StoreTypeEntity,
         FeatureEntity,
         PermissionEntity,
@@ -811,6 +821,7 @@ export class MerchantRepository implements OnModuleInit {
         RoleEntity,
         MerchantRoleTemplateEntity,
         EmployeeEntity,
+        EmployeeStoreEntity,
         SubscriptionEntity,
         OnboardingAuditEntity,
         WebsiteConnectionEntity,
@@ -849,13 +860,20 @@ export class MerchantRepository implements OnModuleInit {
         MerchantVendorEntity,
         MerchantTendorEntity,
         StoreEmployeeFastkeyEntity,
+        ProductEntity,
+        ProductCategoryEntity,
+        ProductTagEntity,
       ],
       { synchronize: false, legacyQueryColumns: true },
     );
     // Never ALTER existing tables here. Repeated TypeORM synchronize drops and
     // re-adds columns, and PostgreSQL counts those dropped columns until startup
     // dies with "tables can have at most 1600 columns".
+    await StoreVendorPaymentEntity.prepareSchema(this.dataSource);
     const createdTables = await createMissingTables(this.dataSource);
+    await ProductCategoryEntity.renameLegacyColumns(this.dataSource);
+    await ProductTagEntity.renameLegacyColumns(this.dataSource);
+    await StoreVendorPaymentEntity.ensureConstraints(this.dataSource);
     await ensurePosDataSyncSchema(this.dataSource);
     await ensurePosSafeDropSchema(this.dataSource);
     if (createdTables.length) {
@@ -870,6 +888,8 @@ export class MerchantRepository implements OnModuleInit {
     await ensureStoreAccessSchema(this.dataSource);
     await ensureStoreRoleTemplateSchema(this.dataSource);
     await ensureEmployeeStoreSchema(this.dataSource);
+    await StoreZoneEntity.ensureForeignKeys(this.dataSource);
+    await StoreTableEntity.ensureForeignKeys(this.dataSource);
     await this.migrateEncryptedPinsToPlaintext();
     await this.ensureStoreCategoriesTable();
     // Existing merchant_vendors tables may predate this pairwise key. The

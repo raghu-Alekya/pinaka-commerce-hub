@@ -220,7 +220,10 @@ export class StoreVendorPaymentEntity {
 
   static async prepareSchema(db: DataSource): Promise<void> {
     await db.query('CREATE SEQUENCE IF NOT EXISTS public.store_vendor_payments_code_seq START WITH 1 MAXVALUE 99999 NO CYCLE');
-    await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
+    const [table] = await db.query(`SELECT to_regclass('public.store_vendor_payments') AS name`);
+    if (table?.name) {
+      await db.query('ALTER TABLE public.store_vendor_payments ADD COLUMN IF NOT EXISTS deleted_by uuid');
+    }
   }
 
   // createMissingTables creates columns from entities but does not create foreign keys.
