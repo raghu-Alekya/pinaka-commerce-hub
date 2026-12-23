@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { ShiftReportService } from '../../../../pos-integration-service/src/shift-report.service';
 import {
   BadRequestException,
   ForbiddenException,
@@ -128,16 +129,34 @@ export class PosSafeTransactionsService implements OnModuleInit {
               FROM unnest(c.conkey) WITH ORDINALITY AS key_column(attnum, ordinality)
               JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = key_column.attnum
             ) = ARRAY['id']::text[]
+        ) AND NOT EXISTS (
+          SELECT 1 FROM public.pos_shifts GROUP BY id HAVING count(*) > 1
         ) THEN
           CREATE UNIQUE INDEX IF NOT EXISTS pos_shifts_id_uq ON public.pos_shifts (id);
         END IF;
-        IF to_regclass('public.pos_shifts') IS NOT NULL AND NOT EXISTS (
+        IF to_regclass('public.pos_shifts') IS NOT NULL AND EXISTS (
+          SELECT 1 FROM pg_index i
+          WHERE i.indrelid = 'public.pos_shifts'::regclass AND i.indisunique AND i.indisvalid
+            AND (SELECT array_agg(a.attname::text ORDER BY key_column.ordinality)
+                 FROM unnest(i.indkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key_column.attnum
+                 WHERE key_column.ordinality <= i.indnkeyatts) = ARRAY['id']::text[]
+        )
+          AND NOT EXISTS (
           SELECT 1 FROM pg_constraint WHERE conname = 'pos_safe_transactions_shift_fk'
         ) THEN
           ALTER TABLE public.pos_safe_transactions ADD CONSTRAINT pos_safe_transactions_shift_fk
             FOREIGN KEY (shift_id) REFERENCES public.pos_shifts(id) ON DELETE RESTRICT;
         END IF;
-        IF to_regclass('public.pos_shifts') IS NOT NULL AND NOT EXISTS (
+        IF to_regclass('public.pos_shifts') IS NOT NULL AND EXISTS (
+          SELECT 1 FROM pg_index i
+          WHERE i.indrelid = 'public.pos_shifts'::regclass AND i.indisunique AND i.indisvalid
+            AND (SELECT array_agg(a.attname::text ORDER BY key_column.ordinality)
+                 FROM unnest(i.indkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+                 JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = key_column.attnum
+                 WHERE key_column.ordinality <= i.indnkeyatts) = ARRAY['id']::text[]
+        )
+          AND NOT EXISTS (
           SELECT 1 FROM pg_constraint WHERE conname = 'pos_safe_drop_transactions_shift_fk'
         ) THEN
           ALTER TABLE public.pos_safe_drop_transactions ADD CONSTRAINT pos_safe_drop_transactions_shift_fk
@@ -249,6 +268,7 @@ export class PosSafeTransactionsService implements OnModuleInit {
           store.id,
           store.merchantId,
         );
+        await manager.query('SELECT pg_advisory_xact_lock(hashtext($1))', [shift.id]);
         const tillRows = await manager.query(
           `SELECT meta_value #>> '{}' AS till_amount
              FROM public.pos_shift_meta
@@ -256,7 +276,10 @@ export class PosSafeTransactionsService implements OnModuleInit {
             FOR UPDATE`,
           [shift.id],
         );
-        const tillAmount = Number(tillRows[0]?.till_amount);
+        const storedTill = tillRows[0]?.till_amount;
+        const tillAmount = storedTill == null || String(storedTill).trim() === '' || !Number.isFinite(Number(storedTill)) || Number(storedTill) < 0
+          ? await ShiftReportService.readTillAmount(manager, shift.id, manager.connection)
+          : Number(storedTill);
         const requestedCash = Math.round((Number(body.total_cash) + Number.EPSILON) * 100) / 100;
         if (!Number.isFinite(tillAmount) || tillAmount < 0) {
           throw new BadRequestException('Current till amount is unavailable; refresh shift totals before creating a safe drop');
@@ -314,11 +337,18 @@ export class PosSafeTransactionsService implements OnModuleInit {
           console.log(`[shift-debug] db-skip ${JSON.stringify({ action: 'createSafeDrop', shift_id: shift.id, safe_drop_id: result[0].id, reason: 'pos_safe_drop_transactions saved, but pos_shift_transactions table is missing' })}`);
         }
         const remainingTill = Math.max(0, Math.round((tillAmount - requestedCash + Number.EPSILON) * 100) / 100);
-        await manager.query(
-          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric)
-            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' AND status='ACTIVE'`,
+        const updatedTill: Array<{ id: string }> = await manager.query(
+          `UPDATE public.pos_shift_meta SET meta_value=to_jsonb($2::numeric), status='ACTIVE'
+            WHERE shift_id=$1 AND meta_name='shift_post_till_amount_value' RETURNING id`,
           [shift.id, remainingTill],
         );
+        if (!updatedTill.length) {
+          await manager.query(
+            `INSERT INTO public.pos_shift_meta (id, shift_id, meta_name, meta_value, status)
+             VALUES ($1,$2,'shift_post_till_amount_value',to_jsonb($3::numeric),'ACTIVE')`,
+            [randomUUID(), shift.id, remainingTill],
+          );
+        }
         return result[0];
       });
     } catch (error) {

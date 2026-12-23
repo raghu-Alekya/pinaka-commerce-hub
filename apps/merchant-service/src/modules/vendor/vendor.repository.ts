@@ -28,7 +28,7 @@ export class VendorRepository {
     id: string,
     patch: Record<string, unknown>,
     softDelete = false,
-    actorScope?: { merchantId: string; storeId: string },
+    actorScope?: { merchantId: string; storeId: string; actorId?: string },
   ) {
     return StoreVendorPaymentEntity.changePayment(this.merchants.requireDataSource(), id, patch, softDelete, actorScope);
   }

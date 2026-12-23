@@ -67,19 +67,19 @@ export class PosVendorPaymentController {
       'SELECT created_by,merchant_id,store_id FROM public.pos_shifts WHERE id=$1', [body.shift_id.trim()]);
     if (!shift) throw new NotFoundException('Shift not found');
     this.assertRequestedScope(scope, shift.merchant_id, shift.store_id);
-    if (!UUID_PATTERN.test(String(shift.created_by ?? ''))) throw new BadRequestException('Shift must have a valid employee UUID in created_by');
     return { success: true, message: 'Vendor payment created', payment: await StoreVendorPaymentEntity.createPayment(db, body,
-      { id: shift.created_by, merchantId: scope.merchantId, storeId: scope.storeId }) };
+      { id: scope.actorId, auditId: [shift.created_by, scope.actorId].map(value => String(value ?? '').trim()).find(value => UUID_PATTERN.test(value)) ?? null,
+        merchantId: scope.merchantId, storeId: scope.storeId }) };
   }
 
-  private authenticatedScope(authorization?: string): { merchantId: string; storeId: string } {
+  private authenticatedScope(authorization?: string): { merchantId: string; storeId: string; actorId: string } {
     const token = verifyAccessToken(extractBearerToken(authorization));
     const merchantId = String(token.merchantId || '').trim();
     const storeId = String(token.storeId || '').trim();
     if (!merchantId || !storeId) {
       throw new UnauthorizedException('Bearer token must include merchantId and storeId claims');
     }
-    return { merchantId, storeId };
+    return { merchantId, storeId, actorId: token.sub };
   }
 
   private assertRequestedScope(

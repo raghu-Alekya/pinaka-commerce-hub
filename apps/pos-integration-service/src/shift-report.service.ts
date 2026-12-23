@@ -4,6 +4,7 @@ import { DataSource } from 'typeorm';
 
 type ReportQuery = Pick<DataSource, 'query'>;
 import { PosRepository } from './pos.repository';
+import { shiftCloseVariance } from './shift.types';
 import {
   CashbackSettings,
   ReportOrder,
@@ -122,11 +123,14 @@ type QueryError = { code?: string; driverError?: { code?: string } };
  */
 @Injectable()
 export class ShiftReportService {
-  constructor(@Inject(PosRepository) private readonly shifts: Pick<PosRepository, 'requireDataSource'>) {}
+  constructor(@Inject(PosRepository) private readonly shifts: Pick<PosRepository, 'requireDataSource' | 'getShiftView'>) {}
 
   /** Calculate the current till without persisting a report, using the caller's transaction. */
   static async readTillAmount(reader: ReportQuery, shiftId: string, dataSource: DataSource): Promise<number> {
-    const reports = new ShiftReportService({ requireDataSource: () => dataSource });
+    const reports = new ShiftReportService({
+      requireDataSource: () => dataSource,
+      getShiftView: async () => { throw new Error('Shift view is unavailable in the till reader'); },
+    });
     const { tillAmount } = await reports.assembleShiftReport(shiftId, undefined, reader);
     return roundMoney(tillAmount);
   }
@@ -194,6 +198,12 @@ export class ShiftReportService {
 
   async getShiftById(shiftId: string | undefined, employeeId?: string): Promise<Record<string, unknown>> {
     const { shift, report, tillAmount } = await this.assembleShiftReport(shiftId, employeeId);
+    // Use the close formula whenever a counted cash value is available.
+    const view = await this.shifts.getShiftView(shift.id);
+    const countedCash = view?.closing_balance ?? view?.declared_cash;
+    if (view && countedCash != null) {
+      report.over_short = shiftCloseVariance(countedCash, view.expected_cash_in_drawer, view.opening_safe_cash);
+    }
     if (tillAmount > 0) {
       shiftDebug('db', { action: 'getShiftById', table: 'pos_shift_meta', op: 'upsert', shift_id: shift.id, meta_name: 'shift_post_till_amount_value', till_amount: tillAmount });
       await this.saveTillAmount(this.shifts.requireDataSource(), shift.id, tillAmount);
