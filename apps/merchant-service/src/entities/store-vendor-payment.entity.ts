@@ -51,7 +51,7 @@ export class StoreVendorPaymentEntity {
   @Column({ name: 'is_deleted', type: 'boolean', default: false }) isDeleted!: boolean;
   @Column({ type: 'enum', enum: RecordStatus, enumName: 'record_status', default: RecordStatus.ACTIVE }) status!: RecordStatus;
 
-  static async createPayment(db: DataSource, body: Record<string, unknown>, actor?: { id?: string; merchantId?: string; storeId?: string; role?: string }) {
+  static async createPayment(db: DataSource, body: Record<string, unknown>, actor?: { id?: string; auditId?: string | null; merchantId?: string; storeId?: string; role?: string }) {
     if (!actor?.id) throw new ForbiddenException('Authentication is required');
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new BadRequestException('Provide a payment JSON object');
     const allowed = ['payment_name','invoice_number','description','merchant_id','store_id','shift_id','vendor_id','payment_mode','amount'];
@@ -94,7 +94,7 @@ export class StoreVendorPaymentEntity {
       const [payment] = await manager.query(
         `INSERT INTO public.store_vendor_payments (payment_name,description,merchant_id,store_id,shift_id,vendor_id,vendor_name,payment_mode,amount,created_by,invoice_number)
          VALUES ($1,$2,$3::uuid,$4::uuid,$5,$6::uuid,$7,$8,$9::numeric,$10::uuid,$11) RETURNING *`,
-        [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.id,typeof body.invoice_number === 'string' ? body.invoice_number.trim() : null],
+        [String(body.payment_name).trim(),body.description ?? '',merchantId,storeId,shift.id,body.vendor_id,vendor.vendor_name,String(body.payment_mode).trim().toUpperCase(),String(body.amount),actor.auditId === undefined ? actor.id : actor.auditId,typeof body.invoice_number === 'string' ? body.invoice_number.trim() : null],
       );
       if (tillAmount !== null) {
         const remainingTill = Math.max(0, Math.round((tillAmount - paymentAmount + Number.EPSILON) * 100) / 100);
@@ -146,7 +146,7 @@ export class StoreVendorPaymentEntity {
     id: string,
     patch: Record<string, unknown>,
     softDelete = false,
-    actorScope?: { merchantId: string; storeId: string },
+    actorScope?: { merchantId: string; storeId: string; actorId?: string },
   ) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
     if (!uuid.test(id)) throw new BadRequestException('payment id must be a UUID');
@@ -174,14 +174,16 @@ export class StoreVendorPaymentEntity {
       const [shift] = await manager.query('SELECT id,created_by,status FROM public.pos_shifts WHERE id=$1 FOR UPDATE', [initial.shift_id]);
       if (!shift) throw new NotFoundException('Shift not found');
       if (String(shift.status).toUpperCase() !== 'OPEN') throw new ConflictException('Vendor payments can only be changed while the shift is open');
-      if (!uuid.test(String(shift.created_by ?? ''))) throw new BadRequestException('Shift must have a valid employee UUID in created_by');
+      // Legacy shifts may have no employee UUID. Audit columns are nullable.
+      const auditActor = [shift.created_by, actorScope.actorId]
+        .map(value => String(value ?? '').trim()).find(value => uuid.test(value)) ?? null;
       const [current] = await manager.query('SELECT * FROM public.store_vendor_payments WHERE id=$1::uuid AND is_deleted=false FOR UPDATE', [id]);
       if (!current) throw new NotFoundException('Vendor payment not found');
       for (const key of ['merchant_id','store_id','shift_id']) {
         if (patch[key] !== undefined && String(patch[key]).toLowerCase() !== String(current[key]).toLowerCase()) throw new BadRequestException(`${key} cannot be changed`);
       }
       if (softDelete) {
-        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,deleted_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,shift.created_by]);
+        const [deleted] = await manager.query("UPDATE public.store_vendor_payments SET is_deleted=true,status='INACTIVE',updated_by=$2::uuid,deleted_by=$2::uuid,updated_at=now() WHERE id=$1::uuid RETURNING *", [id,auditActor]);
         return deleted;
       }
       const next = { ...current, ...patch };
@@ -211,7 +213,7 @@ export class StoreVendorPaymentEntity {
       const [updated] = await manager.query(
         `UPDATE public.store_vendor_payments SET payment_name=$2,description=$3,vendor_id=$4::uuid,vendor_name=$5,
          payment_mode=$6,amount=$7::numeric,updated_by=$8::uuid,invoice_number=$9,updated_at=now() WHERE id=$1::uuid RETURNING *`,
-        [id,String(next.payment_name).trim(),next.description,next.vendor_id,vendor.vendor_name,String(next.payment_mode).trim().toUpperCase(),String(next.amount),shift.created_by,typeof next.invoice_number === 'string' ? next.invoice_number.trim() : null]);
+        [id,String(next.payment_name).trim(),next.description,next.vendor_id,vendor.vendor_name,String(next.payment_mode).trim().toUpperCase(),String(next.amount),auditActor,typeof next.invoice_number === 'string' ? next.invoice_number.trim() : null]);
       return updated;
     });
   }
