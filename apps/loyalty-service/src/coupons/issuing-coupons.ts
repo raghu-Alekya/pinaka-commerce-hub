@@ -76,6 +76,9 @@ export type IssuingCouponResponse = {
   max_amount: number | null;
   generate_type: string | null;
   generate_limit: number | null;
+  is_issued: boolean;
+  coupon_generate_type: string | null;
+  issuing_coupon_usage_limit: number | null;
   expiry_date: string | null;
 };
 
@@ -261,6 +264,9 @@ function toResponse(coupon: IssuingCoupon): IssuingCouponResponse {
     max_amount: coupon.maxAmount,
     generate_type: coupon.generateType,
     generate_limit: coupon.generateLimit,
+    is_issued: coupon.enabled,
+    coupon_generate_type: coupon.generateType,
+    issuing_coupon_usage_limit: coupon.generateLimit,
     expiry_date: coupon.expiryDate,
   };
 }

@@ -26,8 +26,12 @@ export class CouponInputDto {
   @fromSnake('email_restrictions', 'emailRestrictions') @IsOptional() @IsArray() emailRestrictions?: string[];
   @fromSnake('required_product_ids', 'requiredProductIds') @IsOptional() @IsArray() @IsUUID('all', { each: true }) requiredProductIds?: string[];
   @fromSnake('generate_coupon', 'generateCoupon') @IsOptional() @IsBoolean() generateCoupon?: boolean;
-  @fromSnake('generate_type', 'generateType') @IsOptional() @IsIn(['daily', 'weekly', 'monthly', 'yearly']) generateType?: string;
-  @fromSnake('generate_limit', 'generateLimit') @IsOptional() @Type(() => Number) @IsInt() @Min(1) generateLimit?: number;
+  @fromSnake('generate_type', 'generateType') @IsOptional() @IsIn(['daily', 'weekly', 'monthly', 'yearly']) generateType?: string | null;
+  @fromSnake('generate_limit', 'generateLimit') @IsOptional() @Type(() => Number) @IsInt() @Min(1) generateLimit?: number | null;
+  @IsOptional() @IsBoolean() is_issued?: boolean;
+  @IsOptional() @IsIn(['daily', 'weekly', 'monthly', 'yearly']) coupon_generate_type?: string | null;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) issuing_coupon_usage_limit?: number | null;
+  @IsOptional() @Type(() => Number) @IsInt() @Min(1) coupon_usage_limit?: number | null;
   @IsOptional() @IsArray() @IsObject({ each: true }) meta_data?: Record<string, unknown>[];
 }
 
