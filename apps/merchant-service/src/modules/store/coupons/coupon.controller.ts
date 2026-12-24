@@ -22,12 +22,29 @@ function normalizeCouponBody(body: CouponInputDto): CouponInputDto {
   for (const [snake, camel] of Object.entries(couponFieldAliases)) {
     if (normalized[snake] !== undefined) normalized[camel] = normalized[snake];
   }
+  if (body.is_issued !== undefined) normalized.generateCoupon = body.is_issued;
+  if (body.coupon_generate_type !== undefined) normalized.generateType = body.coupon_generate_type;
+  if (body.coupon_usage_limit !== undefined) normalized.generateLimit = body.coupon_usage_limit;
+  if (body.issuing_coupon_usage_limit !== undefined) normalized.generateLimit = body.issuing_coupon_usage_limit;
   return normalized as CouponInputDto;
 }
 
 function toSnakeCase(value: any): any {
   if (Array.isArray(value)) return value.map(toSnakeCase);
   if (!value || typeof value !== 'object' || value instanceof Date) return value;
+  if (value.id && value.code !== undefined && value.storeId && value.merchantId) {
+    const meta: Array<{ key?: unknown; value?: unknown }> = Array.isArray(value.couponMetadata?.meta_data)
+      ? value.couponMetadata.meta_data : [];
+    const setting = (key: string) => meta.find((entry) => entry?.key === key)?.value;
+    const enabled = ['yes', 'true', '1'].includes(String(setting('_pinaka_enable_generate_coupon') ?? '').toLowerCase());
+    const limit = Number(setting('_pinaka_generate_coupon_limit'));
+    value = {
+      ...value,
+      isIssued: enabled,
+      couponGenerateType: setting('_pinaka_generate_coupon_type') ?? null,
+      issuingCouponUsageLimit: Number.isSafeInteger(limit) && limit > 0 ? limit : null,
+    };
+  }
   return Object.fromEntries(Object.entries(value).map(([key, item]) => [
     key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`), toSnakeCase(item),
   ]));

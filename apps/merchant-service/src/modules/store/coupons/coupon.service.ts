@@ -185,7 +185,14 @@ export class CouponService implements OnModuleInit {
     if (expiry && Number.isNaN(expiry.getTime())) throw new BadRequestException('dateExpires must be a valid date');
     const previousMeta = Array.isArray(input.meta_data) ? input.meta_data : [];
     const requiredProductIds = (input.requiredProductIds || []).map(String);
-    const generatedKeys = new Set(['required_product_ids', '_required_product_ids', '_pinaka_enable_generate_coupon', '_pinaka_generate_coupon_type', '_pinaka_generate_coupon_limit']);
+    const generatedKeys = new Set<string>();
+    if (input.requiredProductIds !== undefined) {
+      generatedKeys.add('required_product_ids');
+      generatedKeys.add('_required_product_ids');
+    }
+    if (input.generateCoupon !== undefined) generatedKeys.add('_pinaka_enable_generate_coupon');
+    if (input.generateType !== undefined) generatedKeys.add('_pinaka_generate_coupon_type');
+    if (input.generateLimit !== undefined) generatedKeys.add('_pinaka_generate_coupon_limit');
     const meta = previousMeta.filter((item: any) => !generatedKeys.has(String(item?.key)));
     if (input.requiredProductIds !== undefined) {
       meta.push({ key: 'required_product_ids', value: requiredProductIds });
@@ -193,7 +200,7 @@ export class CouponService implements OnModuleInit {
     }
     if (input.generateCoupon !== undefined) meta.push({ key: '_pinaka_enable_generate_coupon', value: input.generateCoupon ? 'yes' : 'no' });
     if (input.generateType) meta.push({ key: '_pinaka_generate_coupon_type', value: input.generateType });
-    if (input.generateLimit !== undefined) meta.push({ key: '_pinaka_generate_coupon_limit', value: input.generateLimit });
+    if (input.generateLimit != null) meta.push({ key: '_pinaka_generate_coupon_limit', value: input.generateLimit });
     return {
       merchantId: input.merchantId, storeId: input.storeId, code: this.code(input.code), amount: input.amount,
       discountType: input.discountType, description: input.description || '', dateExpires: expiry,
