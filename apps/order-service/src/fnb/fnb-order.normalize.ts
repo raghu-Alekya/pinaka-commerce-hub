@@ -51,7 +51,8 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
   const createdVia = readText(source.created_via ?? source.createdVia) ?? 'pinaka_pos';
   const tableId = readId(source.table_id ?? source.tableId, 'table_id',
     orderType === 'dine_in' && createdVia.toLowerCase() !== 'kioskapp');
-  const zoneId = readId(source.zone_id ?? source.zoneId, 'zone_id', orderType === 'dine_in');
+  const zoneId = readId(source.zone_id ?? source.zoneId, 'zone_id',
+    orderType === 'dine_in' && createdVia.toLowerCase() !== 'kioskapp');
   const captainId = readId(source.captain_id ?? source.captainId, 'captain_id', false);
   const kots = readKots(source.kots, captainId, at);
 
