@@ -481,12 +481,13 @@ export class PosSafeTransactionsService implements OnModuleInit {
                    ])
                  )
             )
+            OR m.id::text = $3
             OR NULLIF(to_jsonb(m)->>'created_by', '') = $3
             OR EXISTS (
               SELECT 1
                 FROM public.employees e
-               WHERE e.merchant_id::text = m.id::text
-                 AND (e.id::text = $3 OR e.user_id::text = $3)
+              WHERE e.merchant_id::text = m.id::text
+                AND (e.id::text = $3 OR e.user_id::text = $3)
             )
           )
           AND (

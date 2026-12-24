@@ -9,7 +9,7 @@ export class ProductOptionsService {
   ) {}
 
   /** Returns catalog options using PCH's store scoped catalog records. */
-  async getForStore(merchantId: string, storeId: string) {
+  async getForStore(merchantId: string, storeId: string, attributeNames?: readonly string[]) {
     const db = this.merchantRepository.requireDataSource();
     const rows = await db.query(
       `SELECT id::text AS id, name, slug, parent::text AS parent, payload
@@ -59,25 +59,53 @@ export class ProductOptionsService {
       if (value) taxClasses.add(value);
     }
 
-    // Tags and attributes remain optional locally synced options. They are read
-    // from PCH's store cache; this endpoint never contacts the website connection.
-    const [cached] = await db.query(
-      `SELECT tags, attributes FROM public.store_categories
+    const tagRows = await db.query(
+      `SELECT id::text AS id, name, slug, payload
+         FROM public.store_product_tags
         WHERE store_id = $1::uuid AND COALESCE(is_deleted, false) = false
-        LIMIT 1`,
+        ORDER BY name, id`,
       [storeId],
     );
+    const tags = tagRows.map((row: Record<string, any>) => ({
+      ...(row.payload && typeof row.payload === 'object' && !Array.isArray(row.payload) ? row.payload : {}),
+      id: String(row.id),
+      name: String(row.name ?? ''),
+      slug: String(row.slug ?? ''),
+    }));
+    const attributeRows = await db.query(
+      `SELECT a.id::text AS id, a.name, a.slug, a.status,
+              COALESCE((
+                SELECT jsonb_agg(jsonb_build_object(
+                  'id', t.id::text, 'name', t.name, 'slug', t.slug,
+                  'description', t.description, 'menu_order', t.menu_order
+                ) ORDER BY t.menu_order, t.name, t.id)
+                FROM public.store_product_attribute_terms t WHERE t.attribute_id = a.id
+              ), '[]'::jsonb) AS terms
+         FROM public.store_product_attributes a
+        WHERE a.store_id = $1::uuid
+          ${attributeNames ? 'AND lower(btrim(a.name)) = ANY($2::text[])' : ''}
+        ORDER BY a.name, a.id`,
+      attributeNames ? [storeId, attributeNames.map(name => name.trim().toLowerCase())] : [storeId],
+    );
+    const attributes = attributeRows.map((row: Record<string, any>) => ({
+      id: String(row.id),
+      name: String(row.name ?? ''),
+      slug: String(row.slug ?? ''),
+      type: 'select',
+      status: row.status,
+      terms: Array.isArray(row.terms) ? row.terms : [],
+    }));
     return {
       success: true,
       merchant_id: merchantId,
       store_id: storeId,
       categories,
-      tags: Array.isArray(cached?.tags) ? cached.tags : [],
+      tags,
       tax_classes: [
         { name: 'Standard', slug: '' },
         ...[...taxClasses].map((value) => ({ name: value, slug: value })),
       ],
-      attributes: Array.isArray(cached?.attributes) ? cached.attributes : [],
+      attributes,
       source: 'pch',
     };
   }

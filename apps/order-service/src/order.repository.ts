@@ -3217,6 +3217,8 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
          payment.client_order_id,
          payment.device_id,
          payment.shift_id,
+         attribution.placed_by,
+         employee_name.name AS placed_by_name,
          COALESCE(
            payment.user_id,
            store_sale.placed_by,
@@ -3247,6 +3249,31 @@ export class OrderRepository implements OnModuleInit, OnApplicationShutdown {
          payment.payment_at
        FROM public.store_pos_payments AS payment
        LEFT JOIN public.store_orders AS store_sale ON store_sale.order_id = payment.order_id
+         AND store_sale.store_id = payment.store_id AND store_sale.merchant_id = payment.merchant_id
+       LEFT JOIN LATERAL (
+         SELECT COALESCE(
+           NULLIF(btrim(store_sale.placed_by), ''),
+           (SELECT NULLIF(btrim(item->>'value'), '')
+            FROM jsonb_array_elements(COALESCE(store_sale.meta_data, '[]'::jsonb)) AS item
+            WHERE item->>'key' IN ('_wc_order_created_by', 'pos_placed_by', 'author')
+              AND NULLIF(btrim(item->>'value'), '') IS NOT NULL
+            ORDER BY CASE WHEN item->>'key' = '_wc_order_created_by' THEN 0 ELSE 1 END
+            LIMIT 1),
+           NULLIF(btrim(store_sale.request_payload->>'author'), ''),
+           NULLIF(btrim(payment.metadata->>'pos_placed_by'), ''),
+           NULLIF(btrim(payment.user_id), '')
+         ) AS placed_by
+       ) AS attribution ON true
+       LEFT JOIN LATERAL (
+         SELECT NULLIF(btrim(concat_ws(' ', e.first_name, e.last_name)), '') AS name
+         FROM public.employees AS e
+         WHERE e.merchant_id = payment.merchant_id
+           AND (e.id::text = attribution.placed_by OR e.user_id::text = attribution.placed_by
+             OR e.employee_code = attribution.placed_by)
+         ORDER BY CASE WHEN e.id::text = attribution.placed_by THEN 0
+           WHEN e.user_id::text = attribution.placed_by THEN 1 ELSE 2 END, e.id
+         LIMIT 1
+       ) AS employee_name ON true
        WHERE payment.store_id = $1::uuid
          AND payment.deleted_at IS NULL
        ORDER BY payment.payment_at DESC, payment.created_at DESC`,

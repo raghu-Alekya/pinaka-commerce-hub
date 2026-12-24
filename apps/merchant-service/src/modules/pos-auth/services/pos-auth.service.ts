@@ -845,6 +845,7 @@ export class PosAuthService {
     return this.productOptionsService.getForStore(
       scope.merchant.id,
       scope.store.id,
+      ['colors', 'size', 'packs', 'weight'],
     );
   }
 
