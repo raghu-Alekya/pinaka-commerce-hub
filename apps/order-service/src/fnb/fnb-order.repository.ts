@@ -503,8 +503,10 @@ export class FnbOrderRepository {
         if (patch.customerNote !== undefined) document.customer_note = patch.customerNote;
         if (patch.reservationId !== undefined) document.reservation_id = patch.reservationId;
 
-        if (document.order_type === 'dine_in' && (!document.table_id || !document.zone_id)) {
-          throw new BadRequestException('dine_in requires table_id and zone_id');
+        const isKioskDineIn = document.order_type === 'dine_in'
+          && String(document.created_via ?? '').trim().toLowerCase() === 'kioskapp';
+        if (document.order_type === 'dine_in' && (!document.zone_id || (!document.table_id && !isKioskDineIn))) {
+          throw new BadRequestException(isKioskDineIn ? 'dine_in requires zone_id' : 'dine_in requires table_id and zone_id');
         }
         if (document.order_type === 'dine_in' && document.table_id) {
           const open = await manager.query(

@@ -48,7 +48,9 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
   const source = requireObject(body, 'body');
   const original = clonePayload(source);
   const orderType = readOrderType(source);
-  const tableId = readId(source.table_id ?? source.tableId, 'table_id', orderType === 'dine_in');
+  const createdVia = readText(source.created_via ?? source.createdVia) ?? 'pinaka_pos';
+  const tableId = readId(source.table_id ?? source.tableId, 'table_id',
+    orderType === 'dine_in' && createdVia.toLowerCase() !== 'kioskapp');
   const zoneId = readId(source.zone_id ?? source.zoneId, 'zone_id', orderType === 'dine_in');
   const captainId = readId(source.captain_id ?? source.captainId, 'captain_id', false);
   const kots = readKots(source.kots, captainId, at);
@@ -57,7 +59,7 @@ export function normalizeFnbCreateOrder(body: unknown, at = new Date().toISOStri
     schema_version: FNB_SCHEMA_VERSION,
     order_vertical: 'fnb',
     order_type: orderType,
-    created_via: readText(source.created_via ?? source.createdVia) ?? 'pinaka_pos',
+    created_via: createdVia,
     client_order_id: readText(source.client_order_id ?? source.clientOrderId),
     order_datetime: readText(source.order_datetime ?? source.orderDatetime),
     table_id: tableId,
