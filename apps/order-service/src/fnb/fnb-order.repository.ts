@@ -505,8 +505,8 @@ export class FnbOrderRepository {
 
         const isKioskDineIn = document.order_type === 'dine_in'
           && String(document.created_via ?? '').trim().toLowerCase() === 'kioskapp';
-        if (document.order_type === 'dine_in' && (!document.zone_id || (!document.table_id && !isKioskDineIn))) {
-          throw new BadRequestException(isKioskDineIn ? 'dine_in requires zone_id' : 'dine_in requires table_id and zone_id');
+        if (document.order_type === 'dine_in' && !isKioskDineIn && (!document.table_id || !document.zone_id)) {
+          throw new BadRequestException('dine_in requires table_id and zone_id');
         }
         if (document.order_type === 'dine_in' && document.table_id) {
           const open = await manager.query(
@@ -1219,8 +1219,9 @@ export class FnbOrderRepository {
             AND meta_key = 'fnb_order'
           RETURNING meta_value AS document`,
         [input.orderId, JSON.stringify(document)],
-      ) as Array<{ document: FnbOrderDocument }>;
-      const persistedDocument = persistedRows[0]?.document;
+      ) as [Array<{ document: FnbOrderDocument }>, number];
+      // TypeORM returns [rows, affectedCount] for PostgreSQL UPDATE queries.
+      const persistedDocument = persistedRows[0]?.[0]?.document;
       if (!persistedDocument) throw new InternalServerErrorException('KOT status was not saved');
 
       return {
