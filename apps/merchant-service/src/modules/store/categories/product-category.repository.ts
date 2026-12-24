@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { MerchantRepository } from '../../merchant/merchant.repository';
 import { ProductCategoryEntity } from '../../../entities/product-category.entity';
@@ -173,6 +173,11 @@ export class ProductCategoryRepository {
     category: ProductCategoryEntity,
     dto: UpdateProductCategoryDto,
   ) {
+    this.applyUpdate(category, dto);
+    return this.repository.save(category);
+  }
+
+  private applyUpdate(category: ProductCategoryEntity, dto: UpdateProductCategoryDto) {
     if (dto.categoryName !== undefined) {
       category.categoryName = dto.categoryName;
     }
@@ -190,13 +195,31 @@ export class ProductCategoryRepository {
     const changes = toSnakeCase(dto) as Record<string, any>;
     const { id, name, parent, ...payload } = this.toCatalogPayload(category, { ...previous, ...changes });
     category.payload = payload;
-
-    return this.repository.save(category);
   }
 
   async softDelete(category: ProductCategoryEntity) {
-    category.isDeleted = true;
+    return this.merchantRepository.requireDataSource().transaction(async manager => {
+      const repository = manager.getRepository(ProductCategoryEntity);
+      const current = await repository.findOne({
+        where: { id: category.id, storeId: category.storeId, isDeleted: false },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!current) {
+        throw new NotFoundException('Product category not found');
+      }
 
-    return this.repository.save(category);
+      // Promote direct children to root categories. Their own children stay attached.
+      const children = await repository.find({
+        where: { storeId: current.storeId, parentCategoryId: current.id, isDeleted: false },
+      });
+      for (const child of children) {
+        this.applyUpdate(child, { parentCategoryId: null });
+      }
+      if (children.length) {
+        await repository.save(children);
+      }
+      current.isDeleted = true;
+      return repository.save(current);
+    });
   }
 }
