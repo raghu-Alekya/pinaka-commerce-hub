@@ -1,5 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { MerchantRepository } from '../merchant/merchant.repository';
+import { readPosConfigDocument } from '../store-pos-configuration/store-pos-config-document';
 
 @Injectable()
 export class ProductOptionsService {
@@ -58,6 +59,19 @@ export class ProductOptionsService {
       const value = String(category.pos_tax_class ?? '').trim();
       if (value) taxClasses.add(value);
     }
+    const taxConfiguration = await readPosConfigDocument(db, storeId, 'currency_taxes');
+    const syncedTaxClasses: Array<Record<string, unknown>> = Array.isArray(taxConfiguration?.taxClasses)
+      ? taxConfiguration.taxClasses.filter((item: unknown) => item && typeof item === 'object')
+      : [];
+    const taxOptions = [...taxClasses].map((value) => {
+      const matches = syncedTaxClasses.filter(item =>
+        String(item.slug ?? '').toLowerCase() === value.toLowerCase()
+        || String(item.name ?? '').toLowerCase() === value.toLowerCase());
+      const matched = matches.find(item => item.slug === value || item.name === value)
+        ?? (matches.length === 1 ? matches[0] : undefined);
+      const rate = matched?.rate;
+      return { name: value, slug: value, rate: rate != null && String(rate).trim() !== '' && Number.isFinite(Number(rate)) ? Number(rate) : null };
+    });
 
     const tagRows = await db.query(
       `SELECT id::text AS id, name, slug, payload
@@ -101,10 +115,7 @@ export class ProductOptionsService {
       store_id: storeId,
       categories,
       tags,
-      tax_classes: [
-        { name: 'Standard', slug: '' },
-        ...[...taxClasses].map((value) => ({ name: value, slug: value })),
-      ],
+      tax_classes: taxOptions,
       attributes,
       source: 'pch',
     };
